@@ -1,4 +1,10 @@
-# tovmek
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.svg">
+    <img alt="tovmek — structural diff analyzer" src="assets/logo-light.svg" width="320">
+  </picture>
+</p>
 
 Fast, zero-LLM, deterministic local CLI and TUI that groups large (especially AI-generated) git diffs by risk and catches diff-delta regressions linters miss.
 

@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 76" width="320" height="76" fill="none">
+  <defs>
+    <linearGradient id="accent" x1="38" y1="16" x2="68" y2="29" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34D399"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+  </defs>
+
+  <polygon points="10,16 40,16 34,29 10,29" fill="#F8FAFC"/>
+  <polygon points="44,16 68,16 62,29 38,29" fill="url(#accent)"/>
+  <polygon points="34,34 48,34 42,62 28,62" fill="#F8FAFC"/>
+
+  <text x="84" y="50" fill="#F8FAFC" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Inter, Roboto, Helvetica, Arial, sans-serif" font-size="40" font-weight="700" letter-spacing="-2">tovmek</text>
+</svg>
