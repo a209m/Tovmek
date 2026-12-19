@@ -9,6 +9,7 @@ pub mod line_diff;
 pub mod parse;
 pub mod report;
 pub mod rules;
+pub mod sql;
 pub mod tui;
 
 use std::collections::HashMap;
@@ -27,7 +28,7 @@ use crate::line_diff::{LineDiffSummary, diff_lines};
 use crate::parse::{Lang, ParseExtractJob, parallel_parse_extract};
 use crate::report::{FileReport, ReportSummary, ReviewReport, SCHEMA_VERSION, Timings};
 use crate::rules::{
-    Finding, FindingKind, RuleFileInput, Severity, evaluate_file_rules_with_sensitive,
+    Finding, FindingKind, RuleFileInput, Severity, evaluate_file_rules_with_config,
     is_file_finding_suppressed, make_scope_outlier_finding, sort_findings,
 };
 
@@ -180,7 +181,11 @@ fn run_analysis(
                 delta: &deltas[i],
                 new_parsed: p.new_parsed,
             };
-            let mut findings = evaluate_file_rules_with_sensitive(&input, &config.paths.sensitive);
+            let mut findings = evaluate_file_rules_with_config(
+                &input,
+                &config.paths.sensitive,
+                &config.boundaries,
+            );
             if !config.rules.disable.is_empty() {
                 findings.retain(|f| !config.is_rule_disabled(f.rule_id));
             }

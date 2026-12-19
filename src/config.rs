@@ -30,9 +30,20 @@ pub struct PathsConfig {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
+pub struct BoundaryRule {
+    pub name: Option<String>,
+    pub from: Vec<String>,
+    pub deny: Vec<String>,
+    pub allow: Vec<String>,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
 pub struct Config {
     pub rules: RulesConfig,
     pub paths: PathsConfig,
+    pub boundaries: Vec<BoundaryRule>,
 }
 
 #[derive(Debug)]

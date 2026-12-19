@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use tree_sitter::{Node, Tree};
 
 use crate::ir::{
@@ -6,10 +8,10 @@ use crate::ir::{
 };
 
 use super::{
-    collect_normalized_tokens, comment_directive_body, extract_signature,
+    LocalVarKind, collect_normalized_tokens, comment_directive_body, extract_signature,
     first_non_comment_named_child, has_comment_in_range, has_comment_inside, is_comment_kind,
-    is_statically_falsy_condition, is_stub_message, make_primitive, node_span, node_text,
-    normalize_ws,
+    is_placeholder_expr, is_statically_falsy_condition, is_stub_message, looks_like_sql_text,
+    make_primitive, node_span, node_text, normalize_ws,
 };
 
 #[derive(Default)]
@@ -18,6 +20,11 @@ struct BodyStats {
     weak_assertion_count: u32,
     guard_count: u32,
     error_handler_count: u32,
+}
+
+#[derive(Clone, Default)]
+struct CCtx {
+    vars: HashMap<String, LocalVarKind>,
 }
 
 pub fn extract(
@@ -29,6 +36,7 @@ pub fn extract(
 ) {
     let root = tree.root_node();
     collect_comments_and_pragmas(root, bytes, file_is_test, sem);
+    let mut ctx = CCtx::default();
     walk_items(
         root,
         bytes,
@@ -36,6 +44,7 @@ pub fn extract(
         is_cpp,
         Visibility::Public,
         None,
+        &mut ctx,
         sem,
     );
 }
@@ -100,6 +109,7 @@ fn collect_comments_and_pragmas(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_items(
     container: Node<'_>,
     bytes: &[u8],
@@ -107,6 +117,7 @@ fn walk_items(
     is_cpp: bool,
     default_vis: Visibility,
     owner: Option<&str>,
+    ctx: &mut CCtx,
     sem: &mut FileSemantics,
 ) {
     let mut current_vis = default_vis;
@@ -161,21 +172,33 @@ fn walk_items(
                         is_cpp,
                         ns_vis,
                         next_owner.as_deref(),
+                        ctx,
                         sem,
                     );
                 }
             }
             "template_declaration" | "linkage_specification" => {
-                walk_items(child, bytes, in_test, is_cpp, current_vis, owner, sem);
+                walk_items(child, bytes, in_test, is_cpp, current_vis, owner, ctx, sem);
             }
             "class_specifier" | "struct_specifier" | "enum_specifier" => {
-                extract_type_specifier(child, bytes, in_test, is_cpp, current_vis, owner, sem);
+                extract_type_specifier(child, bytes, in_test, is_cpp, current_vis, owner, ctx, sem);
             }
             "function_definition" => {
-                extract_function(child, bytes, in_test, is_cpp, current_vis, owner, sem);
+                let mut fn_ctx = ctx.clone();
+                extract_function(
+                    child,
+                    bytes,
+                    in_test,
+                    is_cpp,
+                    current_vis,
+                    owner,
+                    &mut fn_ctx,
+                    sem,
+                );
             }
             "declaration" => {
-                // Handle `class Foo { ... };` / `struct Bar { ... };` wrapped in a declaration.
+                // Handle `class Foo { ... };` / `struct Bar { ... };` wrapped in a declaration,
+                // and seed top-level/class-level initialized variables/constants.
                 let mut dc = child.walk();
                 for sub in child.named_children(&mut dc) {
                     if matches!(
@@ -189,8 +212,11 @@ fn walk_items(
                             is_cpp,
                             current_vis,
                             owner,
+                            ctx,
                             sem,
                         );
+                    } else if sub.kind() == "init_declarator" {
+                        record_c_init_decl(sub, bytes, &mut ctx.vars);
                     }
                 }
             }
@@ -202,6 +228,7 @@ fn walk_items(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_type_specifier(
     node: Node<'_>,
     bytes: &[u8],
@@ -209,6 +236,7 @@ fn extract_type_specifier(
     is_cpp: bool,
     vis: Visibility,
     owner: Option<&str>,
+    ctx: &CCtx,
     sem: &mut FileSemantics,
 ) {
     let Some(body) = node.child_by_field_name("body") else {
@@ -252,6 +280,7 @@ fn extract_type_specifier(
         assertion_count: 0,
         weak_assertion_count: 0,
         guard_count: 0,
+        auth_guard_count: 0,
         error_handler_count: 0,
     });
     if node.kind() != "enum_specifier" {
@@ -260,6 +289,7 @@ fn extract_type_specifier(
         } else {
             Visibility::Public
         };
+        let mut class_ctx = ctx.clone();
         walk_items(
             body,
             bytes,
@@ -267,6 +297,7 @@ fn extract_type_specifier(
             is_cpp,
             member_default,
             Some(&qualified),
+            &mut class_ctx,
             sem,
         );
     }
@@ -319,10 +350,12 @@ fn extract_type_alias(
         assertion_count: 0,
         weak_assertion_count: 0,
         guard_count: 0,
+        auth_guard_count: 0,
         error_handler_count: 0,
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_function(
     node: Node<'_>,
     bytes: &[u8],
@@ -330,6 +363,7 @@ fn extract_function(
     _is_cpp: bool,
     inherited_vis: Visibility,
     owner: Option<&str>,
+    ctx: &mut CCtx,
     sem: &mut FileSemantics,
 ) {
     let Some(decl) = node.child_by_field_name("declarator") else {
@@ -385,7 +419,7 @@ fn extract_function(
     let signature = extract_signature(node, body, bytes);
     let mut stats = BodyStats::default();
     let (tokens, body_hash) = if let Some(b) = body {
-        scan_node_for_stats(b, bytes, in_test || is_test_fn, &mut stats, sem);
+        scan_node_for_stats(b, bytes, in_test || is_test_fn, &mut stats, ctx, sem);
         let t = collect_normalized_tokens(b, bytes);
         let h = fnv1a_64_tokens(&t);
         (t, h)
@@ -416,6 +450,7 @@ fn extract_function(
         assertion_count: stats.assertion_count,
         weak_assertion_count: stats.weak_assertion_count,
         guard_count: stats.guard_count,
+        auth_guard_count: 0,
         error_handler_count: stats.error_handler_count,
     });
 }
@@ -458,9 +493,16 @@ fn scan_node_for_stats(
     bytes: &[u8],
     in_test: bool,
     stats: &mut BodyStats,
+    ctx: &mut CCtx,
     sem: &mut FileSemantics,
 ) {
     match node.kind() {
+        "init_declarator" => {
+            record_c_init_decl(node, bytes, &mut ctx.vars);
+        }
+        "assignment_expression" => {
+            record_c_assign(node, bytes, &mut ctx.vars);
+        }
         "catch_clause" => {
             if let Some(body) = node.child_by_field_name("body") {
                 let empty = first_non_comment_named_child(body).is_none();
@@ -479,7 +521,7 @@ fn scan_node_for_stats(
                 let mut bc = body.walk();
                 for ch in body.named_children(&mut bc) {
                     if !is_comment_kind(ch.kind()) {
-                        scan_node_for_stats(ch, bytes, in_test, stats, sem);
+                        scan_node_for_stats(ch, bytes, in_test, stats, ctx, sem);
                     }
                 }
             }
@@ -508,6 +550,7 @@ fn scan_node_for_stats(
             }
         }
         "call_expression" => {
+            check_c_security_call(node, bytes, in_test, ctx, sem);
             if let Some(func) = node.child_by_field_name("function") {
                 let callee = normalize_ws(node_text(func, bytes));
                 if callee == "GTEST_SKIP" || callee == "SKIP" {
@@ -545,7 +588,7 @@ fn scan_node_for_stats(
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         if !is_comment_kind(child.kind()) {
-            scan_node_for_stats(child, bytes, in_test, stats, sem);
+            scan_node_for_stats(child, bytes, in_test, stats, ctx, sem);
         }
     }
 }
@@ -577,4 +620,322 @@ fn first_arg_is_true_or_one(call: Node<'_>, bytes: &[u8]) -> bool {
             .trim(),
         "true" | "1"
     )
+}
+
+fn unquote_c(s: &str) -> &str {
+    s.trim().trim_matches('"')
+}
+
+fn unwrap_c_expr<'a>(mut node: Node<'a>) -> Node<'a> {
+    loop {
+        match node.kind() {
+            "parenthesized_expression" => {
+                let Some(inner) = node.named_child(0) else {
+                    break;
+                };
+                node = inner;
+            }
+            "cast_expression" => {
+                let Some(inner) = node.child_by_field_name("value") else {
+                    break;
+                };
+                node = inner;
+            }
+            _ => break,
+        }
+    }
+    node
+}
+
+fn is_c_string_lit(node: Node<'_>) -> bool {
+    matches!(node.kind(), "string_literal" | "concatenated_string")
+}
+
+fn c_call_args<'a>(call: Node<'a>) -> Vec<Node<'a>> {
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return Vec::new();
+    };
+    let mut cursor = args.walk();
+    args.named_children(&mut cursor).collect()
+}
+
+fn record_c_init_decl(decl: Node<'_>, bytes: &[u8], vars: &mut HashMap<String, LocalVarKind>) {
+    let (Some(d), Some(val)) = (
+        decl.child_by_field_name("declarator"),
+        decl.child_by_field_name("value"),
+    ) else {
+        return;
+    };
+    if let Some(name) = unwrap_declarator_name(d, bytes) {
+        let kind = classify_c_expr(val, bytes, vars);
+        vars.insert(name, kind);
+    }
+}
+
+fn record_c_assign(assign: Node<'_>, bytes: &[u8], vars: &mut HashMap<String, LocalVarKind>) {
+    let (Some(left), Some(right)) = (
+        assign.child_by_field_name("left"),
+        assign.child_by_field_name("right"),
+    ) else {
+        return;
+    };
+    if left.kind() == "identifier" {
+        let name = node_text(left, bytes).trim().to_string();
+        let kind = classify_c_expr(right, bytes, vars);
+        vars.insert(name, kind);
+    }
+}
+
+fn is_c_static_or_placeholder(
+    node: Node<'_>,
+    bytes: &[u8],
+    vars: &HashMap<String, LocalVarKind>,
+) -> bool {
+    let n = unwrap_c_expr(node);
+    match classify_c_expr(n, bytes, vars) {
+        LocalVarKind::StaticLiteral | LocalVarKind::PlaceholderOnly => true,
+        _ => is_placeholder_expr(node_text(n, bytes)),
+    }
+}
+
+fn flatten_c_plus<'a>(node: Node<'a>, bytes: &'a [u8], out: &mut Vec<Node<'a>>) -> bool {
+    let n = unwrap_c_expr(node);
+    if n.kind() == "binary_expression"
+        && n.child_by_field_name("operator")
+            .is_some_and(|op| node_text(op, bytes).trim() == "+")
+        && let (Some(l), Some(r)) = (
+            n.child_by_field_name("left"),
+            n.child_by_field_name("right"),
+        )
+    {
+        flatten_c_plus(l, bytes, out);
+        flatten_c_plus(r, bytes, out);
+        return true;
+    }
+    out.push(n);
+    false
+}
+
+fn classify_c_expr(
+    node: Node<'_>,
+    bytes: &[u8],
+    vars: &HashMap<String, LocalVarKind>,
+) -> LocalVarKind {
+    let n = unwrap_c_expr(node);
+    match n.kind() {
+        "string_literal" | "concatenated_string" | "number_literal" | "true" | "false" | "null" => {
+            LocalVarKind::StaticLiteral
+        }
+        "binary_expression" => {
+            let mut parts = Vec::new();
+            if flatten_c_plus(n, bytes, &mut parts) {
+                let mut static_text = String::new();
+                let mut has_dynamic = false;
+                for p in &parts {
+                    if is_c_string_lit(*p) {
+                        static_text.push_str(unquote_c(node_text(*p, bytes)));
+                    } else if !is_c_static_or_placeholder(*p, bytes, vars) {
+                        has_dynamic = true;
+                    }
+                }
+                if !has_dynamic
+                    && parts.iter().all(|p| {
+                        matches!(
+                            classify_c_expr(*p, bytes, vars),
+                            LocalVarKind::StaticLiteral
+                        )
+                    })
+                {
+                    LocalVarKind::StaticLiteral
+                } else if has_dynamic && looks_like_sql_text(&static_text) {
+                    LocalVarKind::DynamicSql
+                } else if !has_dynamic && looks_like_sql_text(&static_text) {
+                    LocalVarKind::StaticLiteral
+                } else {
+                    LocalVarKind::DynamicString
+                }
+            } else {
+                LocalVarKind::DynamicString
+            }
+        }
+        "call_expression" => {
+            if let Some(func) = n.child_by_field_name("function") {
+                let callee = normalize_ws(node_text(func, bytes));
+                if matches!(callee.as_str(), "std::format" | "format") {
+                    let args = c_call_args(n);
+                    if let Some(&fmt) = args.first()
+                        && is_c_string_lit(unwrap_c_expr(fmt))
+                        && looks_like_sql_text(unquote_c(node_text(fmt, bytes)))
+                    {
+                        let any_dynamic = args
+                            .iter()
+                            .skip(1)
+                            .any(|a| !is_c_static_or_placeholder(*a, bytes, vars));
+                        return if any_dynamic {
+                            LocalVarKind::DynamicSql
+                        } else {
+                            LocalVarKind::StaticLiteral
+                        };
+                    }
+                }
+                if func.kind() == "field_expression"
+                    && func
+                        .child_by_field_name("field")
+                        .is_some_and(|f| node_text(f, bytes) == "c_str")
+                    && let Some(arg) = func.child_by_field_name("argument")
+                {
+                    return classify_c_expr(arg, bytes, vars);
+                }
+            }
+            if is_placeholder_expr(node_text(n, bytes)) {
+                LocalVarKind::PlaceholderOnly
+            } else {
+                LocalVarKind::DynamicString
+            }
+        }
+        "identifier" => {
+            let name = node_text(n, bytes).trim();
+            if let Some(&k) = vars.get(name) {
+                k
+            } else if is_placeholder_expr(name) {
+                LocalVarKind::PlaceholderOnly
+            } else {
+                LocalVarKind::DynamicString
+            }
+        }
+        _ => {
+            if is_placeholder_expr(node_text(n, bytes)) {
+                LocalVarKind::PlaceholderOnly
+            } else {
+                LocalVarKind::DynamicString
+            }
+        }
+    }
+}
+
+fn is_c_zero_or_false(node: Node<'_>, bytes: &[u8]) -> bool {
+    let txt = node_text(unwrap_c_expr(node), bytes)
+        .trim()
+        .to_ascii_lowercase();
+    matches!(txt.as_str(), "0" | "0l" | "0ll" | "0u" | "0ul" | "false")
+}
+
+fn check_c_security_call(
+    call: Node<'_>,
+    bytes: &[u8],
+    in_test: bool,
+    ctx: &mut CCtx,
+    sem: &mut FileSemantics,
+) {
+    let Some(func) = call.child_by_field_name("function") else {
+        return;
+    };
+    let callee = normalize_ws(node_text(func, bytes));
+    let bare = callee.trim_start_matches("::");
+    let args = c_call_args(call);
+
+    // 1-hop buffer tracking: snprintf(buf, n, fmt, ...) / sprintf(buf, fmt, ...)
+    if matches!(
+        bare,
+        "snprintf" | "sprintf" | "std::snprintf" | "std::sprintf"
+    ) {
+        let fmt_idx = if bare.ends_with("snprintf") { 2 } else { 1 };
+        if let (Some(&buf), Some(&fmt)) = (args.first(), args.get(fmt_idx)) {
+            let buf_u = unwrap_c_expr(buf);
+            let fmt_u = unwrap_c_expr(fmt);
+            if buf_u.kind() == "identifier"
+                && is_c_string_lit(fmt_u)
+                && looks_like_sql_text(unquote_c(node_text(fmt_u, bytes)))
+            {
+                let any_dynamic = args
+                    .iter()
+                    .skip(fmt_idx + 1)
+                    .any(|a| !is_c_static_or_placeholder(*a, bytes, &ctx.vars));
+                let kind = if any_dynamic {
+                    LocalVarKind::DynamicSql
+                } else {
+                    LocalVarKind::StaticLiteral
+                };
+                ctx.vars
+                    .insert(node_text(buf_u, bytes).trim().to_string(), kind);
+            }
+        }
+        return;
+    }
+
+    // DebugArtifact: __debugbreak() / raise(SIGTRAP)
+    if bare == "__debugbreak"
+        || (matches!(bare, "raise" | "std::raise")
+            && args
+                .first()
+                .is_some_and(|a| node_text(unwrap_c_expr(*a), bytes).trim() == "SIGTRAP"))
+    {
+        sem.primitives.push(make_primitive(
+            PrimitiveKind::DebugArtifact,
+            node_span(call),
+            in_test,
+            normalize_ws(node_text(call, bytes)),
+        ));
+        return;
+    }
+
+    // TlsVerificationDisabled: curl_easy_setopt / SSL_CTX_set_verify
+    if bare == "curl_easy_setopt"
+        && let (Some(&opt), Some(&val)) = (args.get(1), args.get(2))
+    {
+        let opt_txt = node_text(unwrap_c_expr(opt), bytes).trim();
+        if matches!(opt_txt, "CURLOPT_SSL_VERIFYPEER" | "CURLOPT_SSL_VERIFYHOST")
+            && is_c_zero_or_false(val, bytes)
+        {
+            sem.primitives.push(make_primitive(
+                PrimitiveKind::TlsVerificationDisabled,
+                node_span(call),
+                in_test,
+                normalize_ws(node_text(call, bytes)),
+            ));
+        }
+    } else if matches!(bare, "SSL_CTX_set_verify" | "SSL_set_verify")
+        && args
+            .iter()
+            .any(|a| node_text(unwrap_c_expr(*a), bytes).trim() == "SSL_VERIFY_NONE")
+    {
+        sem.primitives.push(make_primitive(
+            PrimitiveKind::TlsVerificationDisabled,
+            node_span(call),
+            in_test,
+            normalize_ws(node_text(call, bytes)),
+        ));
+    }
+
+    // CommandInjection: system(arg) / popen(arg, ...)
+    if matches!(bare, "system" | "popen" | "std::system")
+        && let Some(&cmd) = args.first()
+        && !matches!(
+            classify_c_expr(cmd, bytes, &ctx.vars),
+            LocalVarKind::StaticLiteral
+        )
+    {
+        sem.primitives.push(make_primitive(
+            PrimitiveKind::CommandInjection,
+            node_span(call),
+            in_test,
+            normalize_ws(node_text(call, bytes)),
+        ));
+    }
+
+    // SqlInterpolation: sqlite3_exec / PQexec / mysql_query (SQL is arg[1])
+    if matches!(bare, "sqlite3_exec" | "PQexec" | "mysql_query")
+        && let Some(&sql_arg) = args.get(1)
+        && matches!(
+            classify_c_expr(sql_arg, bytes, &ctx.vars),
+            LocalVarKind::DynamicSql
+        )
+    {
+        sem.primitives.push(make_primitive(
+            PrimitiveKind::SqlInterpolation,
+            node_span(call),
+            in_test,
+            normalize_ws(node_text(call, bytes)),
+        ));
+    }
 }

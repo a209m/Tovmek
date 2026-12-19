@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use tree_sitter::{Node, Tree};
 
 use crate::ir::{
@@ -6,10 +8,10 @@ use crate::ir::{
 };
 
 use super::{
-    collect_normalized_tokens, comment_directive_body, extract_signature,
+    LocalVarKind, collect_normalized_tokens, comment_directive_body, extract_signature,
     first_non_comment_named_child, has_comment_in_range, has_comment_inside, is_comment_kind,
-    is_statically_falsy_condition, is_stub_message, make_primitive, node_span, node_text,
-    normalize_ws,
+    is_placeholder_expr, is_sql_sink_method, is_statically_falsy_condition, is_stub_message,
+    looks_like_sql_text, make_primitive, node_span, node_text, normalize_ws,
 };
 
 #[derive(Default)]
@@ -20,10 +22,17 @@ struct BodyStats {
     error_handler_count: u32,
 }
 
+#[derive(Clone, Default)]
+struct PhpCtx {
+    vars: HashMap<String, LocalVarKind>,
+    class_auth_guards: u16,
+}
+
 pub fn extract(bytes: &[u8], tree: &Tree, file_is_test: bool, sem: &mut FileSemantics) {
     let root = tree.root_node();
     collect_comments(root, bytes, file_is_test, sem);
-    walk_statements(root, bytes, file_is_test, None, sem);
+    let mut ctx = PhpCtx::default();
+    walk_statements(root, bytes, file_is_test, None, &mut ctx, sem);
 }
 
 fn collect_comments(root: Node<'_>, bytes: &[u8], file_is_test: bool, sem: &mut FileSemantics) {
@@ -76,6 +85,7 @@ fn walk_statements(
     bytes: &[u8],
     in_test: bool,
     owner: Option<&str>,
+    ctx: &mut PhpCtx,
     sem: &mut FileSemantics,
 ) {
     let mut cursor = container.walk();
@@ -83,27 +93,38 @@ fn walk_statements(
         match child.kind() {
             "namespace_definition" => {
                 if let Some(body) = child.child_by_field_name("body") {
-                    walk_statements(body, bytes, in_test, owner, sem);
+                    walk_statements(body, bytes, in_test, owner, ctx, sem);
                 }
             }
             "namespace_use_declaration" => parse_use(child, bytes, sem),
-            "function_definition" => extract_function(child, bytes, in_test, owner, sem),
+            "const_declaration" => {
+                record_php_consts(child, bytes, &mut ctx.vars);
+                let mut dummy = BodyStats::default();
+                scan_node_for_stats(child, bytes, in_test, &mut dummy, ctx, sem);
+            }
+            "function_definition" => {
+                let mut fn_ctx = ctx.clone();
+                extract_function(child, bytes, in_test, owner, &mut fn_ctx, sem);
+            }
             "class_declaration"
             | "interface_declaration"
             | "trait_declaration"
-            | "enum_declaration" => extract_type_decl(child, bytes, in_test, sem),
-            "method_declaration" => extract_method(child, bytes, in_test, owner, sem),
+            | "enum_declaration" => extract_type_decl(child, bytes, in_test, ctx, sem),
+            "method_declaration" => {
+                let mut fn_ctx = ctx.clone();
+                extract_method(child, bytes, in_test, owner, &mut fn_ctx, sem);
+            }
             "expression_statement" => {
                 if let Some(expr) = child.named_child(0)
-                    && !try_extract_pest_test(expr, bytes, in_test, owner, sem)
+                    && !try_extract_pest_test(expr, bytes, in_test, owner, ctx, sem)
                 {
                     let mut dummy = BodyStats::default();
-                    scan_node_for_stats(expr, bytes, in_test, &mut dummy, sem);
+                    scan_node_for_stats(expr, bytes, in_test, &mut dummy, ctx, sem);
                 }
             }
-            "try_statement" | "if_statement" => {
+            "try_statement" | "if_statement" | "return_statement" | "property_declaration" => {
                 let mut dummy = BodyStats::default();
-                scan_node_for_stats(child, bytes, in_test, &mut dummy, sem);
+                scan_node_for_stats(child, bytes, in_test, &mut dummy, ctx, sem);
             }
             _ => {}
         }
@@ -125,7 +146,13 @@ fn parse_use(node: Node<'_>, bytes: &[u8], sem: &mut FileSemantics) {
     }
 }
 
-fn extract_type_decl(node: Node<'_>, bytes: &[u8], in_test: bool, sem: &mut FileSemantics) {
+fn extract_type_decl(
+    node: Node<'_>,
+    bytes: &[u8],
+    in_test: bool,
+    ctx: &PhpCtx,
+    sem: &mut FileSemantics,
+) {
     let Some(name_node) = node.child_by_field_name("name") else {
         return;
     };
@@ -146,6 +173,11 @@ fn extract_type_decl(node: Node<'_>, bytes: &[u8], in_test: bool, sem: &mut File
         name: name.clone(),
         line: span.start_line,
     });
+    let auth_guards = if !in_test {
+        count_auth_attributes(node, bytes)
+    } else {
+        0
+    };
     sem.symbols.push(Symbol {
         name: name.clone(),
         qualified_name: name.clone(),
@@ -160,10 +192,13 @@ fn extract_type_decl(node: Node<'_>, bytes: &[u8], in_test: bool, sem: &mut File
         assertion_count: 0,
         weak_assertion_count: 0,
         guard_count: 0,
+        auth_guard_count: auth_guards,
         error_handler_count: 0,
     });
     if let Some(b) = body {
-        walk_statements(b, bytes, in_test, Some(&name), sem);
+        let mut class_ctx = ctx.clone();
+        class_ctx.class_auth_guards = class_ctx.class_auth_guards.saturating_add(auth_guards);
+        walk_statements(b, bytes, in_test, Some(&name), &mut class_ctx, sem);
     }
 }
 
@@ -172,6 +207,7 @@ fn extract_function(
     bytes: &[u8],
     in_test: bool,
     owner: Option<&str>,
+    ctx: &mut PhpCtx,
     sem: &mut FileSemantics,
 ) {
     let Some(name_node) = node.child_by_field_name("name") else {
@@ -192,7 +228,7 @@ fn extract_function(
     let signature = extract_signature(node, body, bytes);
     let mut stats = BodyStats::default();
     let (tokens, body_hash) = if let Some(b) = body {
-        scan_body_stats(b, bytes, in_test || is_test_fn, &mut stats, sem);
+        scan_body_stats(b, bytes, in_test || is_test_fn, &mut stats, ctx, sem);
         let t = collect_normalized_tokens(b, bytes);
         let h = fnv1a_64_tokens(&t);
         (t, h)
@@ -206,6 +242,11 @@ fn extract_function(
             line: span.start_line,
         });
     }
+    let auth_guards = if !in_test && !is_test_fn {
+        count_auth_attributes(node, bytes)
+    } else {
+        0
+    };
     sem.symbols.push(Symbol {
         name,
         qualified_name,
@@ -220,6 +261,7 @@ fn extract_function(
         assertion_count: stats.assertion_count,
         weak_assertion_count: stats.weak_assertion_count,
         guard_count: stats.guard_count,
+        auth_guard_count: auth_guards,
         error_handler_count: stats.error_handler_count,
     });
 }
@@ -229,6 +271,7 @@ fn extract_method(
     bytes: &[u8],
     in_test: bool,
     owner: Option<&str>,
+    ctx: &mut PhpCtx,
     sem: &mut FileSemantics,
 ) {
     let Some(name_node) = node.child_by_field_name("name") else {
@@ -259,12 +302,18 @@ fn extract_method(
     let signature = extract_signature(node, body, bytes);
     let mut stats = BodyStats::default();
     let (tokens, body_hash) = if let Some(b) = body {
-        scan_body_stats(b, bytes, in_test || is_test_method, &mut stats, sem);
+        scan_body_stats(b, bytes, in_test || is_test_method, &mut stats, ctx, sem);
         let t = collect_normalized_tokens(b, bytes);
         let h = fnv1a_64_tokens(&t);
         (t, h)
     } else {
         (Vec::new(), fnv1a_64_str(""))
+    };
+    let auth_guards = if !in_test && !is_test_method {
+        ctx.class_auth_guards
+            .saturating_add(count_auth_attributes(node, bytes))
+    } else {
+        0
     };
     sem.symbols.push(Symbol {
         name,
@@ -280,6 +329,7 @@ fn extract_method(
         assertion_count: stats.assertion_count,
         weak_assertion_count: stats.weak_assertion_count,
         guard_count: stats.guard_count,
+        auth_guard_count: auth_guards,
         error_handler_count: stats.error_handler_count,
     });
 }
@@ -289,6 +339,7 @@ fn try_extract_pest_test(
     bytes: &[u8],
     in_test: bool,
     owner: Option<&str>,
+    ctx: &PhpCtx,
     sem: &mut FileSemantics,
 ) -> bool {
     if !in_test {
@@ -351,7 +402,8 @@ fn try_extract_pest_test(
     }
     let mut stats = BodyStats::default();
     let cb = arg_nodes[1];
-    scan_node_for_stats(cb, bytes, true, &mut stats, sem);
+    let mut cb_ctx = ctx.clone();
+    scan_node_for_stats(cb, bytes, true, &mut stats, &mut cb_ctx, sem);
     let tokens = collect_normalized_tokens(cb, bytes);
     let body_hash = fnv1a_64_tokens(&tokens);
     let signature = format!("{callee}('{title}')");
@@ -369,6 +421,7 @@ fn try_extract_pest_test(
         assertion_count: stats.assertion_count,
         weak_assertion_count: stats.weak_assertion_count,
         guard_count: stats.guard_count,
+        auth_guard_count: 0,
         error_handler_count: stats.error_handler_count,
     });
     true
@@ -402,6 +455,41 @@ fn has_test_attribute(node: Node<'_>, bytes: &[u8]) -> bool {
     false
 }
 
+fn count_auth_attributes(node: Node<'_>, bytes: &[u8]) -> u16 {
+    let mut count = 0u16;
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if child.kind() != "attribute_list" {
+            continue;
+        }
+        let mut lc = child.walk();
+        for group in child.named_children(&mut lc) {
+            if group.kind() != "attribute_group" {
+                continue;
+            }
+            let mut gc = group.walk();
+            for attr in group.named_children(&mut gc) {
+                if attr.kind() != "attribute" {
+                    continue;
+                }
+                let txt = normalize_ws(node_text(attr, bytes));
+                let name = attr
+                    .child_by_field_name("name")
+                    .map(|n| node_text(n, bytes))
+                    .unwrap_or("");
+                let short = name.rsplit('\\').next().unwrap_or(name);
+                if crate::lang::is_auth_guard_name(short)
+                    || (short.eq_ignore_ascii_case("middleware")
+                        && crate::lang::is_auth_guard_name(&txt))
+                {
+                    count = count.saturating_add(1);
+                }
+            }
+        }
+    }
+    count
+}
+
 fn find_skip_attribute<'a>(node: Node<'a>, bytes: &[u8]) -> Option<(Node<'a>, String)> {
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
@@ -420,11 +508,12 @@ fn scan_body_stats(
     bytes: &[u8],
     in_test: bool,
     stats: &mut BodyStats,
+    ctx: &mut PhpCtx,
     sem: &mut FileSemantics,
 ) {
     let mut cursor = body.walk();
     for child in body.named_children(&mut cursor) {
-        scan_node_for_stats(child, bytes, in_test, stats, sem);
+        scan_node_for_stats(child, bytes, in_test, stats, ctx, sem);
     }
 }
 
@@ -433,9 +522,16 @@ fn scan_node_for_stats(
     bytes: &[u8],
     in_test: bool,
     stats: &mut BodyStats,
+    ctx: &mut PhpCtx,
     sem: &mut FileSemantics,
 ) {
     match node.kind() {
+        "assignment_expression" => {
+            record_php_assign(node, bytes, &mut ctx.vars);
+        }
+        "array_creation_expression" => {
+            check_php_array(node, bytes, in_test, sem);
+        }
         "catch_clause" => {
             if let Some(body) = node.child_by_field_name("body") {
                 let empty = first_non_comment_named_child(body).is_none();
@@ -451,7 +547,7 @@ fn scan_node_for_stats(
                 } else if !empty {
                     stats.error_handler_count += 1;
                 }
-                scan_body_stats(body, bytes, in_test, stats, sem);
+                scan_body_stats(body, bytes, in_test, stats, ctx, sem);
             }
             return;
         }
@@ -480,6 +576,7 @@ fn scan_node_for_stats(
             }
         }
         "member_call_expression" | "scoped_call_expression" => {
+            check_php_method_call(node, bytes, in_test, ctx, sem);
             if let Some(name_node) = node.child_by_field_name("name") {
                 let name = node_text(name_node, bytes);
                 if name.starts_with("assert") {
@@ -500,6 +597,7 @@ fn scan_node_for_stats(
             }
         }
         "function_call_expression" => {
+            check_php_fn_call(node, bytes, in_test, ctx, sem);
             if let Some(func) = node.child_by_field_name("function") {
                 let callee = normalize_ws(node_text(func, bytes));
                 if matches!(callee.as_str(), "assert" | "expect") {
@@ -516,7 +614,7 @@ fn scan_node_for_stats(
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         if !is_comment_kind(child.kind()) {
-            scan_node_for_stats(child, bytes, in_test, stats, sem);
+            scan_node_for_stats(child, bytes, in_test, stats, ctx, sem);
         }
     }
 }
@@ -553,4 +651,598 @@ fn first_arg_is_true(call: Node<'_>, bytes: &[u8]) -> bool {
         .trim_matches(|c| c == '(' || c == ')')
         .trim()
         .eq_ignore_ascii_case("true")
+}
+
+fn unquote_php(s: &str) -> &str {
+    s.trim().trim_matches(|c| c == '\'' || c == '"')
+}
+
+fn unwrap_php_parens<'a>(mut node: Node<'a>) -> Node<'a> {
+    while node.kind() == "parenthesized_expression" {
+        let Some(inner) = node.named_child(0) else {
+            break;
+        };
+        node = inner;
+    }
+    node
+}
+
+fn php_arg_expr(arg: Node<'_>) -> Option<Node<'_>> {
+    if arg.kind() == "argument" {
+        let name_id = arg.child_by_field_name("name").map(|n| n.id());
+        let ref_id = arg
+            .child_by_field_name("reference_modifier")
+            .map(|n| n.id());
+        let mut cursor = arg.walk();
+        arg.named_children(&mut cursor)
+            .find(|ch| Some(ch.id()) != name_id && Some(ch.id()) != ref_id)
+    } else {
+        Some(arg)
+    }
+}
+
+fn php_call_args<'a>(call: Node<'a>) -> Vec<Node<'a>> {
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return Vec::new();
+    };
+    let mut cursor = args.walk();
+    args.named_children(&mut cursor)
+        .filter_map(php_arg_expr)
+        .collect()
+}
+
+fn is_php_false_or_zero(node: Node<'_>, bytes: &[u8], allow_zero: bool) -> bool {
+    let n = unwrap_php_parens(node);
+    let txt = node_text(n, bytes).trim();
+    txt.eq_ignore_ascii_case("false") || (allow_zero && txt == "0")
+}
+
+fn is_php_true(node: Node<'_>, bytes: &[u8]) -> bool {
+    node_text(unwrap_php_parens(node), bytes)
+        .trim()
+        .eq_ignore_ascii_case("true")
+}
+
+fn is_php_string_node(node: Node<'_>) -> bool {
+    matches!(node.kind(), "string" | "heredoc" | "nowdoc")
+}
+
+fn php_static_string_text(node: Node<'_>, bytes: &[u8]) -> Option<String> {
+    if is_php_string_node(node) {
+        return Some(unquote_php(node_text(node, bytes)).to_string());
+    }
+    if node.kind() == "encapsed_string" {
+        let (static_text, interps) = split_php_encapsed(node, bytes);
+        if interps.is_empty() {
+            return Some(static_text);
+        }
+    }
+    None
+}
+
+fn record_php_consts(node: Node<'_>, bytes: &[u8], vars: &mut HashMap<String, LocalVarKind>) {
+    let mut cursor = node.walk();
+    for ch in node.named_children(&mut cursor) {
+        if ch.kind() == "const_element"
+            && let (Some(name_n), Some(val_n)) = (ch.named_child(0), ch.named_child(1))
+        {
+            let name = node_text(name_n, bytes).trim().to_string();
+            let kind = classify_php_expr(val_n, bytes, vars);
+            vars.insert(name, kind);
+        }
+    }
+}
+
+fn record_php_assign(node: Node<'_>, bytes: &[u8], vars: &mut HashMap<String, LocalVarKind>) {
+    let (Some(left), Some(right)) = (
+        node.child_by_field_name("left"),
+        node.child_by_field_name("right"),
+    ) else {
+        return;
+    };
+    if left.kind() == "variable_name" {
+        let name = node_text(left, bytes).trim().to_string();
+        let kind = classify_php_expr(right, bytes, vars);
+        vars.insert(name, kind);
+    }
+}
+
+fn split_php_encapsed<'a>(node: Node<'a>, bytes: &'a [u8]) -> (String, Vec<Node<'a>>) {
+    let mut static_text = String::new();
+    let mut interps = Vec::new();
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        match child.kind() {
+            "string_content" | "escape_sequence" => {
+                static_text.push_str(node_text(child, bytes));
+            }
+            _ => {
+                interps.push(child);
+                static_text.push(' ');
+            }
+        }
+    }
+    (static_text, interps)
+}
+
+fn is_php_static_or_placeholder(
+    node: Node<'_>,
+    bytes: &[u8],
+    vars: &HashMap<String, LocalVarKind>,
+) -> bool {
+    let n = unwrap_php_parens(node);
+    match classify_php_expr(n, bytes, vars) {
+        LocalVarKind::StaticLiteral | LocalVarKind::PlaceholderOnly => true,
+        _ => {
+            let txt = node_text(n, bytes);
+            is_placeholder_expr(txt) || is_php_placeholder_expr(txt)
+        }
+    }
+}
+
+fn is_php_placeholder_expr(text: &str) -> bool {
+    let s = normalize_ws(text).to_ascii_lowercase();
+    (s.contains("array_fill") && s.contains('?'))
+        || (s.contains("str_repeat") && s.contains('?'))
+        || (s.contains("implode(") && s.contains('?'))
+}
+
+fn flatten_php_concat<'a>(node: Node<'a>, bytes: &'a [u8], out: &mut Vec<Node<'a>>) -> bool {
+    let n = unwrap_php_parens(node);
+    if n.kind() == "binary_expression"
+        && n.child_by_field_name("operator")
+            .is_some_and(|op| node_text(op, bytes).trim() == ".")
+        && let (Some(l), Some(r)) = (
+            n.child_by_field_name("left"),
+            n.child_by_field_name("right"),
+        )
+    {
+        flatten_php_concat(l, bytes, out);
+        flatten_php_concat(r, bytes, out);
+        return true;
+    }
+    out.push(n);
+    false
+}
+
+fn classify_php_expr(
+    node: Node<'_>,
+    bytes: &[u8],
+    vars: &HashMap<String, LocalVarKind>,
+) -> LocalVarKind {
+    let n = unwrap_php_parens(node);
+    match n.kind() {
+        "string" | "nowdoc" | "integer" | "float" | "boolean" | "null" => {
+            LocalVarKind::StaticLiteral
+        }
+        "encapsed_string" => {
+            let (static_text, interps) = split_php_encapsed(n, bytes);
+            if interps.is_empty() {
+                return LocalVarKind::StaticLiteral;
+            }
+            if interps.iter().all(|e| {
+                matches!(
+                    classify_php_expr(*e, bytes, vars),
+                    LocalVarKind::StaticLiteral
+                )
+            }) {
+                return LocalVarKind::StaticLiteral;
+            }
+            if looks_like_sql_text(&static_text) {
+                if interps
+                    .iter()
+                    .all(|e| is_php_static_or_placeholder(*e, bytes, vars))
+                {
+                    LocalVarKind::StaticLiteral
+                } else {
+                    LocalVarKind::DynamicSql
+                }
+            } else {
+                LocalVarKind::DynamicString
+            }
+        }
+        "binary_expression" => {
+            let mut parts = Vec::new();
+            if flatten_php_concat(n, bytes, &mut parts) {
+                let mut static_text = String::new();
+                let mut has_dynamic = false;
+                for p in &parts {
+                    if is_php_string_node(*p) {
+                        static_text.push_str(unquote_php(node_text(*p, bytes)));
+                    } else if p.kind() == "encapsed_string" {
+                        let (st, interps) = split_php_encapsed(*p, bytes);
+                        static_text.push_str(&st);
+                        if !interps
+                            .iter()
+                            .all(|e| is_php_static_or_placeholder(*e, bytes, vars))
+                        {
+                            has_dynamic = true;
+                        }
+                    } else if !is_php_static_or_placeholder(*p, bytes, vars) {
+                        has_dynamic = true;
+                    }
+                }
+                if !has_dynamic
+                    && parts.iter().all(|p| {
+                        matches!(
+                            classify_php_expr(*p, bytes, vars),
+                            LocalVarKind::StaticLiteral
+                        )
+                    })
+                {
+                    LocalVarKind::StaticLiteral
+                } else if has_dynamic && looks_like_sql_text(&static_text) {
+                    LocalVarKind::DynamicSql
+                } else if !has_dynamic && looks_like_sql_text(&static_text) {
+                    LocalVarKind::StaticLiteral
+                } else {
+                    LocalVarKind::DynamicString
+                }
+            } else {
+                LocalVarKind::DynamicString
+            }
+        }
+        "function_call_expression" => {
+            if let Some(func) = n.child_by_field_name("function") {
+                let callee = normalize_ws(node_text(func, bytes));
+                let bare = callee.trim_start_matches('\\');
+                if bare == "sprintf" {
+                    let args = php_call_args(n);
+                    if let Some(&fmt) = args.first()
+                        && let Some(fmt_text) =
+                            php_static_string_text(unwrap_php_parens(fmt), bytes)
+                        && looks_like_sql_text(&fmt_text)
+                    {
+                        let any_dynamic = args
+                            .iter()
+                            .skip(1)
+                            .any(|a| !is_php_static_or_placeholder(*a, bytes, vars));
+                        return if any_dynamic {
+                            LocalVarKind::DynamicSql
+                        } else {
+                            LocalVarKind::StaticLiteral
+                        };
+                    }
+                }
+            }
+            let txt = node_text(n, bytes);
+            if is_placeholder_expr(txt) || is_php_placeholder_expr(txt) {
+                LocalVarKind::PlaceholderOnly
+            } else {
+                LocalVarKind::DynamicString
+            }
+        }
+        "variable_name" | "name" => {
+            let name = node_text(n, bytes).trim();
+            if let Some(&k) = vars.get(name) {
+                k
+            } else if is_placeholder_expr(name) {
+                LocalVarKind::PlaceholderOnly
+            } else {
+                LocalVarKind::DynamicString
+            }
+        }
+        _ => {
+            let txt = node_text(n, bytes);
+            if is_placeholder_expr(txt) || is_php_placeholder_expr(txt) {
+                LocalVarKind::PlaceholderOnly
+            } else {
+                LocalVarKind::DynamicString
+            }
+        }
+    }
+}
+
+fn php_array_kv<'a>(elem: Node<'a>, bytes: &'a [u8]) -> (Option<&'a str>, Option<Node<'a>>) {
+    let mut cursor = elem.walk();
+    let children: Vec<Node<'_>> = elem.named_children(&mut cursor).collect();
+    if children.len() >= 2 {
+        let key = unquote_php(node_text(children[0], bytes));
+        (Some(key), Some(children[1]))
+    } else {
+        (None, children.first().copied())
+    }
+}
+
+fn php_array_contains_star(node: Node<'_>, bytes: &[u8]) -> bool {
+    let n = unwrap_php_parens(node);
+    if n.kind() != "array_creation_expression" {
+        return false;
+    }
+    let mut cursor = n.walk();
+    n.named_children(&mut cursor).any(|elem| {
+        if elem.kind() != "array_element_initializer" {
+            return false;
+        }
+        let (_, val) = php_array_kv(elem, bytes);
+        val.is_some_and(|v| {
+            php_static_string_text(unwrap_php_parens(v), bytes).as_deref() == Some("*")
+        })
+    })
+}
+
+fn is_inside_php_http_call(arr: Node<'_>, bytes: &[u8]) -> bool {
+    let mut cur = arr.parent();
+    while let Some(n) = cur {
+        match n.kind() {
+            "object_creation_expression" => {
+                let text = normalize_ws(node_text(n, bytes));
+                let head = text.split('(').next().unwrap_or("");
+                let class_name = head
+                    .strip_prefix("new ")
+                    .unwrap_or(head)
+                    .trim()
+                    .trim_start_matches('\\');
+                let short = class_name.rsplit('\\').next().unwrap_or(class_name);
+                if short == "Client" {
+                    return true;
+                }
+                return false;
+            }
+            "scoped_call_expression" => {
+                let scope = n
+                    .child_by_field_name("scope")
+                    .map(|s| normalize_ws(node_text(s, bytes)))
+                    .unwrap_or_default();
+                let short_scope = scope.rsplit('\\').next().unwrap_or(&scope);
+                let name = n
+                    .child_by_field_name("name")
+                    .map(|m| node_text(m, bytes))
+                    .unwrap_or("");
+                if short_scope == "Http" && name == "withOptions" {
+                    return true;
+                }
+                return false;
+            }
+            "member_call_expression" => {
+                let name = n
+                    .child_by_field_name("name")
+                    .map(|m| node_text(m, bytes))
+                    .unwrap_or("");
+                if matches!(
+                    name,
+                    "request"
+                        | "get"
+                        | "post"
+                        | "put"
+                        | "patch"
+                        | "delete"
+                        | "send"
+                        | "withOptions"
+                ) {
+                    return true;
+                }
+                return false;
+            }
+            "argument"
+            | "arguments"
+            | "parenthesized_expression"
+            | "array_element_initializer"
+            | "array_creation_expression" => {}
+            _ => return false,
+        }
+        cur = n.parent();
+    }
+    false
+}
+
+fn check_php_array(arr: Node<'_>, bytes: &[u8], in_test: bool, sem: &mut FileSemantics) {
+    let mut has_alg_key = false;
+    let mut has_wildcard_origins = false;
+    let mut has_supports_creds = false;
+    let mut entries: Vec<(Node<'_>, &str, Node<'_>)> = Vec::new();
+
+    let mut cursor = arr.walk();
+    for elem in arr.named_children(&mut cursor) {
+        if elem.kind() != "array_element_initializer" {
+            continue;
+        }
+        let (Some(key), Some(val)) = php_array_kv(elem, bytes) else {
+            continue;
+        };
+        if key == "alg" {
+            has_alg_key = true;
+        }
+        entries.push((elem, key, val));
+    }
+
+    for (elem, key, val) in entries {
+        let v = unwrap_php_parens(val);
+        match key {
+            "CURLOPT_SSL_VERIFYPEER" | "CURLOPT_SSL_VERIFYHOST"
+                if is_php_false_or_zero(v, bytes, true) =>
+            {
+                sem.primitives.push(make_primitive(
+                    PrimitiveKind::TlsVerificationDisabled,
+                    node_span(elem),
+                    in_test,
+                    normalize_ws(node_text(elem, bytes)),
+                ));
+            }
+            "verify" if is_php_false_or_zero(v, bytes, false) => {
+                if has_alg_key {
+                    sem.primitives.push(make_primitive(
+                        PrimitiveKind::AuthBypass,
+                        node_span(elem),
+                        in_test,
+                        normalize_ws(node_text(elem, bytes)),
+                    ));
+                } else if is_inside_php_http_call(arr, bytes) {
+                    sem.primitives.push(make_primitive(
+                        PrimitiveKind::TlsVerificationDisabled,
+                        node_span(elem),
+                        in_test,
+                        normalize_ws(node_text(elem, bytes)),
+                    ));
+                }
+            }
+            "alg"
+                if php_static_string_text(v, bytes)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("none")) =>
+            {
+                sem.primitives.push(make_primitive(
+                    PrimitiveKind::AuthBypass,
+                    node_span(elem),
+                    in_test,
+                    normalize_ws(node_text(elem, bytes)),
+                ));
+            }
+            "allowed_origins"
+                if php_static_string_text(v, bytes).as_deref() == Some("*")
+                    || php_array_contains_star(v, bytes) =>
+            {
+                has_wildcard_origins = true;
+            }
+            "supports_credentials" if is_php_true(v, bytes) => {
+                has_supports_creds = true;
+            }
+            _ => {}
+        }
+    }
+
+    if has_wildcard_origins && has_supports_creds {
+        sem.primitives.push(make_primitive(
+            PrimitiveKind::CorsWildcardCredentials,
+            node_span(arr),
+            in_test,
+            normalize_ws(node_text(arr, bytes)),
+        ));
+    }
+}
+
+fn contains_bounded_word_ci(haystack: &str, needle: &str) -> bool {
+    let lower = haystack.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = lower[start..].find(needle) {
+        let abs = start + pos;
+        let end = abs + needle.len();
+        let before_ok = abs == 0 || !bytes[abs - 1].is_ascii_alphabetic();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphabetic();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + needle.len();
+    }
+    false
+}
+
+fn check_php_method_call(
+    call: Node<'_>,
+    bytes: &[u8],
+    in_test: bool,
+    ctx: &PhpCtx,
+    sem: &mut FileSemantics,
+) {
+    let Some(name_node) = call.child_by_field_name("name") else {
+        return;
+    };
+    let name = node_text(name_node, bytes).trim();
+    let args = php_call_args(call);
+
+    // File-level auth middleware: $this->middleware(...auth...) / Route::middleware(...auth...)
+    if !in_test
+        && name == "middleware"
+        && let Some(args_node) = call.child_by_field_name("arguments")
+        && crate::lang::is_auth_guard_name(node_text(args_node, bytes))
+    {
+        sem.file_auth_guard_count = sem.file_auth_guard_count.saturating_add(1);
+    }
+
+    // AuthBypass: ->withoutMiddleware(...)
+    if name == "withoutMiddleware"
+        && let Some(args_node) = call.child_by_field_name("arguments")
+    {
+        let txt = node_text(args_node, bytes);
+        let lower = txt.to_ascii_lowercase();
+        if lower.contains("auth")
+            || lower.contains("verified")
+            || lower.contains("csrf")
+            || contains_bounded_word_ci(txt, "can")
+        {
+            sem.primitives.push(make_primitive(
+                PrimitiveKind::AuthBypass,
+                node_span(call),
+                in_test,
+                normalize_ws(node_text(call, bytes)),
+            ));
+        }
+    }
+
+    // SqlInterpolation: query/exec/raw/select/statement/unprepared
+    if (is_sql_sink_method(name) || matches!(name, "select" | "statement" | "unprepared"))
+        && let Some(&sql_arg) = args.first()
+        && matches!(
+            classify_php_expr(sql_arg, bytes, &ctx.vars),
+            LocalVarKind::DynamicSql
+        )
+    {
+        sem.primitives.push(make_primitive(
+            PrimitiveKind::SqlInterpolation,
+            node_span(call),
+            in_test,
+            normalize_ws(node_text(call, bytes)),
+        ));
+    }
+}
+
+fn check_php_fn_call(
+    call: Node<'_>,
+    bytes: &[u8],
+    in_test: bool,
+    ctx: &PhpCtx,
+    sem: &mut FileSemantics,
+) {
+    let Some(func) = call.child_by_field_name("function") else {
+        return;
+    };
+    let callee = normalize_ws(node_text(func, bytes));
+    let bare = callee.trim_start_matches('\\');
+    let args = php_call_args(call);
+
+    // DebugArtifact
+    if matches!(bare, "dd" | "var_dump" | "ray") {
+        sem.primitives.push(make_primitive(
+            PrimitiveKind::DebugArtifact,
+            node_span(call),
+            in_test,
+            normalize_ws(node_text(call, bytes)),
+        ));
+        return;
+    }
+
+    // TlsVerificationDisabled: curl_setopt(..., CURLOPT_SSL_VERIFYPEER|HOST, false|0)
+    if bare == "curl_setopt"
+        && let (Some(&opt), Some(&val)) = (args.get(1), args.get(2))
+    {
+        let opt_txt = node_text(opt, bytes).trim();
+        if matches!(opt_txt, "CURLOPT_SSL_VERIFYPEER" | "CURLOPT_SSL_VERIFYHOST")
+            && is_php_false_or_zero(val, bytes, true)
+        {
+            sem.primitives.push(make_primitive(
+                PrimitiveKind::TlsVerificationDisabled,
+                node_span(call),
+                in_test,
+                normalize_ws(node_text(call, bytes)),
+            ));
+        }
+    }
+
+    // CommandInjection
+    if matches!(
+        bare,
+        "shell_exec" | "exec" | "system" | "passthru" | "proc_open"
+    ) && let Some(&cmd) = args.first()
+        && !matches!(
+            classify_php_expr(cmd, bytes, &ctx.vars),
+            LocalVarKind::StaticLiteral
+        )
+    {
+        sem.primitives.push(make_primitive(
+            PrimitiveKind::CommandInjection,
+            node_span(call),
+            in_test,
+            normalize_ws(node_text(call, bytes)),
+        ));
+    }
 }

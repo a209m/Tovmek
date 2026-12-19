@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use serde::Serialize;
 
 use crate::ir::{
-    ErrorSpan, FileSemantics, IgnoreDirective, PrimitiveKind, RiskPrimitive, Span, Symbol,
+    ErrorSpan, FileSemantics, IgnoreDirective, Import, PrimitiveKind, RiskPrimitive, Span, Symbol,
     SymbolKind, Visibility,
 };
 
@@ -52,6 +52,9 @@ pub struct SymbolDelta {
     pub old_guards: u32,
     pub new_guards: u32,
     pub guard_delta: i64,
+    pub old_auth_guards: u16,
+    pub new_auth_guards: u16,
+    pub auth_guard_delta: i64,
     pub old_error_handlers: u32,
     pub new_error_handlers: u32,
     pub error_handler_delta: i64,
@@ -79,6 +82,8 @@ pub struct FileDelta {
     pub new_syntax_errors: Vec<ErrorSpan>,
     pub ignores: Vec<IgnoreDirective>,
     pub new_test_spans: Vec<(usize, usize)>,
+    pub file_level_auth_guards_added: bool,
+    pub added_imports: Vec<Import>,
     pub imports_changed: bool,
     pub exports_changed: bool,
     pub had_semantics: bool,
@@ -454,7 +459,10 @@ fn stage_a_file<'a>(
         let ns = &new_syms[ni];
         let sig_changed =
             os.sig_hash != ns.sig_hash && !signatures_token_equal(&os.signature, &ns.signature);
-        let change = if !sig_changed && os.body_hash == ns.body_hash {
+        let change = if !sig_changed
+            && os.body_hash == ns.body_hash
+            && os.auth_guard_count == ns.auth_guard_count
+        {
             DeltaKind::FormattingOnly
         } else if sig_changed {
             DeltaKind::SignatureChanged {
@@ -491,6 +499,9 @@ fn stage_a_file<'a>(
             old_guards: os.guard_count,
             new_guards: ns.guard_count,
             guard_delta: i64::from(ns.guard_count) - i64::from(os.guard_count),
+            old_auth_guards: os.auth_guard_count,
+            new_auth_guards: ns.auth_guard_count,
+            auth_guard_delta: i64::from(ns.auth_guard_count) - i64::from(os.auth_guard_count),
             old_error_handlers: os.error_handler_count,
             new_error_handlers: ns.error_handler_count,
             error_handler_delta: i64::from(ns.error_handler_count)
@@ -525,6 +536,9 @@ fn stage_a_file<'a>(
             old_guards: os.guard_count,
             new_guards: 0,
             guard_delta: -i64::from(os.guard_count),
+            old_auth_guards: os.auth_guard_count,
+            new_auth_guards: 0,
+            auth_guard_delta: -i64::from(os.auth_guard_count),
             old_error_handlers: os.error_handler_count,
             new_error_handlers: 0,
             error_handler_delta: -i64::from(os.error_handler_count),
@@ -558,6 +572,9 @@ fn stage_a_file<'a>(
             old_guards: 0,
             new_guards: ns.guard_count,
             guard_delta: i64::from(ns.guard_count),
+            old_auth_guards: 0,
+            new_auth_guards: ns.auth_guard_count,
+            auth_guard_delta: i64::from(ns.auth_guard_count),
             old_error_handlers: 0,
             new_error_handlers: ns.error_handler_count,
             error_handler_delta: i64::from(ns.error_handler_count),
@@ -634,6 +651,28 @@ fn stage_a_file<'a>(
 
     let ignores = new_sem.map(|s| s.ignores.clone()).unwrap_or_default();
     let new_test_spans = new_sem.map(|s| s.test_spans.clone()).unwrap_or_default();
+    let file_level_auth_guards_added = match (old_sem, new_sem) {
+        (Some(o), Some(n)) => n.file_auth_guard_count > o.file_auth_guard_count,
+        _ => false,
+    };
+    let added_imports = match new_sem {
+        Some(n) => {
+            let old_sources: HashSet<String> = old_sem
+                .map(|o| {
+                    o.imports
+                        .iter()
+                        .map(|i| normalize_import_source(&i.source))
+                        .collect()
+                })
+                .unwrap_or_default();
+            n.imports
+                .iter()
+                .filter(|i| !old_sources.contains(&normalize_import_source(&i.source)))
+                .cloned()
+                .collect()
+        }
+        None => Vec::new(),
+    };
 
     let delta = FileDelta {
         path: path.to_string(),
@@ -644,6 +683,8 @@ fn stage_a_file<'a>(
         new_syntax_errors: new_errs.to_vec(),
         ignores,
         new_test_spans,
+        file_level_auth_guards_added,
+        added_imports,
         imports_changed,
         exports_changed,
         had_semantics: old_sem.is_some() || new_sem.is_some(),
@@ -654,6 +695,10 @@ fn stage_a_file<'a>(
     };
 
     (delta, added_refs, removed_refs)
+}
+
+fn normalize_import_source(source: &str) -> String {
+    source.trim().replace('\\', "/")
 }
 
 fn effective_assertions(sym: &Symbol, file_syms: &[Symbol]) -> u32 {

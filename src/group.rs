@@ -453,7 +453,7 @@ fn classify_bucket(f: &GroupFileInput<'_>) -> (ReviewBucket, Vec<String>) {
     let has_weakening = f.findings.iter().any(|x| {
         matches!(
             x.rule_id,
-            "error-handling-weakened" | "guard-clause-removed"
+            "error-handling-weakened" | "guard-clause-removed" | "auth-guard-removed"
         )
     });
     let has_body_change = f

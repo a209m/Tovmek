@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use tree_sitter::{Node, Tree};
 
 use crate::ir::{
@@ -6,10 +8,10 @@ use crate::ir::{
 };
 
 use super::{
-    collect_normalized_tokens, comment_directive_body, extract_signature,
+    LocalVarKind, collect_normalized_tokens, comment_directive_body, extract_signature,
     first_non_comment_named_child, has_comment_in_range, has_comment_inside, is_comment_kind,
-    is_statically_falsy_condition, is_stub_message, make_primitive, node_span, node_text,
-    normalize_ws,
+    is_placeholder_expr, is_sql_sink_method, is_statically_falsy_condition, is_stub_message,
+    looks_like_sql_text, make_primitive, node_span, node_text, normalize_ws,
 };
 
 #[derive(Default)]
@@ -20,10 +22,17 @@ struct BodyStats {
     error_handler_count: u32,
 }
 
+#[derive(Clone, Default)]
+struct JavaCtx {
+    vars: HashMap<String, LocalVarKind>,
+    class_auth_guards: u16,
+}
+
 pub fn extract(bytes: &[u8], tree: &Tree, file_is_test: bool, sem: &mut FileSemantics) {
     let root = tree.root_node();
     collect_comments(root, bytes, file_is_test, sem);
-    walk_declarations(root, bytes, file_is_test, false, None, sem);
+    let mut ctx = JavaCtx::default();
+    walk_declarations(root, bytes, file_is_test, false, None, &mut ctx, sem);
 }
 
 fn collect_comments(root: Node<'_>, bytes: &[u8], file_is_test: bool, sem: &mut FileSemantics) {
@@ -70,6 +79,7 @@ fn walk_declarations(
     in_test: bool,
     in_interface: bool,
     owner: Option<&str>,
+    ctx: &mut JavaCtx,
     sem: &mut FileSemantics,
 ) {
     let mut cursor = container.walk();
@@ -91,15 +101,30 @@ fn walk_declarations(
                     line: child.start_position().row + 1,
                 });
             }
+            "field_declaration" => {
+                let mut fc = child.walk();
+                for ch in child.named_children(&mut fc) {
+                    if ch.kind() == "variable_declarator" {
+                        record_java_var_decl(ch, bytes, &mut ctx.vars);
+                        if let Some(val) = ch.child_by_field_name("value") {
+                            let mut dummy = BodyStats::default();
+                            scan_node_for_stats(val, bytes, in_test, &mut dummy, ctx, sem);
+                        }
+                    }
+                }
+            }
             "class_declaration"
             | "interface_declaration"
             | "enum_declaration"
             | "record_declaration"
-            | "annotation_type_declaration" => extract_type_decl(child, bytes, in_test, owner, sem),
+            | "annotation_type_declaration" => {
+                extract_type_decl(child, bytes, in_test, owner, ctx, sem);
+            }
             "method_declaration"
             | "constructor_declaration"
             | "compact_constructor_declaration" => {
-                extract_method(child, bytes, in_test, in_interface, owner, sem);
+                let mut fn_ctx = ctx.clone();
+                extract_method(child, bytes, in_test, in_interface, owner, &mut fn_ctx, sem);
             }
             _ => {}
         }
@@ -111,6 +136,7 @@ fn extract_type_decl(
     bytes: &[u8],
     in_test: bool,
     owner: Option<&str>,
+    ctx: &JavaCtx,
     sem: &mut FileSemantics,
 ) {
     let Some(name_node) = node.child_by_field_name("name") else {
@@ -155,17 +181,39 @@ fn extract_type_decl(
         assertion_count: 0,
         weak_assertion_count: 0,
         guard_count: 0,
+        auth_guard_count: mods.auth_guards,
         error_handler_count: 0,
     });
     if let Some(b) = body {
+        let mut class_ctx = ctx.clone();
+        if !in_test {
+            class_ctx.class_auth_guards =
+                class_ctx.class_auth_guards.saturating_add(mods.auth_guards);
+        }
         // Enum body has `enum_body_declarations` nested inside.
         let mut bc = b.walk();
         for ch in b.named_children(&mut bc) {
             if ch.kind() == "enum_body_declarations" {
-                walk_declarations(ch, bytes, in_test, is_iface, Some(&qualified_name), sem);
+                walk_declarations(
+                    ch,
+                    bytes,
+                    in_test,
+                    is_iface,
+                    Some(&qualified_name),
+                    &mut class_ctx,
+                    sem,
+                );
             }
         }
-        walk_declarations(b, bytes, in_test, is_iface, Some(&qualified_name), sem);
+        walk_declarations(
+            b,
+            bytes,
+            in_test,
+            is_iface,
+            Some(&qualified_name),
+            &mut class_ctx,
+            sem,
+        );
     }
 }
 
@@ -175,6 +223,7 @@ fn extract_method(
     in_test: bool,
     in_interface: bool,
     owner: Option<&str>,
+    ctx: &mut JavaCtx,
     sem: &mut FileSemantics,
 ) {
     let Some(name_node) = node.child_by_field_name("name") else {
@@ -187,16 +236,33 @@ fn extract_method(
     };
     let mods = parse_modifiers(node, bytes, in_interface, in_test, sem);
     let is_test_method = mods.is_test || (in_test && name.starts_with("test"));
+    let auth_guards = if !in_test && !is_test_method {
+        ctx.class_auth_guards.saturating_add(mods.auth_guards)
+    } else {
+        0
+    };
     let kind = if is_test_method {
         SymbolKind::Test
     } else {
         SymbolKind::Method
     };
     let body = node.child_by_field_name("body");
+    if name == "checkServerTrusted"
+        && let Some(b) = body
+        && first_non_comment_named_child(b).is_none()
+    {
+        sem.primitives.push(make_primitive(
+            PrimitiveKind::TlsVerificationDisabled,
+            node_span(node),
+            in_test || is_test_method,
+            "empty checkServerTrusted",
+        ));
+    }
     let signature = extract_signature(node, body, bytes);
     let mut stats = BodyStats::default();
     let (tokens, body_hash) = if let Some(b) = body {
-        scan_body_stats(b, bytes, in_test || is_test_method, &mut stats, sem);
+        check_java_cors_block(b, bytes, in_test || is_test_method, sem);
+        scan_body_stats(b, bytes, in_test || is_test_method, &mut stats, ctx, sem);
         let t = collect_normalized_tokens(b, bytes);
         let h = fnv1a_64_tokens(&t);
         (t, h)
@@ -221,6 +287,7 @@ fn extract_method(
         assertion_count: stats.assertion_count,
         weak_assertion_count: stats.weak_assertion_count,
         guard_count: stats.guard_count,
+        auth_guard_count: auth_guards,
         error_handler_count: stats.error_handler_count,
     });
 }
@@ -228,6 +295,7 @@ fn extract_method(
 struct ModInfo {
     vis: Visibility,
     is_test: bool,
+    auth_guards: u16,
 }
 
 fn parse_modifiers(
@@ -243,6 +311,7 @@ fn parse_modifiers(
         Visibility::Internal
     };
     let mut is_test = false;
+    let mut auth_guards = 0u16;
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         if child.kind() != "modifiers" {
@@ -263,6 +332,8 @@ fn parse_modifiers(
                     let short = ann_name.rsplit('.').next().unwrap_or(ann_name);
                     if matches!(short, "Test" | "ParameterizedTest" | "RepeatedTest") {
                         is_test = true;
+                    } else if crate::lang::is_auth_guard_name(short) {
+                        auth_guards = auth_guards.saturating_add(1);
                     } else if matches!(short, "Disabled" | "Ignore") {
                         sem.primitives.push(make_primitive(
                             PrimitiveKind::SkippedTest,
@@ -277,13 +348,31 @@ fn parse_modifiers(
                             in_test || is_test,
                             ann,
                         ));
+                    } else if short == "AllowAnonymous" {
+                        sem.primitives.push(make_primitive(
+                            PrimitiveKind::AuthBypass,
+                            node_span(m),
+                            in_test || is_test,
+                            ann,
+                        ));
+                    } else if short == "CrossOrigin" && is_java_cross_origin_wildcard_creds(&ann) {
+                        sem.primitives.push(make_primitive(
+                            PrimitiveKind::CorsWildcardCredentials,
+                            node_span(m),
+                            in_test || is_test,
+                            ann,
+                        ));
                     }
                 }
                 _ => {}
             }
         }
     }
-    ModInfo { vis, is_test }
+    ModInfo {
+        vis,
+        is_test,
+        auth_guards,
+    }
 }
 
 fn scan_body_stats(
@@ -291,11 +380,12 @@ fn scan_body_stats(
     bytes: &[u8],
     in_test: bool,
     stats: &mut BodyStats,
+    ctx: &mut JavaCtx,
     sem: &mut FileSemantics,
 ) {
     let mut cursor = body.walk();
     for child in body.named_children(&mut cursor) {
-        scan_node_for_stats(child, bytes, in_test, stats, sem);
+        scan_node_for_stats(child, bytes, in_test, stats, ctx, sem);
     }
 }
 
@@ -304,9 +394,67 @@ fn scan_node_for_stats(
     bytes: &[u8],
     in_test: bool,
     stats: &mut BodyStats,
+    ctx: &mut JavaCtx,
     sem: &mut FileSemantics,
 ) {
     match node.kind() {
+        "variable_declarator" => {
+            record_java_var_decl(node, bytes, &mut ctx.vars);
+        }
+        "assignment_expression" => {
+            record_java_assign(node, bytes, &mut ctx.vars);
+        }
+        "block" => {
+            // Check nested blocks (e.g. if/try) without double-checking method root body.
+            if node.parent().is_none_or(|p| {
+                !matches!(p.kind(), "method_declaration" | "constructor_declaration")
+            }) {
+                check_java_cors_block(node, bytes, in_test, sem);
+            }
+        }
+        "method_declaration" => {
+            if node
+                .child_by_field_name("name")
+                .is_some_and(|n| node_text(n, bytes) == "checkServerTrusted")
+                && node
+                    .child_by_field_name("body")
+                    .is_some_and(|b| first_non_comment_named_child(b).is_none())
+            {
+                sem.primitives.push(make_primitive(
+                    PrimitiveKind::TlsVerificationDisabled,
+                    node_span(node),
+                    in_test,
+                    "empty checkServerTrusted",
+                ));
+            }
+        }
+        "field_access" => {
+            let txt = normalize_ws(node_text(node, bytes));
+            if txt == "NoopHostnameVerifier.INSTANCE"
+                || txt.ends_with(".NoopHostnameVerifier.INSTANCE")
+            {
+                sem.primitives.push(make_primitive(
+                    PrimitiveKind::TlsVerificationDisabled,
+                    node_span(node),
+                    in_test,
+                    txt,
+                ));
+            }
+        }
+        "method_reference" => {
+            let txt = normalize_ws(node_text(node, bytes));
+            if txt.contains("NoopHostnameVerifier") || txt.contains("TrustAll") {
+                sem.primitives.push(make_primitive(
+                    PrimitiveKind::TlsVerificationDisabled,
+                    node_span(node),
+                    in_test,
+                    txt,
+                ));
+            }
+        }
+        "object_creation_expression" => {
+            check_java_new_expr(node, bytes, in_test, ctx, sem);
+        }
         "catch_clause" => {
             if let Some(body) = node.child_by_field_name("body") {
                 let empty = first_non_comment_named_child(body).is_none();
@@ -322,7 +470,7 @@ fn scan_node_for_stats(
                 } else if !empty {
                     stats.error_handler_count += 1;
                 }
-                scan_body_stats(body, bytes, in_test, stats, sem);
+                scan_body_stats(body, bytes, in_test, stats, ctx, sem);
             }
             return;
         }
@@ -366,6 +514,7 @@ fn scan_node_for_stats(
             }
         }
         "method_invocation" => {
+            check_java_security_call(node, bytes, in_test, ctx, sem);
             if let Some(name_node) = node.child_by_field_name("name") {
                 let name = node_text(name_node, bytes);
                 if name.starts_with("assert") || name == "verify" || name == "fail" {
@@ -381,12 +530,33 @@ fn scan_node_for_stats(
                 .child_by_field_name("name")
                 .map(|n| node_text(n, bytes))
                 .unwrap_or("");
-            if ann_name.rsplit('.').next().unwrap_or(ann_name) == "SuppressWarnings" {
+            let short = ann_name.rsplit('.').next().unwrap_or(ann_name);
+            let ann = normalize_ws(node_text(node, bytes));
+            if short == "SuppressWarnings" {
                 sem.primitives.push(make_primitive(
                     PrimitiveKind::LintSuppression,
                     node_span(node),
                     in_test,
-                    normalize_ws(node_text(node, bytes)),
+                    ann,
+                ));
+            } else if short == "AllowAnonymous"
+                && !node.parent().is_some_and(|p| p.kind() == "modifiers")
+            {
+                sem.primitives.push(make_primitive(
+                    PrimitiveKind::AuthBypass,
+                    node_span(node),
+                    in_test,
+                    ann,
+                ));
+            } else if short == "CrossOrigin"
+                && !node.parent().is_some_and(|p| p.kind() == "modifiers")
+                && is_java_cross_origin_wildcard_creds(&ann)
+            {
+                sem.primitives.push(make_primitive(
+                    PrimitiveKind::CorsWildcardCredentials,
+                    node_span(node),
+                    in_test,
+                    ann,
                 ));
             }
         }
@@ -396,7 +566,7 @@ fn scan_node_for_stats(
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         if !is_comment_kind(child.kind()) {
-            scan_node_for_stats(child, bytes, in_test, stats, sem);
+            scan_node_for_stats(child, bytes, in_test, stats, ctx, sem);
         }
     }
 }
@@ -426,4 +596,358 @@ fn first_arg_is_true(call: Node<'_>, bytes: &[u8]) -> bool {
         .trim_matches(|c| c == '(' || c == ')')
         .trim()
         == "true"
+}
+
+fn unquote_java(s: &str) -> &str {
+    s.trim().trim_matches('"')
+}
+
+fn unwrap_java_parens<'a>(mut node: Node<'a>) -> Node<'a> {
+    while node.kind() == "parenthesized_expression" {
+        let Some(inner) = node.named_child(0) else {
+            break;
+        };
+        node = inner;
+    }
+    node
+}
+
+fn is_java_string_lit(node: Node<'_>) -> bool {
+    node.kind() == "string_literal"
+}
+
+fn java_call_args<'a>(node: Node<'a>) -> Vec<Node<'a>> {
+    let Some(args) = node.child_by_field_name("arguments") else {
+        return Vec::new();
+    };
+    let mut cursor = args.walk();
+    args.named_children(&mut cursor).collect()
+}
+
+fn record_java_var_decl(decl: Node<'_>, bytes: &[u8], vars: &mut HashMap<String, LocalVarKind>) {
+    let (Some(name_n), Some(val_n)) = (
+        decl.child_by_field_name("name"),
+        decl.child_by_field_name("value"),
+    ) else {
+        return;
+    };
+    let name = node_text(name_n, bytes).trim().to_string();
+    if !name.is_empty() {
+        let kind = classify_java_expr(val_n, bytes, vars);
+        vars.insert(name, kind);
+    }
+}
+
+fn record_java_assign(assign: Node<'_>, bytes: &[u8], vars: &mut HashMap<String, LocalVarKind>) {
+    let (Some(left), Some(right)) = (
+        assign.child_by_field_name("left"),
+        assign.child_by_field_name("right"),
+    ) else {
+        return;
+    };
+    if left.kind() == "identifier" {
+        let name = node_text(left, bytes).trim().to_string();
+        let kind = classify_java_expr(right, bytes, vars);
+        vars.insert(name, kind);
+    }
+}
+
+fn is_java_static_or_placeholder(
+    node: Node<'_>,
+    bytes: &[u8],
+    vars: &HashMap<String, LocalVarKind>,
+) -> bool {
+    let n = unwrap_java_parens(node);
+    match classify_java_expr(n, bytes, vars) {
+        LocalVarKind::StaticLiteral | LocalVarKind::PlaceholderOnly => true,
+        _ => is_placeholder_expr(node_text(n, bytes)),
+    }
+}
+
+fn flatten_java_plus<'a>(node: Node<'a>, bytes: &'a [u8], out: &mut Vec<Node<'a>>) -> bool {
+    let n = unwrap_java_parens(node);
+    if n.kind() == "binary_expression"
+        && n.child_by_field_name("operator")
+            .is_some_and(|op| node_text(op, bytes).trim() == "+")
+        && let (Some(l), Some(r)) = (
+            n.child_by_field_name("left"),
+            n.child_by_field_name("right"),
+        )
+    {
+        flatten_java_plus(l, bytes, out);
+        flatten_java_plus(r, bytes, out);
+        return true;
+    }
+    out.push(n);
+    false
+}
+
+fn classify_java_expr(
+    node: Node<'_>,
+    bytes: &[u8],
+    vars: &HashMap<String, LocalVarKind>,
+) -> LocalVarKind {
+    let n = unwrap_java_parens(node);
+    match n.kind() {
+        "string_literal"
+        | "decimal_integer_literal"
+        | "hex_integer_literal"
+        | "decimal_floating_point_literal"
+        | "true"
+        | "false"
+        | "null_literal" => LocalVarKind::StaticLiteral,
+        "binary_expression" => {
+            let mut parts = Vec::new();
+            if flatten_java_plus(n, bytes, &mut parts) {
+                let mut static_text = String::new();
+                let mut has_dynamic = false;
+                for p in &parts {
+                    if is_java_string_lit(*p) {
+                        static_text.push_str(unquote_java(node_text(*p, bytes)));
+                    } else if !is_java_static_or_placeholder(*p, bytes, vars) {
+                        has_dynamic = true;
+                    }
+                }
+                if !has_dynamic
+                    && parts.iter().all(|p| {
+                        matches!(
+                            classify_java_expr(*p, bytes, vars),
+                            LocalVarKind::StaticLiteral
+                        )
+                    })
+                {
+                    LocalVarKind::StaticLiteral
+                } else if has_dynamic && looks_like_sql_text(&static_text) {
+                    LocalVarKind::DynamicSql
+                } else if !has_dynamic && looks_like_sql_text(&static_text) {
+                    LocalVarKind::StaticLiteral
+                } else {
+                    LocalVarKind::DynamicString
+                }
+            } else {
+                LocalVarKind::DynamicString
+            }
+        }
+        "method_invocation" => {
+            let obj = n
+                .child_by_field_name("object")
+                .map(|o| normalize_ws(node_text(o, bytes)));
+            let name = n
+                .child_by_field_name("name")
+                .map(|m| node_text(m, bytes))
+                .unwrap_or("");
+            if name == "format" && matches!(obj.as_deref(), Some("String" | "java.lang.String")) {
+                let args = java_call_args(n);
+                if let Some(&fmt) = args.first()
+                    && is_java_string_lit(unwrap_java_parens(fmt))
+                    && looks_like_sql_text(unquote_java(node_text(fmt, bytes)))
+                {
+                    let any_dynamic = args
+                        .iter()
+                        .skip(1)
+                        .any(|a| !is_java_static_or_placeholder(*a, bytes, vars));
+                    return if any_dynamic {
+                        LocalVarKind::DynamicSql
+                    } else {
+                        LocalVarKind::StaticLiteral
+                    };
+                }
+            }
+            if is_placeholder_expr(node_text(n, bytes)) {
+                LocalVarKind::PlaceholderOnly
+            } else {
+                LocalVarKind::DynamicString
+            }
+        }
+        "identifier" => {
+            let name = node_text(n, bytes).trim();
+            if let Some(&k) = vars.get(name) {
+                k
+            } else if is_placeholder_expr(name) {
+                LocalVarKind::PlaceholderOnly
+            } else {
+                LocalVarKind::DynamicString
+            }
+        }
+        _ => {
+            if is_placeholder_expr(node_text(n, bytes)) {
+                LocalVarKind::PlaceholderOnly
+            } else {
+                LocalVarKind::DynamicString
+            }
+        }
+    }
+}
+
+fn is_shell_cmd_args(
+    args: &[Node<'_>],
+    bytes: &[u8],
+    vars: &HashMap<String, LocalVarKind>,
+) -> bool {
+    let (Some(&shell_n), Some(&flag_n), Some(&cmd_n)) = (args.first(), args.get(1), args.get(2))
+    else {
+        return false;
+    };
+    let shell_u = unwrap_java_parens(shell_n);
+    let flag_u = unwrap_java_parens(flag_n);
+    if !is_java_string_lit(shell_u) || !is_java_string_lit(flag_u) {
+        return false;
+    }
+    let shell = unquote_java(node_text(shell_u, bytes));
+    let flag = unquote_java(node_text(flag_u, bytes));
+    matches!(
+        shell,
+        "sh" | "bash" | "/bin/sh" | "/bin/bash" | "cmd" | "cmd.exe"
+    ) && matches!(flag, "-c" | "/c" | "/C")
+        && !matches!(
+            classify_java_expr(cmd_n, bytes, vars),
+            LocalVarKind::StaticLiteral
+        )
+}
+
+fn check_java_new_expr(
+    node: Node<'_>,
+    bytes: &[u8],
+    in_test: bool,
+    ctx: &JavaCtx,
+    sem: &mut FileSemantics,
+) {
+    let Some(ty) = node.child_by_field_name("type") else {
+        return;
+    };
+    let ty_txt = normalize_ws(node_text(ty, bytes));
+    let short_ty = ty_txt.rsplit('.').next().unwrap_or(&ty_txt);
+
+    // TlsVerificationDisabled: new NoopHostnameVerifier() / new TrustAllStrategy() / TrustAllManager
+    if short_ty.contains("NoopHostnameVerifier") || short_ty.contains("TrustAll") {
+        sem.primitives.push(make_primitive(
+            PrimitiveKind::TlsVerificationDisabled,
+            node_span(node),
+            in_test,
+            normalize_ws(node_text(node, bytes)),
+        ));
+    }
+
+    // CommandInjection: new ProcessBuilder("sh", "-c", arg)
+    if short_ty == "ProcessBuilder" && is_shell_cmd_args(&java_call_args(node), bytes, &ctx.vars) {
+        sem.primitives.push(make_primitive(
+            PrimitiveKind::CommandInjection,
+            node_span(node),
+            in_test,
+            normalize_ws(node_text(node, bytes)),
+        ));
+    }
+}
+
+fn check_java_security_call(
+    call: Node<'_>,
+    bytes: &[u8],
+    in_test: bool,
+    ctx: &JavaCtx,
+    sem: &mut FileSemantics,
+) {
+    let Some(name_node) = call.child_by_field_name("name") else {
+        return;
+    };
+    let name = node_text(name_node, bytes).trim();
+    let obj_txt = call
+        .child_by_field_name("object")
+        .map(|o| normalize_ws(node_text(o, bytes)))
+        .unwrap_or_default();
+    let args = java_call_args(call);
+
+    // AuthBypass: Algorithm.none()
+    if name == "none" && (obj_txt == "Algorithm" || obj_txt.ends_with(".Algorithm")) {
+        sem.primitives.push(make_primitive(
+            PrimitiveKind::AuthBypass,
+            node_span(call),
+            in_test,
+            normalize_ws(node_text(call, bytes)),
+        ));
+        return;
+    }
+
+    // CommandInjection: Runtime.getRuntime().exec(arg) or pb.command("sh", "-c", arg)
+    if name == "exec"
+        && (obj_txt == "Runtime.getRuntime()" || obj_txt.ends_with(".getRuntime()"))
+        && let Some(&cmd) = args.first()
+        && !matches!(
+            classify_java_expr(cmd, bytes, &ctx.vars),
+            LocalVarKind::StaticLiteral
+        )
+    {
+        sem.primitives.push(make_primitive(
+            PrimitiveKind::CommandInjection,
+            node_span(call),
+            in_test,
+            normalize_ws(node_text(call, bytes)),
+        ));
+    } else if name == "command" && is_shell_cmd_args(&args, bytes, &ctx.vars) {
+        sem.primitives.push(make_primitive(
+            PrimitiveKind::CommandInjection,
+            node_span(call),
+            in_test,
+            normalize_ws(node_text(call, bytes)),
+        ));
+    }
+
+    // SqlInterpolation: executeQuery/executeUpdate/execute/createNativeQuery/nativeQuery
+    if (is_sql_sink_method(name) || name == "nativeQuery")
+        && let Some(&sql_arg) = args.first()
+        && matches!(
+            classify_java_expr(sql_arg, bytes, &ctx.vars),
+            LocalVarKind::DynamicSql
+        )
+    {
+        sem.primitives.push(make_primitive(
+            PrimitiveKind::SqlInterpolation,
+            node_span(call),
+            in_test,
+            normalize_ws(node_text(call, bytes)),
+        ));
+    }
+}
+
+fn is_java_cross_origin_wildcard_creds(ann: &str) -> bool {
+    let has_star = ann.contains("\"*\"");
+    let compact: String = ann.chars().filter(|c| !c.is_whitespace()).collect();
+    let has_creds =
+        compact.contains("allowCredentials=\"true\"") || compact.contains("allowCredentials=true");
+    has_star && has_creds
+}
+
+fn check_java_cors_block(block: Node<'_>, bytes: &[u8], in_test: bool, sem: &mut FileSemantics) {
+    let mut has_cors_cfg = false;
+    let mut has_wildcard = false;
+    let mut has_creds = false;
+    let mut cursor = block.walk();
+    for stmt in block.named_children(&mut cursor) {
+        if matches!(
+            stmt.kind(),
+            "block" | "if_statement" | "try_statement" | "for_statement" | "while_statement"
+        ) {
+            continue;
+        }
+        let txt = normalize_ws(node_text(stmt, bytes));
+        if txt.contains("CorsConfiguration") {
+            has_cors_cfg = true;
+        }
+        let compact: String = txt.chars().filter(|c| !c.is_whitespace()).collect();
+        if compact.contains("addAllowedOrigin(\"*\")")
+            || (compact.contains("setAllowedOrigins(") && compact.contains("\"*\""))
+        {
+            has_wildcard = true;
+        }
+        if compact.contains("setAllowCredentials(true)") {
+            has_creds = true;
+        }
+    }
+    if has_cors_cfg && has_wildcard && has_creds {
+        sem.primitives.push(make_primitive(
+            PrimitiveKind::CorsWildcardCredentials,
+            node_span(block),
+            in_test,
+            "CorsConfiguration wildcard origin with allowCredentials(true)",
+        ));
+    }
 }

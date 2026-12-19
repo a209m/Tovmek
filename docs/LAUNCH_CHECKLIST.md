@@ -1,15 +1,16 @@
-# Launch Checklist (`v0.1.0`)
+# Launch Checklist
 
-Local-only release preparation checklist. Execute manually when ready to publish.
+Local-only release preparation checklist. Execute manually when ready to publish (replace `v0.1.0` with `v0.2.0` if bumping before tagging).
 
-## 1. Create GitHub repo & push `main`
+## 1. Push final `main` commits
+
+Repo is live at `https://github.com/a209m/Tovmek`. Before tagging, verify tests and budgets pass locally, then push `main`:
 
 ```sh
-gh repo create a209m/tovmek --public --source=. --remote=origin --description "Fast, zero-LLM, deterministic structural diff analyzer"
-git push -u origin main
+git push origin main
 ```
 
-## 2. Tag `v0.1.0` & verify Release workflow
+## 2. Tag release & verify Release workflow
 
 ```sh
 git tag -a v0.1.0 -m "tovmek v0.1.0"
@@ -28,7 +29,7 @@ Verify the release attaches:
 
 ## 3. Update Homebrew & Scoop taps
 
-1. Download `SHA256SUMS.txt` from the `v0.1.0` release.
+1. Download `SHA256SUMS.txt` from the release.
 2. Fill placeholders in `packaging/homebrew/tovmek.rb.tmpl` (`VERSION`, `SHA256_*`) and commit to `a209m/homebrew-tap` as `Formula/tovmek.rb`.
 3. Fill placeholders in `packaging/scoop/tovmek.json.tmpl` (`VERSION`, `SHA256_WINDOWS_X86_64`) and commit to `a209m/scoop-tovmek` as `bucket/tovmek.json`.
 4. (Optional) Record demo GIF with `vhs docs/demo.tape` and link it in `README.md`.
@@ -40,69 +41,72 @@ Verify the release attaches:
 
 ### Show HN
 
-**Title:** `Show HN: Tovmek – zero-LLM structural diff analyzer and TUI in Rust`
+**Title:** `Show HN: Tovmek – fast, zero-LLM local diff checker in Rust`
 
 **Top comment:**
 
-> I built `tovmek` to review large AI-generated diffs without sending code to an API or drowning in lockfiles and docs.
+> I built `tovmek` to sanity-check large AI-generated diffs locally before committing — without sending code to an API or digging through lockfiles and docs.
 >
-> It compares before/after tree-sitter parse trees locally (TS/TSX/JS, Python, Go, Rust) and collapses mechanical noise into one line. Because it checks the diff delta instead of a single snapshot, it catches regressions normal linters miss: deleted test assertions, skipped tests, empty catch blocks, added lint suppressions, production stubs, weakened error handlers, and removed guard clauses.
+> It parses both sides of a git diff with tree-sitter (10 grammars across 9 language families: TS/TSX/JS, Python, Go, Rust, PHP, Java, C#, Ruby, C/C++), collapses mechanical noise, and runs 26 deterministic rules (16 high alerts, 10 review signals). Because AST rules compare before/after parse trees instead of a single snapshot, pre-existing code stays quiet and real regressions stand out: deleted test assertions, skipped tests, empty catch blocks, removed guards/auth decorators, added lint suppressions, production stubs, TLS/auth/CORS bypasses, SQL/command injection, CI gate weakening, destructive SQL migrations, and opt-in `[[boundaries]]` import rules.
 >
-> Current numbers (`v0.1.0`, Windows release build, stripped `opt-level = "z"` + fat LTO):
-> - Binary size: ~5.7 MB (includes 4 language grammars + `ratatui` TUI)
-> - 50-file / 5,000-LOC mixed diff: ~198 ms total (~31 ms parse, ~17 ms analysis)
-> - Peak RSS: ~21 MB
-> - Precision audit: 100% precision (7 TP, 0 FP) across 96 real commits from `ripgrep`, `zod`, `fastapi`, and `cobra`
+> Current numbers (Windows 11 stripped release build, `opt-level = "z"` + fat LTO, 93 integration tests):
+> - Binary size: 18.33 MB (19,221,504 bytes; includes 10 tree-sitter grammars + optional `ratatui` TUI)
+> - 50-file / 5,000-LOC mixed diff: 211 ms wall (193 ms internal: 34.6 ms parse, 20.5 ms analysis)
+> - Peak RSS: 21.69 MB
+> - Real-repo checks: 7 TP / 0 FP on v0.1 high alerts across 96 commits (`ripgrep`, `zod`, `fastapi`, `cobra`), and 0 false positives across the 12 new rules on a 1,279-file TS/PHP/SQL/CI monorepo diff
 >
-> Outputs plain text, JSON, Markdown, or `--format prompt` (a compact fix list you can paste back into a coding agent), plus an interactive TUI with hunk staging/discarding and clipboard copy.
+> Main workflows: `tovmek check --staged --fail-on high` as a `pre-commit` gate, `tovmek --format prompt` to paste a short numbered fix list back into a coding agent, JSON/Markdown output for CI, plus an optional `tovmek tui` for browsing and staging hunks.
 >
-> Repo: https://github.com/a209m/tovmek
-> AGPL-3.0. Feedback on false positives or missing language rules is welcome.
+> Repo: https://github.com/a209m/Tovmek
+> AGPL-3.0. Feedback on false positives or missing edge cases is welcome.
 
 ### r/rust
 
-**Title:** `tovmek v0.1.0 – fast, zero-LLM structural diff analyzer and ratatui TUI`
+**Title:** `tovmek – fast, zero-LLM local diff checker in Rust (tree-sitter, 26 rules, optional ratatui TUI)`
 
 **Body:**
 
-> Sharing `tovmek`, a small Rust CLI/TUI that groups git diffs by risk using tree-sitter before/after deltas instead of an LLM.
+> Sharing `tovmek`, a local Rust CLI that checks git diffs using before/after tree-sitter deltas instead of an LLM — meant for `pre-commit` gates (`tovmek check --staged`) and piping verified fixes back to coding agents (`tovmek --format prompt`), with an optional `tovmek tui`.
 >
-> Stack: `tree-sitter` (TS/TSX/JS, Python, Go, Rust), `imara-diff`, `rayon`, `ratatui`, `crossterm`, `clap`.
+> Stack: `tree-sitter` (10 grammars across 9 language families: TS/TSX/JS, Python, Go, Rust, PHP, Java, C#, Ruby, C/C++), `imara-diff`, `rayon`, `ratatui`, `crossterm`, `clap`, plus a small zero-dep SQL lexer for migration checks.
 >
-> Release stats (Windows): ~5.7 MB stripped binary (`opt-level = "z"`, fat LTO), ~198 ms on a 50-file / 5,000-LOC mixed diff (~31 ms parse, ~17 ms analysis), ~21 MB peak RSS.
+> Runs 26 rules (16 high alerts, 10 review signals) covering dropped assertions, skipped tests, empty catches, lint suppressions, stubs, TLS/auth/CORS bypasses, SQL/command injection, CI gate weakening, destructive SQL migrations, and opt-in `.tovmek.toml` import boundaries.
 >
-> Tested across 96 real commits from `ripgrep`, `zod`, `fastapi`, and `cobra` — 7 TP / 0 FP on high alerts. CI gates perf and binary size via `examples/bench_spike.rs --check-budgets`.
+> Release stats (Windows 11, stripped `opt-level = "z"`, fat LTO, 93 tests): 18.33 MB binary, 211 ms wall on a 50-file / 5,000-LOC mixed diff (34.6 ms parse, 20.5 ms analysis), 21.69 MB peak RSS. Audited on 96 commits (`ripgrep`, `zod`, `fastapi`, `cobra`: 7 TP / 0 FP on v0.1 high alerts) and a 1,279-file TS/PHP/SQL/CI monorepo diff (0 FPs on the 12 new rules). CI gates perf and binary size via `examples/bench_spike.rs --check-budgets`.
 >
-> Repo: https://github.com/a209m/tovmek (AGPL-3.0).
+> Repo: https://github.com/a209m/Tovmek (AGPL-3.0).
 
 ### r/programming
 
-**Title:** `tovmek: deterministic, local-only structural diff analyzer (catches dropped assertions, empty catches, stubs)`
+**Title:** `tovmek: fast, offline structural diff checker (26 diff-delta rules across 10 tree-sitter grammars)`
 
 **Body:**
 
-> Linters inspect a single snapshot, so they miss diff-delta regressions like a test losing all assertions, a guard clause disappearing, or a new `catch {}` block.
+> Single-file linters only see a snapshot, so they miss diff-delta regressions like a test losing assertions, a guard or auth decorator disappearing, a new `catch {}` block, or a CI workflow gaining `continue-on-error: true`.
 >
-> `tovmek` parses before/after versions of changed files with tree-sitter (TS/TSX/JS, Python, Go, Rust), collapses lockfiles/docs/generated noise, and flags 7 high-severity alerts + 7 review signals. Zero LLM calls, no daemon, works offline on `git diff` / `--staged` / revision ranges.
+> `tovmek` parses before/after versions of changed files with tree-sitter (10 grammars across 9 language families: TS/TSX/JS, Python, Go, Rust, PHP, Java, C#, Ruby, C/C++), collapses lockfiles/docs/generated noise, and runs 26 rules (16 high alerts, 10 review signals) — including SQL/command injection, TLS/auth/CORS bypasses, destructive SQL migrations, and opt-in import boundaries. Zero LLM calls, no daemon, works offline on `git diff` / `--staged` / revision ranges.
 >
-> Measured on Windows: ~5.7 MB binary, ~198 ms on a 50-file / 5k-LOC diff, ~21 MB peak RSS, and 7 TP / 0 FP across 96 commits from `ripgrep`, `zod`, `fastapi`, and `cobra`.
+> Measured on Windows 11: 18.33 MB binary, 211 ms wall on a 50-file / 5k-LOC diff (34.6 ms parse, 20.5 ms analysis), 21.69 MB peak RSS; 7 TP / 0 FP across 96 commits (`ripgrep`, `zod`, `fastapi`, `cobra`) on v0.1 high alerts and 0 FPs across the 12 new rules on a 1,279-file TS/PHP/SQL/CI diff.
 >
-> Includes a `ratatui` TUI with hunk staging/discarding and a `--format prompt` mode for piping verified findings back to coding agents.
+> Designed around `tovmek check --staged --fail-on high` (`pre-commit`) and `tovmek --format prompt` for pasting compact findings back to coding agents, with an optional `tovmek tui` if you want to inspect and stage hunks interactively.
 >
-> https://github.com/a209m/tovmek (AGPL-3.0)
+> https://github.com/a209m/Tovmek (AGPL-3.0)
 
 ### r/ClaudeAI
 
-**Title:** `Built a free, local CLI that catches AI-diff regressions in <200ms and outputs a paste-back fix prompt`
+**Title:** `Built a free, offline diff checker that catches agent regressions in ~200ms and outputs a paste-back fix prompt`
 
 **Body:**
 
-> When an agent touches 15 files, reviewing for silent shortcuts (`@ts-ignore`, empty `catch {}`, `test.skip`, deleted assertions, `throw new Error("not implemented")`) gets tedious fast.
+> When a coding agent edits 20 files, checking for silent shortcuts (`@ts-ignore`, empty `catch {}`, `test.skip`, deleted assertions, `todo!`, `verify=False`, `continue-on-error: true`, `DROP TABLE` in migrations, or `debugger;`) gets old fast.
 >
-> I wrote `tovmek` — a ~5.7 MB local Rust CLI/TUI that runs `git` + tree-sitter deterministically (zero API calls, ~198 ms on a 50-file / 5k-LOC diff, ~21 MB RAM). Across 96 real commits (`ripgrep`, `zod`, `fastapi`, `cobra`) it scored 7 TP / 0 FP.
+> I wrote `tovmek` — a fast, local Rust diff checker (zero API calls, 18.33 MB binary, 211 ms wall / 21.7 MB RAM on a 50-file / 5k-LOC diff) with 26 deterministic rules across 10 tree-sitter grammars (TS/TSX/JS, Python, Go, Rust, PHP, Java, C#, Ruby, C/C++).
 >
-> Run `tovmek --format prompt` to get a compact numbered list of only verified findings to paste straight back into your agent, or `tovmek check --staged --fail-on high` as a pre-commit hook.
+> Two main ways to use it:
+> - `tovmek --format prompt` — prints a short numbered list of only verified findings to paste straight back into your agent.
+> - `tovmek check --staged --fail-on high` — runs as a `pre-commit` gate before bad changes land.
+> - Optional `tovmek tui` if you want an interactive hunk reviewer with staging and clipboard copy.
 >
-> Supports TS/TSX/JS, Python, Go, and Rust, plus universal secret/conflict/sensitive-path checks.
+> Tested across 96 real commits (`ripgrep`, `zod`, `fastapi`, `cobra`: 7 TP / 0 FP on v0.1 high alerts) and a 1,279-file TS/PHP/SQL/CI monorepo diff (0 FPs across the 12 new rules).
 >
-> https://github.com/a209m/tovmek (AGPL-3.0)
+> https://github.com/a209m/Tovmek (AGPL-3.0)

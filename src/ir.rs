@@ -48,6 +48,7 @@ pub struct Symbol {
     pub assertion_count: u32,
     pub weak_assertion_count: u32,
     pub guard_count: u32,
+    pub auth_guard_count: u16,
     pub error_handler_count: u32,
 }
 
@@ -70,6 +71,14 @@ pub enum PrimitiveKind {
     LintSuppression,
     SkippedTest,
     ProdStub,
+    TlsVerificationDisabled,
+    CommandInjection,
+    SqlInterpolation,
+    DebugArtifact,
+    AuthBypass,
+    CorsWildcardCredentials,
+    UnsafeHtmlSink,
+    BlockingInAsync,
 }
 
 impl PrimitiveKind {
@@ -79,6 +88,14 @@ impl PrimitiveKind {
             Self::LintSuppression => "lint_suppression",
             Self::SkippedTest => "skipped_test",
             Self::ProdStub => "prod_stub",
+            Self::TlsVerificationDisabled => "tls_verification_disabled",
+            Self::CommandInjection => "command_injection",
+            Self::SqlInterpolation => "sql_interpolation",
+            Self::DebugArtifact => "debug_artifact",
+            Self::AuthBypass => "auth_bypass",
+            Self::CorsWildcardCredentials => "cors_wildcard_credentials",
+            Self::UnsafeHtmlSink => "unsafe_html_sink",
+            Self::BlockingInAsync => "blocking_in_async",
         }
     }
 }
@@ -114,6 +131,7 @@ pub struct FileSemantics {
     pub primitives: Vec<RiskPrimitive>,
     pub syntax_errors: Vec<ErrorSpan>,
     pub ignores: Vec<IgnoreDirective>,
+    pub file_auth_guard_count: u16,
     #[serde(skip)]
     pub test_spans: Vec<(usize, usize)>,
 }

@@ -345,3 +345,233 @@ pub(crate) fn all_non_comment_named_children<'a>(node: Node<'a>) -> Vec<Node<'a>
         .filter(|c| !is_comment_kind(c.kind()))
         .collect()
 }
+
+/// Classification for 1-hop per-function local variable tracking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LocalVarKind {
+    StaticLiteral,
+    PlaceholderOnly,
+    DynamicSql,
+    DynamicString,
+    SanitizedHtml,
+    JsonLd,
+}
+
+/// Case-insensitive match for auth/authorization guard identifiers used in
+/// decorators, attributes, dependencies, and middleware.
+pub(crate) fn is_auth_guard_name(name: &str) -> bool {
+    const MULTI: &[&str] = &[
+        "login_required",
+        "role_required",
+        "require_auth",
+        "require_user",
+        "require_admin",
+        "require_role",
+        "current_user",
+        "get_current_user",
+        "jwt_required",
+        "auth_required",
+        "admin_only",
+        "auth_middleware",
+        "useguards",
+        "preauthorize",
+        "postauthorize",
+        "rolesallowed",
+    ];
+    const SINGLE: &[&str] = &[
+        "auth",
+        "authorize",
+        "authorized",
+        "authenticated",
+        "authenticate",
+        "permission",
+        "permissions",
+        "roles",
+        "csrf",
+        "verified",
+        "secured",
+        "useguards",
+        "preauthorize",
+        "postauthorize",
+        "rolesallowed",
+    ];
+    let trimmed = name
+        .trim()
+        .trim_start_matches(['@', ':', '#'])
+        .trim_end_matches('!');
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let compact: String = lower
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    if MULTI
+        .iter()
+        .any(|&p| lower.contains(p) || compact.contains(&p.replace('_', "")))
+    {
+        return true;
+    }
+    if SINGLE.iter().any(|&p| compact == p) {
+        return true;
+    }
+    // Split camelCase and punctuation delimiters so `AuthGuard` and `requireAuth`
+    // match `auth`, while `author` does not.
+    let mut seg = String::new();
+    let mut prev_lower = false;
+    let mut prev_alnum = false;
+    for ch in trimmed.chars() {
+        if !ch.is_ascii_alphanumeric() {
+            if !seg.is_empty() {
+                if SINGLE.iter().any(|&p| seg == p) {
+                    return true;
+                }
+                seg.clear();
+            }
+            prev_lower = false;
+            prev_alnum = false;
+            continue;
+        }
+        if ch.is_ascii_uppercase() && prev_lower && prev_alnum && !seg.is_empty() {
+            if SINGLE.iter().any(|&p| seg == p) {
+                return true;
+            }
+            seg.clear();
+        }
+        seg.push(ch.to_ascii_lowercase());
+        prev_lower = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+        prev_alnum = true;
+    }
+    !seg.is_empty() && SINGLE.iter().any(|&p| seg == p)
+}
+
+fn contains_phrase_bounded(haystack: &str, needle: &str) -> bool {
+    find_phrase_bounded(haystack, needle).is_some()
+}
+
+/// Returns true if `s` looks like a SQL statement: requires an ordered
+/// SQL verb->clause pair (word-bounded) so prose like `"Please update x from y"`
+/// or identifiers like `"values_count"` do not match.
+pub(crate) fn looks_like_sql_text(s: &str) -> bool {
+    let norm = normalize_ws(s).to_ascii_lowercase();
+    let has_verb_then_clause = |verb: &str, clauses: &[&str]| -> bool {
+        let Some(pos) = find_phrase_bounded(&norm, verb) else {
+            return false;
+        };
+        let rest = &norm[pos + verb.len()..];
+        clauses.iter().any(|c| contains_phrase_bounded(rest, c))
+    };
+    has_verb_then_clause("select ", &["from "])
+        || has_verb_then_clause("insert into ", &["values", "select "])
+        || has_verb_then_clause("update ", &["set "])
+        || contains_phrase_bounded(&norm, "delete from ")
+        || contains_phrase_bounded(&norm, "drop table ")
+        || contains_phrase_bounded(&norm, "alter table ")
+        || contains_phrase_bounded(&norm, "truncate ")
+}
+
+fn find_phrase_bounded(haystack: &str, needle: &str) -> Option<usize> {
+    let bytes = haystack.as_bytes();
+    let ends_word = needle
+        .as_bytes()
+        .last()
+        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(needle) {
+        let abs = start + pos;
+        let end = abs + needle.len();
+        let before_ok =
+            abs == 0 || (!bytes[abs - 1].is_ascii_alphanumeric() && bytes[abs - 1] != b'_');
+        let after_ok = !ends_word
+            || end == bytes.len()
+            || (!bytes[end].is_ascii_alphanumeric() && bytes[end] != b'_');
+        if before_ok && after_ok {
+            return Some(abs);
+        }
+        start = abs + needle.len();
+    }
+    None
+}
+
+pub(crate) fn is_sql_sink_method(name: &str) -> bool {
+    matches!(
+        name,
+        "query"
+            | "execute"
+            | "executemany"
+            | "exec"
+            | "exec_raw"
+            | "exec_driver_sql"
+            | "raw"
+            | "rawQuery"
+            | "raw_query"
+            | "$queryRawUnsafe"
+            | "$executeRawUnsafe"
+            | "queryRow"
+            | "query_row"
+            | "Query"
+            | "QueryRow"
+            | "Exec"
+            | "QueryContext"
+            | "ExecContext"
+            | "QueryRowContext"
+            | "exec_sql"
+            | "execute_sql"
+            | "raw_sql"
+            | "sql_query"
+            | "select_all"
+            | "find_by_sql"
+            | "exec_query"
+            | "ExecuteSqlRaw"
+            | "FromSqlRaw"
+            | "createNativeQuery"
+            | "executeQuery"
+            | "executeUpdate"
+    )
+}
+
+/// Returns true for placeholder-only SQL interpolation expressions (identifiers
+/// mentioning placeholder/qmark/bind/param/mark/slot, or expressions building
+/// `?`/`$N`/`%s` joins/repeats).
+pub(crate) fn is_placeholder_expr(text: &str) -> bool {
+    let s = normalize_ws(text).to_ascii_lowercase();
+    if s.is_empty() {
+        return false;
+    }
+    let has_dollar_placeholder = s.contains("$$")
+        || s.contains("'$'")
+        || s.contains("\"$\"")
+        || s.as_bytes()
+            .windows(2)
+            .any(|w| w[0] == b'$' && w[1].is_ascii_digit());
+    let has_marker_token = s.contains('?')
+        || s.contains("%s")
+        || has_dollar_placeholder
+        || s.contains("placeholder")
+        || s.contains("qmark")
+        || s.contains("bind")
+        || s.contains("param")
+        || s.contains("mark")
+        || s.contains("slot");
+    if s.contains(".join(") && has_marker_token {
+        return true;
+    }
+    if s.contains("repeat(") && (s.contains('?') || s.contains("%s") || has_dollar_placeholder) {
+        return true;
+    }
+    if (s.contains("[\"?\"]")
+        || s.contains("['?']")
+        || s.contains("[\"%s\"]")
+        || s.contains("['%s']"))
+        && s.contains('*')
+    {
+        return true;
+    }
+    if s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return ["placeholder", "qmark", "bind", "param", "mark", "slot"]
+            .iter()
+            .any(|kw| s.contains(kw));
+    }
+    false
+}

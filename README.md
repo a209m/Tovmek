@@ -6,7 +6,9 @@
   </picture>
 </p>
 
-`tovmek` is a local CLI and TUI for reviewing large git diffs, especially the 20-file branches coding agents leave behind. It parses both sides of a diff with tree-sitter, collapses mechanical noise like lockfiles and docs, and flags regressions that single-file linters miss: deleted test assertions, newly skipped tests, empty catch blocks, removed guard clauses, added lint suppressions, and production stubs.
+`tovmek` is a fast, zero-LLM local diff checker for catching regressions in large git diffs — especially multi-file branches from coding agents — before they get committed or merged. Run it as a `pre-commit` gate (`tovmek check --staged`), pipe compact findings back into an agent (`tovmek --format prompt`), or browse hunks interactively with the optional `tovmek tui`.
+
+It parses both sides of a diff with tree-sitter, collapses mechanical noise like lockfiles and docs, and flags diff-delta regressions that single-file linters miss: deleted test assertions, newly skipped tests, empty catch blocks, removed guards and auth decorators, added lint suppressions, production stubs, TLS/auth/CORS bypasses, SQL/command injection, CI gate weakening, and destructive SQL migrations.
 
 Everything runs offline against your local `git` repo. There is no LLM, no background daemon, and no network call.
 
@@ -82,21 +84,21 @@ repos:
 ## Usage
 
 ```sh
-tovmek                          # working tree vs HEAD
+tovmek                          # working tree vs HEAD (defaults to --fail-on none)
 tovmek --staged                 # staged changes (index vs HEAD)
 tovmek main..HEAD               # any git revision range
 tovmek check --fail-on high     # CI/hook gate (exit 1 on high alerts, 2 on errors)
 tovmek check --fail-on medium   # fail on high alerts or medium signals
+tovmek --format prompt          # compact fix list to paste back into an agent
 tovmek --format json            # JSON output (schema_version: 1)
 tovmek --format md              # Markdown summary for PR descriptions
-tovmek --format prompt          # compact fix list to paste back into an agent
 tovmek --timings                # print per-stage timings
-tovmek tui                      # interactive TUI reviewer (shorthand: tovmek -i)
+tovmek tui                      # optional interactive TUI reviewer (shorthand: tovmek -i)
 ```
 
 Other flags: `--repo <PATH>`, `--config <PATH>`, `--no-color` (also respects `NO_COLOR`), `--fail-on none|high|medium`, `-h`/`--help`, `-V`/`--version`.
 
-### TUI keys
+### Optional TUI (`tovmek tui`)
 
 | Key | Action |
 | --- | --- |
@@ -119,28 +121,40 @@ Other flags: `--repo <PATH>`, `--config <PATH>`, `--no-color` (also respects `NO
 
 ## Rules
 
-`tovmek` has 14 rules: 7 high-severity alerts (exit 1 under `tovmek check --fail-on high`) and 7 review signals (5 medium, 2 info). AST rules compare the old and new parse trees, so pre-existing bad code that you did not touch does not trigger alerts. Moving a function across files also suppresses false alerts on its existing body.
+`tovmek` has 26 rules: 16 high-severity alerts (exit 1 under `tovmek check --fail-on high`) and 10 review signals (8 medium, 2 info). AST rules compare the old and new parse trees, so pre-existing bad code that you did not touch does not trigger alerts. Moving a function across files also suppresses false alerts on its existing body.
 
-### High alerts (7)
+### High alerts (16)
 
 | Rule ID | Tier | What it checks |
 | --- | --- | --- |
 | `merge-conflict-marker` | Tier 0 | Added `<<<<<<<`, `>>>>>>>`, or paired `=======` markers |
-| `verified-secret` | Tier 0 | Known token/key formats added outside test, generated, or lockfile scopes (redacted in output) |
+| `verified-secret` | Tier 0 | Added PEM private keys, prefix-verified tokens (GitHub `ghp_`/`gho_`/`github_pat_`/`ghs_`/`ghr_`, AWS `AKIA`, OpenAI `sk-proj-`, Anthropic `sk-ant-`, GitLab `glpat-`, Slack `xoxb-`/`xoxp-`/`xoxa-`, Stripe `sk_live_`/`rk_live_`, SendGrid `SG.`, npm `npm_`, PyPI `pypi-`, HuggingFace `hf_`), and remote DB URLs with embedded passwords (`postgres://`, `postgresql+asyncpg://`, `mysql://`, `mongodb+srv://`, `redis://`, `amqp://`, etc.); skips tests, generated/lockfile tiers, `.env.example`, `docker-compose*`, localhost/single-label hosts, and placeholders (redacted in output). GCP `AIza` keys are intentionally excluded because Firebase web configs include them publicly. |
+| `ci-gate-weakened` | Tier 0 | Added `continue-on-error: true`, or `\|\| true` / `\|\| :` / `\|\| exit 0` / `; true` on recognized test, lint, typecheck, or build commands in CI workflows (ignores cleanup commands like `rm`/`docker`/`grep` and YAML comments) |
+| `destructive-sql-migration` | Tier 0 | Added `DROP TABLE`, `ALTER TABLE ... DROP COLUMN`, `TRUNCATE`, or unguarded `DELETE FROM` without top-level `WHERE` in `.sql` / migration files (plus ORM drops like `dropTable`, `dropColumn`, `removeColumn`, `Schema::drop`, `DeleteModel`, `RemoveField`); skips `down()`/`downgrade()` sections and tables created in the same migration. Unguarded `UPDATE` without `WHERE` (outside same-file `ADD COLUMN` backfills) emits as Medium. |
 | `deleted-test-assertions` | Tier 1 | Test case lost assertions or was removed with assertions present |
 | `skipped-test-added` | Tier 1 | New skip/ignore directive (`test.skip`, `@pytest.mark.skip`, `t.Skip`, `#[ignore]`, `@Disabled`, `[Fact(Skip=…)]`, `xit`, `DISABLED_`) |
 | `empty-error-swallow` | Tier 1 | Uncommented empty `catch`/`except`/`rescue`/error arm added in production code |
 | `lint-suppression-added` | Tier 1 | New lint or type suppression anchored at directive start (`@ts-ignore`, `eslint-disable`, `noqa`, `nolint`, `#[allow(...)]`, `@SuppressWarnings`, `#pragma warning disable`, `rubocop:disable`, etc.); downgraded to Medium in test code |
 | `prod-stub-added` | Tier 1 | Stub or placeholder added in production code (`todo!`, `NotImplementedError`, `throw new Error("not implemented")`, etc.) |
+| `tls-verification-disabled` | Tier 1 | Literal TLS certificate or hostname verification disabled in production code (`rejectUnauthorized: false`, `NODE_TLS_REJECT_UNAUTHORIZED=0`, HTTP client `verify=False`/`ssl.CERT_NONE`, `InsecureSkipVerify: true`, `danger_accept_invalid_certs(true)`, `CURLOPT_SSL_VERIFYPEER`, `OpenSSL::SSL::VERIFY_NONE`, trust-all callbacks) |
+| `command-injection-added` | Tier 1 | Non-literal shell execution added in production code (`child_process.exec`/`shell: true`, `subprocess(..., shell=True)`/`os.system`, `exec.Command("sh", "-c", …)`, `Command::new("sh").arg("-c")`, `shell_exec`, `Runtime.exec`, `Process.Start`, Ruby single-arg `system`/interpolated backticks, C `system`/`popen`); static literal commands and JS `RegExp.exec` are skipped |
+| `sql-interpolation-added` | Tier 1 | Dynamic SQL interpolation, concatenation, or formatting passed to a DB query/exec sink (directly or via 1-hop local variable); excludes tagged templates (`sql\`…\``, `prisma.$queryRaw\`…\``), EF Core `*Interpolated`, parameterized calls, and placeholder-only joins |
+| `debug-artifact-added` | Tier 1 | Debugger statements added in production code (`debugger;`, `breakpoint()`, `pdb.set_trace()`, `dbg!()`, `dd()`, `var_dump()`, `binding.pry`, `byebug`, `Debugger.Break()`, `__debugbreak()`); does not flag `console.log` or `println!` |
+| `auth-bypass-added` | Tier 1 | Explicit auth or JWT signature bypass added in production code (`@Public()`, `[AllowAnonymous]`, auth/CSRF `skip_before_action` or `withoutMiddleware`, JWT `algorithms=["none"]`, `verify=False`, `Algorithm.none()`, `insecure_disable_signature_validation()`) |
+| `cors-wildcard-credentials` | Tier 1 | Wildcard or reflected CORS origin (`"*"` / `origin: true` / `AllowAnyOrigin()`) paired with credentials enabled (`credentials: true` / `AllowCredentials()`) in the same config or builder |
+| `import-boundary-violated` | Tier 1 | Opt-in: newly added import violates a `[[boundaries]]` rule in `.tovmek.toml` (delta-only; resolves relative `../`, Python relative dots, and Rust `super::`/`crate::` paths before glob matching; inactive unless configured) |
 
-### Review signals (7)
+### Review signals (10)
 
 | Rule ID | Severity | Tier | What it checks |
 | --- | --- | --- | --- |
 | `public-api-changed` | Medium | Tier 1 | Exported/public symbol signature changed or removed (ignores pure whitespace and trailing-comma formatting) |
 | `error-handling-weakened` | Medium | Tier 1 | Error handler count dropped inside a modified production symbol |
 | `guard-clause-removed` | Medium | Tier 1 | Early-return or throw guard count dropped inside a modified production symbol (including statically falsy guards like `if (false && …)`) |
+| `auth-guard-removed` | Medium | Tier 1 | Auth decorator/attribute or FastAPI `Depends` auth guard dropped from a modified production symbol (class-level guards apply to owned methods so hoisting to a class does not trigger; file/router-level middleware additions suppress method drops) |
 | `test-assertion-weakened` | Medium | Tier 1 | Test replaced a value assertion with a weaker or tautological check (`toBeDefined`, `toBeTruthy`, `not.toBeNull`, `not.toBeUndefined`, `assert True`, `assert!(true)`, etc.) |
+| `unsafe-html-sink-added` | Medium | Tier 1 | Dynamic input passed to `dangerouslySetInnerHTML`, `.innerHTML`/`.outerHTML`, `document.write`, `mark_safe`/`Markup`, `template.HTML`, or `.html_safe`/`raw` (skips static literals, `<script type="application/ld+json">` JSON-LD serializers, and direct or 1-hop `DOMPurify`/`sanitizeHtml`/`bleach`/`nh3`/`bluemonday` sanitizers) |
+| `blocking-call-in-async` | Medium | Tier 1 | Blocking sync I/O or sleep added inside an `async` function (`time.sleep`/`requests.*` in Python, `thread::sleep`/`std::fs::*` in Rust, `fs.*Sync` in JS/TS; stops at `spawn_blocking`/`asyncio.to_thread`/`run_in_executor`/`Worker` callback boundaries) |
 | `sensitive-surface-touched` | Medium | Tier 0 | Touched migration, CI workflow, dependency manifest, `.env*`, auth/security/permission/rbac/crypto path, or custom `[paths].sensitive` glob |
 | `scope-outlier` | Info | Tier 0 | Isolated production file in a separate top-level or monorepo scope directory (`apps/*`, `packages/*`, `services/*`, etc.) from the main cluster |
 | `syntax-error` | Info | Tier 1 | New tree-sitter syntax error span (structural delta rules are skipped only near that span) |
@@ -158,21 +172,30 @@ try { cleanup(); } catch {}
 
 ### Configuration
 
-`tovmek` reads `<repo_root>/.tovmek.toml` by default (override with `--config <PATH>`):
+`tovmek` reads `<repo_root>/.tovmek.toml` by default (override with `--config <PATH>`). `[rules].fail_on` applies to `tovmek check`; bare `tovmek` always defaults to `--fail-on none` unless you pass `--fail-on` on the command line.
 
 ```toml
 [rules]
 disable = ["scope-outlier", "public-api-changed"]
-fail_on = "high" # used by `tovmek check`: "none" | "high" | "medium"
+fail_on = "high" # applies to `tovmek check`: "none" | "high" | "medium"
 
 [paths]
 ignore = ["vendor/**", "generated/**/*.pb.go"]
 sensitive = ["payments/**", "infra/terraform/**"]
+
+[[boundaries]]
+name = "ui-no-db"
+from = ["frontend/ui/**"]
+deny = ["apps/api/**", "**/db/**"]
+allow = ["apps/api/types/**"]
+reason = "UI components must not import server or database modules directly"
 ```
+
+`[[boundaries]]` is optional and delta-only: pre-existing imports are left alone, and only newly added imports matching `deny` (and not `allow`) emit `import-boundary-violated`.
 
 ## Supported languages
 
-Tier 0 runs on every file in a repo: conflict markers, secret scanning, sensitive-path checks, and collapsing lockfiles, docs, generated files, binaries, submodules, and symlinks.
+Tier 0 runs on every file in a repo: conflict markers, secret and remote DB URL scanning, CI workflow gate checks, destructive SQL/ORM migration checks, sensitive-path checks, and collapsing lockfiles, docs, generated files, binaries, submodules, and symlinks.
 
 Tier 1 runs tree-sitter AST extraction on 9 language families (10 grammars):
 
@@ -190,15 +213,15 @@ Oversized (>512 KB), minified, binary, generated, and lockfile inputs skip AST p
 
 ## Benchmarks & precision
 
-Measured on Windows 11 Home / Intel Core Ultra 9 285H using the stripped release binary (`opt-level = "z"`, fat LTO):
+Measured on Windows 11 Home / Intel Core Ultra 9 285H using the stripped release binary (`opt-level = "z"`, fat LTO; 93 integration tests passing):
 
 | Metric | Measured |
 | --- | --- |
-| Stripped release binary | `18.15 MB` (`19,036,672` bytes, 10 grammars + `ratatui` TUI) |
-| Cold `--help` startup | `12.78 ms` (median of 5 runs via `bench_spike`) |
-| 50-file / 5,000-LOC mixed diff (`bench_spike`) | `183.05 ms` wall (`32.16 ms` parse, `15.14 ms` analysis, `21.28 MB` peak RSS) |
-| Audit corpus (96 real commits across `ripgrep`, `zod`, `fastapi`, `cobra`) | `7 TP / 0 FP` on high alerts |
-| Real monorepo smoke test (90-file TS/PHP diff) | `0` high alerts |
+| Stripped release binary | `18.33 MB` (`19,221,504` bytes, 10 grammars + `ratatui` TUI) |
+| Cold `--help` startup | `22.44 ms` (median of 5 runs via `bench_spike`) |
+| 50-file / 5,000-LOC mixed diff (`bench_spike`) | `211.06 ms` wall (`193.00 ms` internal: `129.92 ms` ingest, `2.19 ms` diff, `34.57 ms` parse, `20.48 ms` analysis, `21.69 MB` peak RSS) |
+| v0.1 audit corpus (96 real commits across `ripgrep`, `zod`, `fastapi`, `cobra`) | `7 TP / 0 FP` on high alerts |
+| v0.2 real-repo audit (`doctology`, 1,279-file / +167k-LOC TS/PHP/SQL/CI diff) | `0` false positives across the 12 new v0.2 rules |
 
 Per-language timings on 50 files / ~5,000 LOC each (40 prod + 10 test files with imports, guards, error handlers, and assertions; median of 5 warm runs after 1 warmup):
 
@@ -226,6 +249,8 @@ On Windows, `ingest_ms` is mostly `git.exe` spawn time. The actual work (`diff_m
 - Helper assertion resolution works within the same test file. Moving assertions into an imported helper in another file is not tracked across files.
 - Guard-clause checks only detect removed guards and statically falsy conditions (`if (false && …)`). Runtime-dependent inversions like `if (flag && !isAdmin)` require symbolic analysis and are intentionally left alone.
 - Heavy C/C++ macro usage (like `class API_EXPORT Foo`) can produce localized tree-sitter `syntax-error` spans; structural checks back off locally around those spans instead of guessing.
+- Real-repo validation for the 12 new v0.2 rules has so far been run on `doctology` (TypeScript/Next.js, Laravel PHP, SQL migrations, GitHub Actions); the remaining language rules (Python, Go, Rust, Java, C#, Ruby, C/C++) are verified against the 93-test recall and false-positive corpus and will be tuned further as real-world diffs turn up edge cases.
+- Local-variable tracking for SQL interpolation, command injection, and HTML sanitizers is intentionally 1-hop within the same function to stay fast without whole-program dataflow analysis.
 
 ## License
 

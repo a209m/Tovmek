@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use serde::Serialize;
 
 use crate::classify::FileTier;
+use crate::config::{BoundaryRule, glob_match};
 use crate::delta::{DeltaKind, FileDelta};
 use crate::ir::{IgnoreDirective, PrimitiveKind, Visibility};
 use crate::line_diff::LineDiffSummary;
@@ -105,12 +106,20 @@ pub fn is_sensitive_path(path: &str, tier: FileTier) -> Option<&'static str> {
 }
 
 pub fn evaluate_file_rules(input: &RuleFileInput<'_>) -> Vec<Finding> {
-    evaluate_file_rules_with_sensitive(input, &[])
+    evaluate_file_rules_with_config(input, &[], &[])
 }
 
 pub fn evaluate_file_rules_with_sensitive(
     input: &RuleFileInput<'_>,
     extra_sensitive_globs: &[String],
+) -> Vec<Finding> {
+    evaluate_file_rules_with_config(input, extra_sensitive_globs, &[])
+}
+
+pub fn evaluate_file_rules_with_config(
+    input: &RuleFileInput<'_>,
+    extra_sensitive_globs: &[String],
+    boundaries: &[BoundaryRule],
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
     let raw_ignores = if !input.new_parsed {
@@ -182,7 +191,7 @@ pub fn evaluate_file_rules_with_sensitive(
                 if in_inline_test {
                     continue;
                 }
-                if let Some((label, redacted)) = scan_verified_secret(line) {
+                if let Some((label, redacted)) = scan_verified_secret(line, input.path) {
                     push_if_allowed(
                         &mut findings,
                         make_finding(
@@ -198,6 +207,57 @@ pub fn evaluate_file_rules_with_sensitive(
                         ),
                     );
                 }
+            }
+        }
+
+        // Rule: ci-gate-weakened (Tier 0, CI workflows only).
+        if input.tier == FileTier::Ci {
+            for &(line_no, ref line) in &added {
+                if let Some((reason, evidence)) = scan_ci_gate_weakened(line) {
+                    push_if_allowed(
+                        &mut findings,
+                        make_finding(
+                            "ci-gate-weakened",
+                            Severity::High,
+                            FindingKind::Alert,
+                            input.path,
+                            Some(line_no),
+                            Some(line_no),
+                            None,
+                            format!("CI gate weakened ({reason})"),
+                            Some(evidence),
+                        ),
+                    );
+                }
+            }
+        }
+
+        // Rule: destructive-sql-migration (Tier 0, .sql files and non-.sql Migration files).
+        if !crate::sql::should_skip_sql_path(input.path, input.tier) {
+            let sql_findings = if crate::sql::is_sql_file(input.path) {
+                let added_set: HashSet<usize> = added.iter().map(|&(ln, _)| ln).collect();
+                crate::sql::scan_sql_migration(new_bytes, &added_set)
+            } else if input.tier == FileTier::Migration {
+                let added_set: HashSet<usize> = added.iter().map(|&(ln, _)| ln).collect();
+                crate::sql::scan_orm_migration(input.path, new_bytes, &added_set)
+            } else {
+                Vec::new()
+            };
+            for sf in sql_findings {
+                push_if_allowed(
+                    &mut findings,
+                    make_finding(
+                        "destructive-sql-migration",
+                        sf.severity,
+                        sf.kind,
+                        input.path,
+                        Some(sf.line),
+                        Some(sf.end_line),
+                        None,
+                        sf.message,
+                        Some(sf.evidence),
+                    ),
+                );
             }
         }
     }
@@ -447,6 +507,32 @@ pub fn evaluate_file_rules_with_sensitive(
                         ),
                     );
                 }
+
+                // Rule: auth-guard-removed
+                if sym.new_auth_guards < sym.old_auth_guards
+                    && !input.delta.file_level_auth_guards_added
+                {
+                    push_if_allowed(
+                        &mut findings,
+                        make_finding(
+                            "auth-guard-removed",
+                            Severity::Medium,
+                            FindingKind::Signal,
+                            input.path,
+                            target_line,
+                            end_line,
+                            Some(sym.qualified_name.clone()),
+                            format!(
+                                "Auth guard removed from `{}` ({} -> {})",
+                                sym.qualified_name, sym.old_auth_guards, sym.new_auth_guards
+                            ),
+                            Some(format!(
+                                "{} -> {} auth guards",
+                                sym.old_auth_guards, sym.new_auth_guards
+                            )),
+                        ),
+                    );
+                }
             }
         }
     }
@@ -538,7 +624,189 @@ pub fn evaluate_file_rules_with_sensitive(
                     ),
                 );
             }
+            PrimitiveKind::TlsVerificationDisabled if !prim.in_test && !file_is_test => {
+                push_if_allowed(
+                    &mut findings,
+                    make_finding(
+                        "tls-verification-disabled",
+                        Severity::High,
+                        FindingKind::Alert,
+                        input.path,
+                        line,
+                        end_line,
+                        None,
+                        "TLS certificate/hostname verification disabled".to_string(),
+                        Some(prim.detail.clone()),
+                    ),
+                );
+            }
+            PrimitiveKind::CommandInjection if !prim.in_test && !file_is_test => {
+                push_if_allowed(
+                    &mut findings,
+                    make_finding(
+                        "command-injection-added",
+                        Severity::High,
+                        FindingKind::Alert,
+                        input.path,
+                        line,
+                        end_line,
+                        None,
+                        "Potential command injection via dynamic shell execution".to_string(),
+                        Some(prim.detail.clone()),
+                    ),
+                );
+            }
+            PrimitiveKind::SqlInterpolation if !prim.in_test && !file_is_test => {
+                push_if_allowed(
+                    &mut findings,
+                    make_finding(
+                        "sql-interpolation-added",
+                        Severity::High,
+                        FindingKind::Alert,
+                        input.path,
+                        line,
+                        end_line,
+                        None,
+                        "Potential SQL injection via dynamic string interpolation".to_string(),
+                        Some(prim.detail.clone()),
+                    ),
+                );
+            }
+            PrimitiveKind::DebugArtifact if !prim.in_test && !file_is_test => {
+                push_if_allowed(
+                    &mut findings,
+                    make_finding(
+                        "debug-artifact-added",
+                        Severity::High,
+                        FindingKind::Alert,
+                        input.path,
+                        line,
+                        end_line,
+                        None,
+                        "Debugger artifact added in production code".to_string(),
+                        Some(prim.detail.clone()),
+                    ),
+                );
+            }
+            PrimitiveKind::AuthBypass if !prim.in_test && !file_is_test => {
+                push_if_allowed(
+                    &mut findings,
+                    make_finding(
+                        "auth-bypass-added",
+                        Severity::High,
+                        FindingKind::Alert,
+                        input.path,
+                        line,
+                        end_line,
+                        None,
+                        "Authentication or signature verification bypass added".to_string(),
+                        Some(prim.detail.clone()),
+                    ),
+                );
+            }
+            PrimitiveKind::CorsWildcardCredentials if !prim.in_test && !file_is_test => {
+                push_if_allowed(
+                    &mut findings,
+                    make_finding(
+                        "cors-wildcard-credentials",
+                        Severity::High,
+                        FindingKind::Alert,
+                        input.path,
+                        line,
+                        end_line,
+                        None,
+                        "CORS wildcard origin combined with credentials enabled".to_string(),
+                        Some(prim.detail.clone()),
+                    ),
+                );
+            }
+            PrimitiveKind::UnsafeHtmlSink if !prim.in_test && !file_is_test => {
+                push_if_allowed(
+                    &mut findings,
+                    make_finding(
+                        "unsafe-html-sink-added",
+                        Severity::Medium,
+                        FindingKind::Signal,
+                        input.path,
+                        line,
+                        end_line,
+                        None,
+                        "Unsafe HTML sink added with dynamic input".to_string(),
+                        Some(prim.detail.clone()),
+                    ),
+                );
+            }
+            PrimitiveKind::BlockingInAsync if !prim.in_test && !file_is_test => {
+                push_if_allowed(
+                    &mut findings,
+                    make_finding(
+                        "blocking-call-in-async",
+                        Severity::Medium,
+                        FindingKind::Signal,
+                        input.path,
+                        line,
+                        end_line,
+                        None,
+                        "Blocking call inside async function".to_string(),
+                        Some(prim.detail.clone()),
+                    ),
+                );
+            }
             _ => {}
+        }
+    }
+
+    // Rule: import-boundary-violated (opt-in via [[boundaries]], delta-only).
+    if !boundaries.is_empty() && !input.delta.added_imports.is_empty() {
+        for imp in &input.delta.added_imports {
+            let candidates = resolve_import_candidates(input.path, &imp.source);
+            for rule in boundaries {
+                if !rule.from.iter().any(|p| glob_match(p, input.path)) {
+                    continue;
+                }
+                let allowed = candidates
+                    .iter()
+                    .any(|cand| rule.allow.iter().any(|p| boundary_glob_match(p, cand)));
+                if allowed {
+                    continue;
+                }
+                let denied = candidates
+                    .iter()
+                    .find_map(|cand| rule.deny.iter().find(|p| boundary_glob_match(p, cand)));
+                if let Some(deny_pat) = denied {
+                    let rule_label = rule
+                        .name
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(deny_pat.as_str());
+                    let msg = match rule.reason.as_deref().filter(|s| !s.is_empty()) {
+                        Some(reason) => format!(
+                            "Import `{}` violates boundary `{rule_label}`: {reason}",
+                            imp.source
+                        ),
+                        None => {
+                            format!("Import `{}` violates boundary `{rule_label}`", imp.source)
+                        }
+                    };
+                    push_if_allowed(
+                        &mut findings,
+                        make_finding(
+                            "import-boundary-violated",
+                            Severity::High,
+                            FindingKind::Alert,
+                            input.path,
+                            Some(imp.line),
+                            Some(imp.line),
+                            None,
+                            msg,
+                            Some(format!(
+                                "{} -> {} (denied by {deny_pat})",
+                                input.path, imp.source
+                            )),
+                        ),
+                    );
+                }
+            }
         }
     }
 
@@ -574,6 +842,106 @@ pub fn evaluate_file_rules_with_sensitive(
     }
 
     findings
+}
+
+fn boundary_glob_match(pattern: &str, candidate: &str) -> bool {
+    glob_match(pattern, candidate)
+        || (pattern.ends_with("/**") && glob_match(pattern, &format!("{candidate}/_")))
+}
+
+fn normalize_lexical_path(base_dir: &str, rel: &str) -> String {
+    let mut parts: Vec<&str> = base_dir
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    for seg in rel.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
+fn resolve_import_candidates(file_path: &str, raw_source: &str) -> Vec<String> {
+    let norm_file = file_path.replace('\\', "/");
+    let parent = match norm_file.rsplit_once('/') {
+        Some((dir, _)) => dir,
+        None => "",
+    };
+    let file_name = norm_file.rsplit('/').next().unwrap_or(&norm_file);
+    let src = raw_source.trim().replace('\\', "/");
+    let mut out = Vec::new();
+    let mut push_unique = |cand: String| {
+        if !cand.is_empty() && !out.contains(&cand) {
+            out.push(cand);
+        }
+    };
+
+    if src.starts_with("./") || src.starts_with("../") {
+        push_unique(normalize_lexical_path(parent, &src));
+    } else if src.starts_with('.') {
+        // Python relative import: `.foo`, `..infra.db`, `...`
+        let dots = src.bytes().take_while(|&b| b == b'.').count();
+        let mut base_parts: Vec<&str> = parent
+            .split('/')
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect();
+        let pops = dots.saturating_sub(1);
+        for _ in 0..pops {
+            base_parts.pop();
+        }
+        let rest = src[dots..].trim_start_matches('.').replace('.', "/");
+        if !rest.is_empty() {
+            for seg in rest.split('/').filter(|s| !s.is_empty()) {
+                base_parts.push(seg);
+            }
+        }
+        push_unique(base_parts.join("/"));
+    } else if src.starts_with("super::") {
+        let mut rest = src.as_str();
+        let mut super_count = 0usize;
+        while let Some(after) = rest.strip_prefix("super::") {
+            super_count += 1;
+            rest = after;
+        }
+        let mut base_parts: Vec<&str> = parent
+            .split('/')
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect();
+        let _ = file_name;
+        for _ in 0..super_count {
+            base_parts.pop();
+        }
+        let tail = rest.replace("::", "/");
+        for seg in tail.split('/').filter(|s| !s.is_empty()) {
+            base_parts.push(seg);
+        }
+        push_unique(base_parts.join("/"));
+    } else if let Some(rest) = src.strip_prefix("crate::") {
+        let tail = rest.replace("::", "/");
+        if let Some((crate_prefix, _)) = norm_file.split_once("/src/") {
+            push_unique(format!("{crate_prefix}/src/{tail}"));
+        }
+        push_unique(format!("src/{tail}"));
+        push_unique(tail);
+    } else if let Some(rest) = src.strip_prefix("self::") {
+        let tail = rest.replace("::", "/");
+        push_unique(normalize_lexical_path(parent, &tail));
+    } else {
+        push_unique(src.clone());
+        if src.contains('.') {
+            push_unique(src.replace('.', "/"));
+        }
+        if src.contains("::") {
+            push_unique(src.replace("::", "/"));
+        }
+    }
+
+    out
 }
 
 pub fn make_scope_outlier_finding(path: &str, top_dir: &str, main_dir: &str) -> Finding {
@@ -715,7 +1083,7 @@ fn is_conflict_sep(line: &str) -> bool {
     line == "======="
 }
 
-fn scan_verified_secret(line: &str) -> Option<(&'static str, String)> {
+fn scan_verified_secret(line: &str, path: &str) -> Option<(&'static str, String)> {
     let lower_line = line.to_ascii_lowercase();
     if is_placeholder_hint(&lower_line) {
         return None;
@@ -814,6 +1182,70 @@ fn scan_verified_secret(line: &str) -> Option<(&'static str, String)> {
             allow_underscore: false,
             allow_dash: false,
         },
+        SecretSpec {
+            label: "stripe-restricted-key",
+            prefix: "rk_live_",
+            min_len: 20,
+            exact_len: None,
+            allow_underscore: false,
+            allow_dash: false,
+        },
+        SecretSpec {
+            label: "npm-token",
+            prefix: "npm_",
+            min_len: 30,
+            exact_len: None,
+            allow_underscore: false,
+            allow_dash: false,
+        },
+        SecretSpec {
+            label: "pypi-token",
+            prefix: "pypi-",
+            min_len: 40,
+            exact_len: None,
+            allow_underscore: true,
+            allow_dash: true,
+        },
+        SecretSpec {
+            label: "slack-token",
+            prefix: "xoxp-",
+            min_len: 20,
+            exact_len: None,
+            allow_underscore: false,
+            allow_dash: true,
+        },
+        SecretSpec {
+            label: "slack-token",
+            prefix: "xoxa-",
+            min_len: 20,
+            exact_len: None,
+            allow_underscore: false,
+            allow_dash: true,
+        },
+        SecretSpec {
+            label: "github-token",
+            prefix: "ghs_",
+            min_len: 20,
+            exact_len: None,
+            allow_underscore: false,
+            allow_dash: false,
+        },
+        SecretSpec {
+            label: "github-token",
+            prefix: "ghr_",
+            min_len: 20,
+            exact_len: None,
+            allow_underscore: false,
+            allow_dash: false,
+        },
+        SecretSpec {
+            label: "huggingface-token",
+            prefix: "hf_",
+            min_len: 30,
+            exact_len: None,
+            allow_underscore: false,
+            allow_dash: false,
+        },
     ];
 
     let bytes = line.as_bytes();
@@ -864,7 +1296,489 @@ fn scan_verified_secret(line: &str) -> Option<(&'static str, String)> {
         }
     }
 
+    if let Some(hit) = scan_sendgrid_key(line) {
+        return Some(hit);
+    }
+
+    if !skip_db_url_path(path)
+        && let Some(hit) = scan_db_url_password(line)
+    {
+        return Some(hit);
+    }
+
     None
+}
+
+fn scan_sendgrid_key(line: &str) -> Option<(&'static str, String)> {
+    const PREFIX: &str = "SG.";
+    let bytes = line.as_bytes();
+    let is_seg = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    let mut search_from = 0;
+
+    while let Some(rel) = line[search_from..].find(PREFIX) {
+        let start = search_from + rel;
+        let seg1_start = start + PREFIX.len();
+        search_from = seg1_start;
+
+        if start > 0 && bytes[start - 1].is_ascii_alphanumeric() {
+            continue;
+        }
+
+        let mut i = seg1_start;
+        while i < bytes.len() && is_seg(bytes[i]) {
+            i += 1;
+        }
+        if i - seg1_start < 20 || i >= bytes.len() || bytes[i] != b'.' {
+            continue;
+        }
+
+        let seg2_start = i + 1;
+        let mut j = seg2_start;
+        while j < bytes.len() && is_seg(bytes[j]) {
+            j += 1;
+        }
+        if j - seg2_start < 20 {
+            continue;
+        }
+
+        let token = &line[start..j];
+        if is_placeholder_hint(&token.to_ascii_lowercase()) {
+            continue;
+        }
+        return Some(("sendgrid-key", redact_secret(PREFIX, token)));
+    }
+
+    None
+}
+
+fn skip_db_url_path(path: &str) -> bool {
+    let norm = path.replace('\\', "/").to_ascii_lowercase();
+    let name = norm.rsplit('/').next().unwrap_or(&norm);
+    matches!(name, ".env.example" | ".env.sample" | ".env.template")
+        || name.starts_with("docker-compose")
+        || name.starts_with("compose.")
+}
+
+fn scan_db_url_password(line: &str) -> Option<(&'static str, String)> {
+    const SCHEMES: &[&str] = &[
+        "postgres://",
+        "postgresql://",
+        "postgresql+asyncpg://",
+        "postgresql+psycopg2://",
+        "mysql://",
+        "mysql+pymysql://",
+        "mysql+aiomysql://",
+        "mongodb://",
+        "mongodb+srv://",
+        "redis://",
+        "rediss://",
+        "amqp://",
+        "amqps://",
+    ];
+    let lower = line.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+
+    for &scheme in SCHEMES {
+        let mut search_from = 0;
+        while let Some(rel) = lower[search_from..].find(scheme) {
+            let start = search_from + rel;
+            let after_scheme = start + scheme.len();
+            search_from = after_scheme;
+
+            if start > 0
+                && (bytes[start - 1].is_ascii_alphanumeric()
+                    || matches!(bytes[start - 1], b'+' | b'-' | b'.'))
+            {
+                continue;
+            }
+
+            let rest = &line[after_scheme..];
+            let url_end = rest
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ',' | ';' | ')' | ']')
+                })
+                .unwrap_or(rest.len());
+            let url_body = &rest[..url_end];
+            let authority_end = url_body.find(['/', '?', '#']).unwrap_or(url_body.len());
+            let authority = &url_body[..authority_end];
+
+            let Some((userinfo, hostport)) = authority.rsplit_once('@') else {
+                continue;
+            };
+            let Some((user, password)) = userinfo.split_once(':') else {
+                continue;
+            };
+            let is_redis = scheme.starts_with("redis");
+            if (!is_redis && user.is_empty()) || password.len() < 8 {
+                continue;
+            }
+
+            let host = if let Some(stripped) = hostport.strip_prefix('[') {
+                let Some(close) = stripped.find(']') else {
+                    continue;
+                };
+                &stripped[..close]
+            } else {
+                hostport.split(':').next().unwrap_or("")
+            };
+            if host.is_empty() {
+                continue;
+            }
+
+            if has_template_marker(password) || has_template_marker(host) {
+                continue;
+            }
+            if is_placeholder_db_password(&password.to_ascii_lowercase()) {
+                continue;
+            }
+            if is_local_or_docker_host(&host.to_ascii_lowercase()) {
+                continue;
+            }
+
+            let redacted = if user.is_empty() {
+                format!("{scheme}:***@{host}")
+            } else {
+                format!("{scheme}{user}:***@{host}")
+            };
+            return Some(("db-url-password", redacted));
+        }
+    }
+
+    None
+}
+
+fn has_template_marker(s: &str) -> bool {
+    s.contains('$')
+        || s.contains('{')
+        || s.contains('}')
+        || s.contains("%s")
+        || s.contains('<')
+        || s.contains('>')
+}
+
+fn is_placeholder_db_password(lower_pw: &str) -> bool {
+    const PLACEHOLDERS: &[&str] = &[
+        "password",
+        "passwd",
+        "pass",
+        "secret",
+        "postgres",
+        "mysql",
+        "root",
+        "admin",
+        "test",
+        "changeme",
+        "example",
+        "dummy",
+        "fake",
+        "placeholder",
+        "xxxx",
+        "0000",
+        "12345678",
+        "your_",
+        "my_",
+    ];
+    PLACEHOLDERS.iter().any(|p| lower_pw.contains(p))
+}
+
+fn is_local_or_docker_host(lower_host: &str) -> bool {
+    if matches!(
+        lower_host,
+        "localhost" | "127.0.0.1" | "0.0.0.0" | "::1" | "host.docker.internal"
+    ) {
+        return true;
+    }
+    if lower_host.ends_with(".local")
+        || lower_host.ends_with(".localhost")
+        || lower_host.ends_with(".test")
+        || lower_host.ends_with(".example")
+        || lower_host.ends_with(".example.com")
+    {
+        return true;
+    }
+    !lower_host.contains('.')
+}
+
+fn scan_ci_gate_weakened(line: &str) -> Option<(&'static str, String)> {
+    let trimmed_raw = line.trim();
+    if trimmed_raw.is_empty() || trimmed_raw.starts_with('#') {
+        return None;
+    }
+    let code = strip_yaml_comment(line).trim();
+    if code.is_empty() {
+        return None;
+    }
+
+    // Trigger A: continue-on-error: true
+    let kv_candidate = code
+        .strip_prefix('-')
+        .and_then(|r| r.strip_prefix(' ').or_else(|| r.strip_prefix('\t')))
+        .map(str::trim_start)
+        .unwrap_or(code);
+    if let Some((key, val)) = kv_candidate.split_once(':') {
+        let key_clean = strip_matching_quotes(key.trim()).to_ascii_lowercase();
+        let val_clean = strip_matching_quotes(val.trim()).to_ascii_lowercase();
+        if key_clean == "continue-on-error" && val_clean == "true" {
+            return Some(("continue-on-error: true", code.to_string()));
+        }
+    }
+
+    // Trigger B: runner command followed by `|| true`, `|| :`, `|| exit 0`, or `; true`
+    let cmd_line = if let Some((key, val)) = kv_candidate.split_once(':')
+        && strip_matching_quotes(key.trim()).eq_ignore_ascii_case("run")
+    {
+        strip_matching_quotes(val.trim())
+    } else {
+        code
+    };
+    let unquoted = strip_quoted_strings(cmd_line);
+    let lower = unquoted.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'|' && i + 1 < bytes.len() && bytes[i + 1] == b'|' {
+            let after = lower[i + 2..].trim_start();
+            let is_exit_zero = after.strip_prefix("exit").is_some_and(|r| {
+                r.starts_with(|c: char| c.is_ascii_whitespace())
+                    && starts_with_shell_token(r.trim_start(), "0")
+            });
+            if starts_with_shell_token(after, "true")
+                || starts_with_shell_token(after, ":")
+                || is_exit_zero
+            {
+                let seg = last_command_segment(&lower[..i]);
+                if segment_invokes_runner(seg) {
+                    return Some(("ignored runner failure", code.to_string()));
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b';' {
+            let after = lower[i + 1..].trim_start();
+            if starts_with_shell_token(after, "true") {
+                let seg = last_command_segment(&lower[..i]);
+                if segment_invokes_runner(seg) {
+                    return Some(("ignored runner failure", code.to_string()));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    None
+}
+
+fn strip_yaml_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if q == b'"' && b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                if q == b'\'' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            quote = Some(b);
+        } else if b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
+            return &line[..i];
+        }
+        i += 1;
+    }
+    line
+}
+
+fn strip_matching_quotes(s: &str) -> &str {
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        &s[1..s.len() - 1]
+    } else {
+        s
+    }
+}
+
+fn starts_with_shell_token(s: &str, tok: &str) -> bool {
+    let Some(rest) = s.strip_prefix(tok) else {
+        return false;
+    };
+    rest.is_empty()
+        || rest.as_bytes()[0].is_ascii_whitespace()
+        || matches!(
+            rest.as_bytes()[0],
+            b';' | b'|' | b'&' | b')' | b'"' | b'\'' | b'`'
+        )
+}
+
+fn last_command_segment(before: &str) -> &str {
+    let bytes = before.as_bytes();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 1 < bytes.len()
+            && ((bytes[i] == b'&' && bytes[i + 1] == b'&')
+                || (bytes[i] == b'|' && bytes[i + 1] == b'|'))
+        {
+            start = i + 2;
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b';' {
+            start = i + 1;
+        }
+        i += 1;
+    }
+    &before[start..]
+}
+
+fn strip_quoted_strings(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if q == b'"' && b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                if q == b'\'' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+                out.push(' ');
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            quote = Some(b);
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+        let ch = s[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn strip_cmd_prefix(seg: &str) -> &str {
+    const WORD_WRAPPERS: &[&str] = &[
+        "npx",
+        "pnpx",
+        "uv run",
+        "poetry run",
+        "bundle exec",
+        "python -m",
+        "python3 -m",
+        "php artisan",
+    ];
+    let mut cur = seg.trim_start();
+    loop {
+        // Strip leading shell env assignment like `FOO=1`.
+        if let Some(tok_end) = cur.find(|c: char| c.is_ascii_whitespace()) {
+            let tok = &cur[..tok_end];
+            if let Some((name, _val)) = tok.split_once('=')
+                && !name.is_empty()
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                && !name.as_bytes()[0].is_ascii_digit()
+            {
+                cur = cur[tok_end..].trim_start();
+                continue;
+            }
+        }
+        if let Some(rest) = cur.strip_prefix("./") {
+            cur = rest;
+            continue;
+        }
+        if let Some(rest) = cur.strip_prefix("vendor/bin/") {
+            cur = rest;
+            continue;
+        }
+        let mut stripped = false;
+        for &w in WORD_WRAPPERS {
+            if let Some(rest) = cur.strip_prefix(w)
+                && rest.starts_with(|c: char| c.is_ascii_whitespace())
+            {
+                cur = rest.trim_start();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    cur
+}
+
+fn segment_invokes_runner(seg: &str) -> bool {
+    const RUNNERS: &[&str] = &[
+        "pytest",
+        "jest",
+        "vitest",
+        "mocha",
+        "playwright",
+        "cypress",
+        "cargo test",
+        "cargo clippy",
+        "cargo check",
+        "go test",
+        "go vet",
+        "npm test",
+        "npm run test",
+        "npm run lint",
+        "npm run typecheck",
+        "pnpm test",
+        "pnpm lint",
+        "yarn test",
+        "tsc",
+        "eslint",
+        "biome",
+        "ruff",
+        "mypy",
+        "pyright",
+        "flake8",
+        "black",
+        "phpunit",
+        "phpstan",
+        "psalm",
+        "mvn test",
+        "gradle test",
+        "dotnet test",
+        "rspec",
+        "rubocop",
+        "tovmek",
+    ];
+    let head = strip_cmd_prefix(seg);
+    let bytes = head.as_bytes();
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    for &runner in RUNNERS {
+        if head.starts_with(runner) {
+            let end = runner.len();
+            if end == bytes.len() || !is_word(bytes[end]) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn is_placeholder_hint(lower: &str) -> bool {

@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use tree_sitter::{Node, Tree};
 
 use crate::ir::{
@@ -5,9 +7,9 @@ use crate::ir::{
     fnv1a_64_tokens,
 };
 use crate::lang::{
-    collect_normalized_tokens, extract_signature, first_non_comment_named_child,
-    has_comment_in_range, has_comment_inside, is_comment_kind, make_primitive, node_span,
-    node_text, normalize_ws,
+    LocalVarKind, collect_normalized_tokens, extract_signature, first_non_comment_named_child,
+    has_comment_in_range, has_comment_inside, is_comment_kind, is_placeholder_expr,
+    is_sql_sink_method, looks_like_sql_text, make_primitive, node_span, node_text, normalize_ws,
 };
 
 #[derive(Default)]
@@ -18,9 +20,17 @@ struct BodyStats {
     error_handler_count: u32,
 }
 
+#[derive(Clone, Default)]
+struct RsCtx {
+    vars: HashMap<String, LocalVarKind>,
+    in_async: bool,
+}
+
 pub fn extract(bytes: &[u8], tree: &Tree, file_is_test: bool, sem: &mut FileSemantics) {
     let root = tree.root_node();
-    walk_items(root, bytes, file_is_test, None, sem);
+    let mut ctx = RsCtx::default();
+    seed_rs_consts(root, bytes, &mut ctx.vars);
+    walk_items(root, bytes, file_is_test, None, &ctx, sem);
 }
 
 fn walk_items(
@@ -28,6 +38,7 @@ fn walk_items(
     bytes: &[u8],
     in_test: bool,
     owner: Option<&str>,
+    ctx: &RsCtx,
     sem: &mut FileSemantics,
 ) {
     let mut pending_attrs: Vec<(Node<'_>, String)> = Vec::new();
@@ -73,7 +84,9 @@ fn walk_items(
                     sem.test_spans.push((sp.start_line, sp.end_line));
                 }
                 if let Some(body) = child.child_by_field_name("body") {
-                    walk_items(body, bytes, mod_is_test, None, sem);
+                    let mut mod_ctx = ctx.clone();
+                    seed_rs_consts(body, bytes, &mut mod_ctx.vars);
+                    walk_items(body, bytes, mod_is_test, None, &mod_ctx, sem);
                 }
             }
             "impl_item" => {
@@ -85,7 +98,7 @@ fn walk_items(
                 }
                 let impl_type = extract_impl_type(child, bytes);
                 if let Some(body) = child.child_by_field_name("body") {
-                    walk_items(body, bytes, impl_is_test, impl_type.as_deref(), sem);
+                    walk_items(body, bytes, impl_is_test, impl_type.as_deref(), ctx, sem);
                 }
             }
             "function_item" => {
@@ -106,7 +119,7 @@ fn walk_items(
                     ));
                 }
 
-                extract_function(child, bytes, item_is_test, owner, sem);
+                extract_function(child, bytes, item_is_test, owner, ctx, sem);
             }
             "struct_item" => {
                 let item_is_test = in_test || attrs_have_cfg_test(&pending_attrs);
@@ -231,6 +244,7 @@ fn extract_function(
     bytes: &[u8],
     is_test: bool,
     owner: Option<&str>,
+    ctx: &RsCtx,
     sem: &mut FileSemantics,
 ) {
     let Some(name_node) = node.child_by_field_name("name") else {
@@ -253,7 +267,9 @@ fn extract_function(
     let signature = extract_signature(node, body, bytes);
     let mut stats = BodyStats::default();
     let (tokens, body_hash) = if let Some(b) = body {
-        scan_body_stats(b, bytes, is_test, &mut stats, sem);
+        let mut fn_ctx = ctx.clone();
+        fn_ctx.in_async = has_rs_async_modifier(node, bytes);
+        scan_body_stats(b, bytes, is_test, &mut stats, &mut fn_ctx, sem);
         let t = collect_normalized_tokens(b, bytes);
         let h = fnv1a_64_tokens(&t);
         (t, h)
@@ -281,8 +297,30 @@ fn extract_function(
         assertion_count: stats.assertion_count,
         weak_assertion_count: stats.weak_assertion_count,
         guard_count: stats.guard_count,
+        auth_guard_count: 0,
         error_handler_count: stats.error_handler_count,
     });
+}
+
+fn has_rs_async_modifier(node: Node<'_>, bytes: &[u8]) -> bool {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor).any(|ch| {
+        ch.kind() == "function_modifiers"
+            && node_text(ch, bytes)
+                .split_whitespace()
+                .any(|t| t == "async")
+    })
+}
+
+fn is_rs_offload_call(call: Node<'_>, bytes: &[u8]) -> bool {
+    let Some(func) = call.child_by_field_name("function") else {
+        return false;
+    };
+    let callee = normalize_ws(node_text(func, bytes));
+    callee == "spawn_blocking"
+        || callee.ends_with("::spawn_blocking")
+        || callee == "thread::spawn"
+        || callee == "std::thread::spawn"
 }
 
 fn extract_simple_item(
@@ -328,6 +366,7 @@ fn extract_simple_item(
         assertion_count: 0,
         weak_assertion_count: 0,
         guard_count: 0,
+        auth_guard_count: 0,
         error_handler_count: 0,
     });
 }
@@ -337,11 +376,12 @@ fn scan_body_stats(
     bytes: &[u8],
     in_test: bool,
     stats: &mut BodyStats,
+    ctx: &mut RsCtx,
     sem: &mut FileSemantics,
 ) {
     let mut cursor = body.walk();
     for child in body.named_children(&mut cursor) {
-        scan_node_for_stats(child, bytes, in_test, stats, sem);
+        scan_node_for_stats(child, bytes, in_test, stats, ctx, sem);
     }
 }
 
@@ -350,6 +390,7 @@ fn scan_node_for_stats(
     bytes: &[u8],
     in_test: bool,
     stats: &mut BodyStats,
+    ctx: &mut RsCtx,
     sem: &mut FileSemantics,
 ) {
     match node.kind() {
@@ -371,10 +412,18 @@ fn scan_node_for_stats(
                         in_test,
                         normalize_ws(node_text(node, bytes)),
                     ));
+                } else if mname == "dbg" {
+                    sem.primitives.push(make_primitive(
+                        PrimitiveKind::DebugArtifact,
+                        node_span(node),
+                        in_test,
+                        normalize_ws(node_text(node, bytes)),
+                    ));
                 }
             }
         }
         "call_expression" => {
+            check_rs_security_call(node, bytes, in_test, ctx, sem);
             if let Some(func) = node.child_by_field_name("function")
                 && func.kind() == "field_expression"
                 && let Some(field) = func.child_by_field_name("field")
@@ -390,6 +439,49 @@ fn scan_node_for_stats(
             {
                 stats.error_handler_count += 1;
             }
+            if is_rs_offload_call(node, bytes) {
+                let mut sync_ctx = ctx.clone();
+                sync_ctx.in_async = false;
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    if !is_comment_kind(child.kind()) {
+                        scan_node_for_stats(child, bytes, in_test, stats, &mut sync_ctx, sem);
+                    }
+                }
+                return;
+            }
+        }
+        "async_block" => {
+            let mut async_ctx = ctx.clone();
+            async_ctx.in_async = true;
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                if !is_comment_kind(child.kind()) {
+                    scan_node_for_stats(child, bytes, in_test, stats, &mut async_ctx, sem);
+                }
+            }
+            return;
+        }
+        "function_item" => {
+            let mut fn_ctx = ctx.clone();
+            fn_ctx.in_async = has_rs_async_modifier(node, bytes);
+            if let Some(body) = node.child_by_field_name("body") {
+                scan_body_stats(body, bytes, in_test, stats, &mut fn_ctx, sem);
+            }
+            return;
+        }
+        "closure_expression" => {
+            let mut cl_ctx = ctx.clone();
+            if node_text(node, bytes).trim_start().starts_with("async") {
+                cl_ctx.in_async = true;
+            }
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                if !is_comment_kind(child.kind()) {
+                    scan_node_for_stats(child, bytes, in_test, stats, &mut cl_ctx, sem);
+                }
+            }
+            return;
         }
         "if_expression" => {
             let cond = node.child_by_field_name("condition");
@@ -417,6 +509,7 @@ fn scan_node_for_stats(
             }
         }
         "let_declaration" => {
+            record_rs_let(node, bytes, &mut ctx.vars);
             if let Some(alt) = node.child_by_field_name("alternative")
                 && block_directly_returns(alt)
             {
@@ -474,7 +567,7 @@ fn scan_node_for_stats(
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         if !is_comment_kind(child.kind()) {
-            scan_node_for_stats(child, bytes, in_test, stats, sem);
+            scan_node_for_stats(child, bytes, in_test, stats, ctx, sem);
         }
     }
 }
@@ -535,4 +628,567 @@ fn is_tautological_rs_assert(node: Node<'_>, bytes: &[u8]) -> bool {
         .trim();
     let first = inner.split(',').next().unwrap_or("").trim();
     first.trim_matches(|c| c == '(' || c == ')').trim() == "true"
+}
+
+fn seed_rs_consts(container: Node<'_>, bytes: &[u8], vars: &mut HashMap<String, LocalVarKind>) {
+    let mut cursor = container.walk();
+    for child in container.named_children(&mut cursor) {
+        if child.kind() == "const_item"
+            && let (Some(name_n), Some(val_n)) = (
+                child.child_by_field_name("name"),
+                child.child_by_field_name("value"),
+            )
+        {
+            let name = node_text(name_n, bytes).trim().to_string();
+            let kind = classify_rs_expr(val_n, bytes, vars);
+            vars.insert(name, kind);
+        }
+    }
+}
+
+fn record_rs_let(node: Node<'_>, bytes: &[u8], vars: &mut HashMap<String, LocalVarKind>) {
+    let (Some(pat), Some(val)) = (
+        node.child_by_field_name("pattern"),
+        node.child_by_field_name("value"),
+    ) else {
+        return;
+    };
+    let name = node_text(pat, bytes)
+        .trim()
+        .strip_prefix("mut ")
+        .unwrap_or_else(|| node_text(pat, bytes).trim())
+        .trim();
+    if name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && !name.is_empty() {
+        let kind = classify_rs_expr(val, bytes, vars);
+        vars.insert(name.to_string(), kind);
+    }
+}
+
+fn unwrap_rs_expr<'a>(mut node: Node<'a>) -> Node<'a> {
+    loop {
+        match node.kind() {
+            "parenthesized_expression" => {
+                let Some(inner) = node.named_child(0) else {
+                    break;
+                };
+                node = inner;
+            }
+            "reference_expression" => {
+                let Some(inner) = node.child_by_field_name("value") else {
+                    break;
+                };
+                node = inner;
+            }
+            _ => break,
+        }
+    }
+    node
+}
+
+fn unquote_rs(s: &str) -> &str {
+    let t = s.trim();
+    if let Some(rest) = t.strip_prefix("r#") {
+        return rest.strip_suffix("#").unwrap_or(rest).trim_matches('"');
+    }
+    if let Some(rest) = t.strip_prefix('r')
+        && rest.starts_with('"')
+    {
+        return rest.trim_matches('"');
+    }
+    t.trim_matches('"')
+}
+
+fn is_rs_string_lit(node: Node<'_>) -> bool {
+    matches!(node.kind(), "string_literal" | "raw_string_literal")
+}
+
+fn split_token_tree_args(tt_text: &str) -> Vec<String> {
+    let s = tt_text.trim();
+    let inner = s
+        .strip_prefix('(')
+        .and_then(|x| x.strip_suffix(')'))
+        .or_else(|| s.strip_prefix('[').and_then(|x| x.strip_suffix(']')))
+        .or_else(|| s.strip_prefix('{').and_then(|x| x.strip_suffix('}')))
+        .unwrap_or(s);
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut escape = false;
+    for ch in inner.chars() {
+        if in_str {
+            cur.push(ch);
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_str = true;
+                cur.push(ch);
+            }
+            '(' | '[' | '{' => {
+                depth += 1;
+                cur.push(ch);
+            }
+            ')' | ']' | '}' => {
+                depth -= 1;
+                cur.push(ch);
+            }
+            ',' if depth == 0 => {
+                let part = cur.trim();
+                if !part.is_empty() {
+                    out.push(part.to_string());
+                }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    let tail = cur.trim();
+    if !tail.is_empty() {
+        out.push(tail.to_string());
+    }
+    out
+}
+
+fn is_rs_static_or_placeholder_text(text: &str, vars: &HashMap<String, LocalVarKind>) -> bool {
+    let t = text.trim().trim_start_matches('&').trim();
+    if t.is_empty() {
+        return true;
+    }
+    if t.starts_with('"') || t.starts_with("r\"") || t.starts_with("r#") {
+        return true;
+    }
+    if is_placeholder_expr(t) {
+        return true;
+    }
+    let ident = t.split_once('=').map(|(_, rhs)| rhs.trim()).unwrap_or(t);
+    !ident.is_empty()
+        && ident
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && matches!(
+            vars.get(ident),
+            Some(LocalVarKind::StaticLiteral | LocalVarKind::PlaceholderOnly)
+        )
+}
+
+fn classify_rs_format_macro(
+    mac: Node<'_>,
+    bytes: &[u8],
+    vars: &HashMap<String, LocalVarKind>,
+) -> LocalVarKind {
+    let mut cursor = mac.walk();
+    let Some(tt) = mac
+        .named_children(&mut cursor)
+        .find(|c| c.kind() == "token_tree")
+    else {
+        return LocalVarKind::DynamicString;
+    };
+    let args = split_token_tree_args(node_text(tt, bytes));
+    let Some(fmt) = args.first() else {
+        return LocalVarKind::DynamicString;
+    };
+    let fmt_text = unquote_rs(fmt);
+    if !looks_like_sql_text(fmt_text) {
+        return LocalVarKind::DynamicString;
+    }
+    // Check inline named/captured format args like `{user_id}` when no extra args exist.
+    if args.len() == 1 {
+        let mut rest = fmt_text;
+        while let Some(open) = rest.find('{') {
+            rest = &rest[open + 1..];
+            if rest.starts_with('{') {
+                rest = &rest[1..];
+                continue;
+            }
+            if let Some(close) = rest.find('}') {
+                let captured = rest[..close].split(':').next().unwrap_or("").trim();
+                if !captured.is_empty() && !is_rs_static_or_placeholder_text(captured, vars) {
+                    return LocalVarKind::DynamicSql;
+                }
+                rest = &rest[close + 1..];
+            } else {
+                break;
+            }
+        }
+        return LocalVarKind::StaticLiteral;
+    }
+    let any_dynamic = args[1..]
+        .iter()
+        .any(|a| !is_rs_static_or_placeholder_text(a, vars));
+    if any_dynamic {
+        LocalVarKind::DynamicSql
+    } else {
+        LocalVarKind::StaticLiteral
+    }
+}
+
+fn classify_rs_expr(
+    node: Node<'_>,
+    bytes: &[u8],
+    vars: &HashMap<String, LocalVarKind>,
+) -> LocalVarKind {
+    let n = unwrap_rs_expr(node);
+    match n.kind() {
+        "string_literal" | "raw_string_literal" | "integer_literal" | "float_literal"
+        | "boolean_literal" => LocalVarKind::StaticLiteral,
+        "macro_invocation" => {
+            let mname = n
+                .child_by_field_name("macro")
+                .map(|m| normalize_ws(node_text(m, bytes)))
+                .unwrap_or_default();
+            if mname == "format" || mname == "std::format" {
+                classify_rs_format_macro(n, bytes, vars)
+            } else if is_placeholder_expr(node_text(n, bytes)) {
+                LocalVarKind::PlaceholderOnly
+            } else {
+                LocalVarKind::DynamicString
+            }
+        }
+        "call_expression" => {
+            if let Some(func) = n.child_by_field_name("function")
+                && func.kind() == "field_expression"
+                && func.child_by_field_name("field").is_some_and(|f| {
+                    matches!(node_text(f, bytes), "as_str" | "to_string" | "to_owned")
+                })
+                && let Some(val) = func.child_by_field_name("value")
+            {
+                return classify_rs_expr(val, bytes, vars);
+            }
+            if is_placeholder_expr(node_text(n, bytes)) {
+                LocalVarKind::PlaceholderOnly
+            } else {
+                LocalVarKind::DynamicString
+            }
+        }
+        "identifier" => {
+            let name = node_text(n, bytes);
+            if let Some(&k) = vars.get(name) {
+                k
+            } else if is_placeholder_expr(name) {
+                LocalVarKind::PlaceholderOnly
+            } else {
+                LocalVarKind::DynamicString
+            }
+        }
+        _ => {
+            if is_placeholder_expr(node_text(n, bytes)) {
+                LocalVarKind::PlaceholderOnly
+            } else {
+                LocalVarKind::DynamicString
+            }
+        }
+    }
+}
+
+fn rs_call_args<'a>(call: Node<'a>) -> Vec<Node<'a>> {
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return Vec::new();
+    };
+    let mut ac = args.walk();
+    args.named_children(&mut ac).collect()
+}
+
+fn rs_command_new_shell_root(mut node: Node<'_>, bytes: &[u8]) -> bool {
+    loop {
+        match node.kind() {
+            "call_expression" => {
+                let Some(func) = node.child_by_field_name("function") else {
+                    return false;
+                };
+                match func.kind() {
+                    "scoped_identifier" => {
+                        let fname = normalize_ws(node_text(func, bytes));
+                        if matches!(
+                            fname.as_str(),
+                            "Command::new"
+                                | "std::process::Command::new"
+                                | "tokio::process::Command::new"
+                        ) {
+                            let args = rs_call_args(node);
+                            if let Some(&first) = args.first()
+                                && is_rs_string_lit(unwrap_rs_expr(first))
+                            {
+                                let shell = unquote_rs(node_text(unwrap_rs_expr(first), bytes));
+                                return matches!(
+                                    shell,
+                                    "sh" | "bash" | "/bin/sh" | "/bin/bash" | "cmd" | "cmd.exe"
+                                );
+                            }
+                        }
+                        return false;
+                    }
+                    "field_expression" => {
+                        let Some(val) = func.child_by_field_name("value") else {
+                            return false;
+                        };
+                        node = val;
+                    }
+                    _ => return false,
+                }
+            }
+            "reference_expression" | "parenthesized_expression" => {
+                let Some(inner) = node
+                    .child_by_field_name("value")
+                    .or_else(|| node.named_child(0))
+                else {
+                    return false;
+                };
+                node = inner;
+            }
+            _ => return false,
+        }
+    }
+}
+
+fn is_shell_flag_str(s: &str) -> bool {
+    matches!(s, "-c" | "/c" | "/C")
+}
+
+fn is_outermost_call_in_chain(call: Node<'_>) -> bool {
+    let Some(parent) = call.parent() else {
+        return true;
+    };
+    !(parent.kind() == "field_expression"
+        && parent
+            .parent()
+            .is_some_and(|gp| gp.kind() == "call_expression"))
+}
+
+fn check_rs_cors_chain(call: Node<'_>, bytes: &[u8], in_test: bool, sem: &mut FileSemantics) {
+    if !is_outermost_call_in_chain(call) {
+        return;
+    }
+    let mut has_origin_any = false;
+    let mut has_creds_true = false;
+    let mut is_cors_layer = false;
+    let mut cur = call;
+    loop {
+        if cur.kind() == "call_expression"
+            && let Some(func) = cur.child_by_field_name("function")
+        {
+            match func.kind() {
+                "field_expression" => {
+                    let method = func
+                        .child_by_field_name("field")
+                        .map(|f| node_text(f, bytes))
+                        .unwrap_or("");
+                    let args = rs_call_args(cur);
+                    if method == "allow_origin"
+                        && let Some(&first) = args.first()
+                    {
+                        let txt = normalize_ws(node_text(first, bytes));
+                        if txt == "Any"
+                            || txt.ends_with("::Any")
+                            || txt == "AllowOrigin::any()"
+                            || txt == "\"*\""
+                        {
+                            has_origin_any = true;
+                        }
+                    } else if method == "allow_credentials"
+                        && let Some(&first) = args.first()
+                        && node_text(unwrap_rs_expr(first), bytes).trim() == "true"
+                    {
+                        has_creds_true = true;
+                    }
+                    if let Some(val) = func.child_by_field_name("value") {
+                        cur = val;
+                        continue;
+                    }
+                }
+                "scoped_identifier" => {
+                    let fname = normalize_ws(node_text(func, bytes));
+                    if fname.contains("CorsLayer") {
+                        is_cors_layer = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        break;
+    }
+    if is_cors_layer && has_origin_any && has_creds_true {
+        sem.primitives.push(make_primitive(
+            PrimitiveKind::CorsWildcardCredentials,
+            node_span(call),
+            in_test,
+            normalize_ws(node_text(call, bytes)),
+        ));
+    }
+}
+
+fn check_rs_security_call(
+    call: Node<'_>,
+    bytes: &[u8],
+    in_test: bool,
+    ctx: &RsCtx,
+    sem: &mut FileSemantics,
+) {
+    let Some(func) = call.child_by_field_name("function") else {
+        return;
+    };
+    let args = rs_call_args(call);
+
+    // CorsLayer builder chain
+    check_rs_cors_chain(call, bytes, in_test, sem);
+
+    // BlockingInAsync: std::thread::sleep / thread::sleep / std::fs::* inside async fn
+    if ctx.in_async && !in_test {
+        let callee = normalize_ws(node_text(func, bytes));
+        let is_blocking = matches!(
+            callee.as_str(),
+            "std::thread::sleep"
+                | "thread::sleep"
+                | "std::fs::read"
+                | "std::fs::read_to_string"
+                | "std::fs::write"
+                | "std::fs::copy"
+                | "std::fs::remove_file"
+                | "std::fs::create_dir_all"
+                | "std::fs::metadata"
+        );
+        if is_blocking {
+            sem.primitives.push(make_primitive(
+                PrimitiveKind::BlockingInAsync,
+                node_span(call),
+                false,
+                normalize_ws(node_text(call, bytes)),
+            ));
+        }
+    }
+
+    match func.kind() {
+        "field_expression" => {
+            let method = func
+                .child_by_field_name("field")
+                .map(|f| node_text(f, bytes))
+                .unwrap_or("");
+            match method {
+                "danger_accept_invalid_certs" | "danger_accept_invalid_hostnames" => {
+                    if let Some(&first) = args.first()
+                        && node_text(unwrap_rs_expr(first), bytes).trim() == "true"
+                    {
+                        sem.primitives.push(make_primitive(
+                            PrimitiveKind::TlsVerificationDisabled,
+                            node_span(call),
+                            in_test,
+                            normalize_ws(node_text(call, bytes)),
+                        ));
+                    }
+                }
+                "insecure_disable_signature_validation" => {
+                    sem.primitives.push(make_primitive(
+                        PrimitiveKind::AuthBypass,
+                        node_span(call),
+                        in_test,
+                        normalize_ws(node_text(call, bytes)),
+                    ));
+                }
+                "arg" => {
+                    if let Some(&cmd_arg) = args.first()
+                        && let Some(prev_node) = func.child_by_field_name("value")
+                        && prev_node.kind() == "call_expression"
+                        && let Some(prev_func) = prev_node.child_by_field_name("function")
+                        && prev_func.kind() == "field_expression"
+                        && prev_func
+                            .child_by_field_name("field")
+                            .is_some_and(|f| node_text(f, bytes) == "arg")
+                        && let Some(&flag_arg) = rs_call_args(prev_node).first()
+                        && is_rs_string_lit(unwrap_rs_expr(flag_arg))
+                        && is_shell_flag_str(unquote_rs(node_text(unwrap_rs_expr(flag_arg), bytes)))
+                        && rs_command_new_shell_root(prev_node, bytes)
+                        && !matches!(
+                            classify_rs_expr(cmd_arg, bytes, &ctx.vars),
+                            LocalVarKind::StaticLiteral
+                        )
+                    {
+                        sem.primitives.push(make_primitive(
+                            PrimitiveKind::CommandInjection,
+                            node_span(call),
+                            in_test,
+                            normalize_ws(node_text(call, bytes)),
+                        ));
+                    }
+                }
+                "args" => {
+                    if let Some(&first) = args.first()
+                        && rs_command_new_shell_root(call, bytes)
+                    {
+                        let inner = unwrap_rs_expr(first);
+                        let elems = match inner.kind() {
+                            "array_expression" => {
+                                let mut ec = inner.walk();
+                                inner
+                                    .named_children(&mut ec)
+                                    .map(|e| normalize_ws(node_text(e, bytes)))
+                                    .collect::<Vec<_>>()
+                            }
+                            "macro_invocation" => {
+                                let mut mc = inner.walk();
+                                inner
+                                    .named_children(&mut mc)
+                                    .find(|c| c.kind() == "token_tree")
+                                    .map(|tt| split_token_tree_args(node_text(tt, bytes)))
+                                    .unwrap_or_default()
+                            }
+                            _ => Vec::new(),
+                        };
+                        if elems.len() >= 2
+                            && is_shell_flag_str(unquote_rs(&elems[0]))
+                            && !is_rs_static_or_placeholder_text(&elems[1], &ctx.vars)
+                        {
+                            sem.primitives.push(make_primitive(
+                                PrimitiveKind::CommandInjection,
+                                node_span(call),
+                                in_test,
+                                normalize_ws(node_text(call, bytes)),
+                            ));
+                        }
+                    }
+                }
+                m if is_sql_sink_method(m) => {
+                    if let Some(&sql_arg) = args.first()
+                        && matches!(
+                            classify_rs_expr(sql_arg, bytes, &ctx.vars),
+                            LocalVarKind::DynamicSql
+                        )
+                    {
+                        sem.primitives.push(make_primitive(
+                            PrimitiveKind::SqlInterpolation,
+                            node_span(call),
+                            in_test,
+                            normalize_ws(node_text(call, bytes)),
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        "scoped_identifier" => {
+            let fname = normalize_ws(node_text(func, bytes));
+            let last = fname.rsplit("::").next().unwrap_or(&fname);
+            if is_sql_sink_method(last)
+                && let Some(&sql_arg) = args.first()
+                && matches!(
+                    classify_rs_expr(sql_arg, bytes, &ctx.vars),
+                    LocalVarKind::DynamicSql
+                )
+            {
+                sem.primitives.push(make_primitive(
+                    PrimitiveKind::SqlInterpolation,
+                    node_span(call),
+                    in_test,
+                    normalize_ws(node_text(call, bytes)),
+                ));
+            }
+        }
+        _ => {}
+    }
 }
