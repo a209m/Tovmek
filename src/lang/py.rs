@@ -35,6 +35,8 @@ fn collect_comments(root: Node<'_>, bytes: &[u8], file_is_test: bool, sem: &mut 
             let text = node_text(cur, bytes);
             let body = super::comment_directive_body(text).to_ascii_lowercase();
             if body.starts_with("noqa")
+                || body.starts_with("ruff: noqa")
+                || body.starts_with("ruff:noqa")
                 || body.starts_with("type: ignore")
                 || body.starts_with("type:ignore")
                 || body.starts_with("pylint: disable")
@@ -414,6 +416,14 @@ fn scan_node_for_stats(
                 let callee = normalize_ws(node_text(func, bytes));
                 if callee.starts_with("self.assert") || callee == "pytest.raises" {
                     stats.assertion_count += 1;
+                }
+                if in_test && matches!(callee.as_str(), "pytest.skip" | "self.skipTest") {
+                    sem.primitives.push(make_primitive(
+                        PrimitiveKind::SkippedTest,
+                        node_span(node),
+                        true,
+                        callee,
+                    ));
                 }
             }
         }

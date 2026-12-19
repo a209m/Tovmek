@@ -13,6 +13,7 @@ use crate::lang::{
 #[derive(Default)]
 struct BodyStats {
     assertion_count: u32,
+    weak_assertion_count: u32,
     guard_count: u32,
     error_handler_count: u32,
 }
@@ -67,6 +68,10 @@ fn walk_items(
             "mod_item" => {
                 let mod_is_test = in_test || attrs_have_cfg_test(&pending_attrs);
                 pending_attrs.clear();
+                if mod_is_test {
+                    let sp = node_span(child);
+                    sem.test_spans.push((sp.start_line, sp.end_line));
+                }
                 if let Some(body) = child.child_by_field_name("body") {
                     walk_items(body, bytes, mod_is_test, None, sem);
                 }
@@ -74,6 +79,10 @@ fn walk_items(
             "impl_item" => {
                 let impl_is_test = in_test || attrs_have_cfg_test(&pending_attrs);
                 pending_attrs.clear();
+                if impl_is_test {
+                    let sp = node_span(child);
+                    sem.test_spans.push((sp.start_line, sp.end_line));
+                }
                 let impl_type = extract_impl_type(child, bytes);
                 if let Some(body) = child.child_by_field_name("body") {
                     walk_items(body, bytes, impl_is_test, impl_type.as_deref(), sem);
@@ -83,6 +92,10 @@ fn walk_items(
                 let item_is_test = in_test || attrs_have_test(&pending_attrs);
                 let is_ignored = attrs_find_ignore(&pending_attrs);
                 pending_attrs.clear();
+                if item_is_test {
+                    let sp = node_span(child);
+                    sem.test_spans.push((sp.start_line, sp.end_line));
+                }
 
                 if let Some((ign_node, ign_text)) = is_ignored {
                     sem.primitives.push(make_primitive(
@@ -266,7 +279,7 @@ fn extract_function(
         body_hash,
         normalized_tokens: tokens,
         assertion_count: stats.assertion_count,
-        weak_assertion_count: 0,
+        weak_assertion_count: stats.weak_assertion_count,
         guard_count: stats.guard_count,
         error_handler_count: stats.error_handler_count,
     });
@@ -348,6 +361,9 @@ fn scan_node_for_stats(
                 let mname = normalize_ws(node_text(m, bytes));
                 if is_rust_assert_macro(&mname) {
                     stats.assertion_count += 1;
+                    if mname == "assert" && is_tautological_rs_assert(node, bytes) {
+                        stats.weak_assertion_count += 1;
+                    }
                 } else if mname == "todo" || mname == "unimplemented" {
                     sem.primitives.push(make_primitive(
                         PrimitiveKind::ProdStub,
@@ -426,6 +442,16 @@ fn scan_node_for_stats(
                     } else if !empty {
                         stats.error_handler_count += 1;
                     }
+                } else if val.kind() == "unit_expression" {
+                    let commented = has_comment_inside(node);
+                    if !commented {
+                        sem.primitives.push(make_primitive(
+                            PrimitiveKind::EmptyErrorSwallow,
+                            node_span(node),
+                            in_test,
+                            "empty Err match arm",
+                        ));
+                    }
                 } else {
                     stats.error_handler_count += 1;
                 }
@@ -491,4 +517,22 @@ fn is_err_pattern(pat: &str) -> bool {
         || trimmed.contains(" Err(")
         || trimmed.contains("|Err(")
         || trimmed.contains("| Err(")
+}
+
+fn is_tautological_rs_assert(node: Node<'_>, bytes: &[u8]) -> bool {
+    let mut cursor = node.walk();
+    let Some(tt) = node
+        .named_children(&mut cursor)
+        .find(|c| c.kind() == "token_tree")
+    else {
+        return false;
+    };
+    let text = normalize_ws(node_text(tt, bytes));
+    let inner = text
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(&text)
+        .trim();
+    let first = inner.split(',').next().unwrap_or("").trim();
+    first.trim_matches(|c| c == '(' || c == ')').trim() == "true"
 }

@@ -159,9 +159,20 @@ pub fn evaluate_file_rules_with_sensitive(
             }
         }
 
-        // Rule 2: verified-secret (skip Test tier to hold 95%+ precision).
-        if input.tier != FileTier::Test {
+        // Rule 2: verified-secret (skip Test/Generated/Lockfile tiers and inline test spans like #[cfg(test)]).
+        if !matches!(
+            input.tier,
+            FileTier::Test | FileTier::Generated | FileTier::Lockfile
+        ) {
             for &(line_no, ref line) in &added {
+                let in_inline_test = input
+                    .delta
+                    .new_test_spans
+                    .iter()
+                    .any(|&(s, e)| line_no >= s && line_no <= e);
+                if in_inline_test {
+                    continue;
+                }
                 if let Some((label, redacted)) = scan_verified_secret(line) {
                     push_if_allowed(
                         &mut findings,
@@ -755,6 +766,30 @@ fn scan_verified_secret(line: &str) -> Option<(&'static str, String)> {
             exact_len: None,
             allow_underscore: true,
             allow_dash: true,
+        },
+        SecretSpec {
+            label: "gitlab-pat",
+            prefix: "glpat-",
+            min_len: 20,
+            exact_len: None,
+            allow_underscore: true,
+            allow_dash: true,
+        },
+        SecretSpec {
+            label: "slack-token",
+            prefix: "xoxb-",
+            min_len: 20,
+            exact_len: None,
+            allow_underscore: false,
+            allow_dash: true,
+        },
+        SecretSpec {
+            label: "stripe-live-key",
+            prefix: "sk_live_",
+            min_len: 20,
+            exact_len: None,
+            allow_underscore: false,
+            allow_dash: false,
         },
     ];
 

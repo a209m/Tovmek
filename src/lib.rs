@@ -88,7 +88,7 @@ fn run_analysis(
             let new_b = file.new_bytes.as_deref();
             let cls: Classification =
                 classify(&file.path, file.entry_kind, &file.kind, old_b, new_b);
-            let lang = Lang::from_path(&file.path);
+            let lang = Lang::from_path_with_bytes(&file.path, new_b.or(old_b));
             let skip_diff = matches!(
                 cls.ast_skipped,
                 Some(

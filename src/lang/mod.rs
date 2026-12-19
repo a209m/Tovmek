@@ -1,6 +1,11 @@
+pub mod c_cpp;
+pub mod csharp;
 pub mod go;
+pub mod java;
+pub mod php;
 pub mod py;
 pub mod rs;
+pub mod ruby;
 pub mod ts;
 
 use tree_sitter::{Node, Tree};
@@ -23,6 +28,12 @@ pub fn extract(lang: Lang, bytes: &[u8], tree: &Tree, file_is_test: bool) -> Fil
         Lang::Python => py::extract(bytes, tree, file_is_test, &mut sem),
         Lang::Go => go::extract(bytes, tree, file_is_test, &mut sem),
         Lang::Rust => rs::extract(bytes, tree, file_is_test, &mut sem),
+        Lang::Php => php::extract(bytes, tree, file_is_test, &mut sem),
+        Lang::Java => java::extract(bytes, tree, file_is_test, &mut sem),
+        Lang::CSharp => csharp::extract(bytes, tree, file_is_test, &mut sem),
+        Lang::Ruby => ruby::extract(bytes, tree, file_is_test, &mut sem),
+        Lang::C => c_cpp::extract(bytes, tree, file_is_test, false, &mut sem),
+        Lang::Cpp => c_cpp::extract(bytes, tree, file_is_test, true, &mut sem),
     }
 
     sem

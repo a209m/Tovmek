@@ -243,7 +243,9 @@ pub fn ingest(repo_root: &Path, target: &DiffTarget) -> Result<Vec<ChangedFile>,
             EntryKind::Blob | EntryKind::Unmerged
         ) {
             queue_oid(&entry.old_oid);
-            queue_oid(&entry.new_oid);
+            if !matches!(target, DiffTarget::WorkingTree) {
+                queue_oid(&entry.new_oid);
+            }
         }
     }
 
@@ -288,8 +290,20 @@ pub fn ingest(repo_root: &Path, target: &DiffTarget) -> Result<Vec<ChangedFile>,
             };
             let new = if entry.status == 'D' {
                 None
+            } else if matches!(target, DiffTarget::WorkingTree) {
+                read_worktree_file(repo_root, &entry.new_path).map(|b| normalize_text_eol(&b))
             } else if !is_zero_oid(&entry.new_oid) {
-                blobs.get(&entry.new_oid).map(|b| normalize_text_eol(b))
+                blobs
+                    .get(&entry.new_oid)
+                    .map(|b| normalize_text_eol(b))
+                    .or_else(|| {
+                        if !matches!(target, DiffTarget::Staged) {
+                            read_worktree_file(repo_root, &entry.new_path)
+                                .map(|b| normalize_text_eol(&b))
+                        } else {
+                            None
+                        }
+                    })
             } else if !matches!(target, DiffTarget::Staged) {
                 read_worktree_file(repo_root, &entry.new_path).map(|b| normalize_text_eol(&b))
             } else {

@@ -822,7 +822,8 @@ fn scan_node_for_stats(
                     } else if let Some(obj) = func.child_by_field_name("object") {
                         let obj_text = normalize_ws(node_text(obj, bytes));
                         let is_weak_matcher = matches!(prop_name, "toBeDefined" | "toBeTruthy")
-                            || (prop_name == "toBeNull" && obj_text.ends_with(".not"));
+                            || (matches!(prop_name, "toBeNull" | "toBeUndefined")
+                                && obj_text.ends_with(".not"));
                         if is_weak_matcher && obj_text.starts_with("expect(") {
                             stats.weak_assertion_count += 1;
                         }

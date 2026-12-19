@@ -9,6 +9,12 @@ pub enum Lang {
     Python,
     Go,
     Rust,
+    Php,
+    Java,
+    CSharp,
+    Ruby,
+    C,
+    Cpp,
 }
 
 impl Lang {
@@ -21,8 +27,36 @@ impl Lang {
             "py" | "pyi" => Some(Self::Python),
             "go" => Some(Self::Go),
             "rs" => Some(Self::Rust),
+            "php" => Some(Self::Php),
+            "java" => Some(Self::Java),
+            "cs" => Some(Self::CSharp),
+            "rb" => Some(Self::Ruby),
+            "c" | "h" => Some(Self::C),
+            "cpp" | "cc" | "cxx" | "hpp" | "hh" => Some(Self::Cpp),
             _ => None,
         }
+    }
+
+    /// Resolve language from path, upgrading `.h` headers to C++ when content shows
+    /// unambiguous C++ syntax (`class `, `namespace `, `template<`, `std::`, access specifiers).
+    pub fn from_path_with_bytes(path: &str, sample: Option<&[u8]>) -> Option<Self> {
+        let lang = Self::from_path(path)?;
+        if lang == Self::C
+            && path.to_ascii_lowercase().ends_with(".h")
+            && let Some(bytes) = sample
+            && let Ok(text) = std::str::from_utf8(&bytes[..bytes.len().min(8192)])
+            && (text.contains("namespace ")
+                || text.contains("class ")
+                || text.contains("template<")
+                || text.contains("template <")
+                || text.contains("std::")
+                || text.contains("public:")
+                || text.contains("private:")
+                || text.contains("protected:"))
+        {
+            return Some(Self::Cpp);
+        }
+        Some(lang)
     }
 
     pub fn ts_language(self) -> Language {
@@ -32,6 +66,12 @@ impl Lang {
             Self::Python => tree_sitter_python::LANGUAGE.into(),
             Self::Go => tree_sitter_go::LANGUAGE.into(),
             Self::Rust => tree_sitter_rust::LANGUAGE.into(),
+            Self::Php => tree_sitter_php::LANGUAGE_PHP.into(),
+            Self::Java => tree_sitter_java::LANGUAGE.into(),
+            Self::CSharp => tree_sitter_c_sharp::LANGUAGE.into(),
+            Self::Ruby => tree_sitter_ruby::LANGUAGE.into(),
+            Self::C => tree_sitter_c::LANGUAGE.into(),
+            Self::Cpp => tree_sitter_cpp::LANGUAGE.into(),
         }
     }
 }

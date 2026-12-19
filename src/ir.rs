@@ -114,6 +114,8 @@ pub struct FileSemantics {
     pub primitives: Vec<RiskPrimitive>,
     pub syntax_errors: Vec<ErrorSpan>,
     pub ignores: Vec<IgnoreDirective>,
+    #[serde(skip)]
+    pub test_spans: Vec<(usize, usize)>,
 }
 
 /// Deterministic FNV-1a 64-bit hash (stable across runs and platforms).

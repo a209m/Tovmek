@@ -78,6 +78,7 @@ pub struct FileDelta {
     pub old_syntax_errors: Vec<ErrorSpan>,
     pub new_syntax_errors: Vec<ErrorSpan>,
     pub ignores: Vec<IgnoreDirective>,
+    pub new_test_spans: Vec<(usize, usize)>,
     pub imports_changed: bool,
     pub exports_changed: bool,
     pub had_semantics: bool,
@@ -451,9 +452,11 @@ fn stage_a_file<'a>(
     for (oi, ni) in matched_pairs {
         let os = &old_syms[oi];
         let ns = &new_syms[ni];
-        let change = if os.sig_hash == ns.sig_hash && os.body_hash == ns.body_hash {
+        let sig_changed =
+            os.sig_hash != ns.sig_hash && !signatures_token_equal(&os.signature, &ns.signature);
+        let change = if !sig_changed && os.body_hash == ns.body_hash {
             DeltaKind::FormattingOnly
-        } else if os.sig_hash != ns.sig_hash {
+        } else if sig_changed {
             DeltaKind::SignatureChanged {
                 old_sig: os.signature.clone(),
                 new_sig: ns.signature.clone(),
@@ -630,6 +633,7 @@ fn stage_a_file<'a>(
     };
 
     let ignores = new_sem.map(|s| s.ignores.clone()).unwrap_or_default();
+    let new_test_spans = new_sem.map(|s| s.test_spans.clone()).unwrap_or_default();
 
     let delta = FileDelta {
         path: path.to_string(),
@@ -639,6 +643,7 @@ fn stage_a_file<'a>(
         old_syntax_errors: old_errs.to_vec(),
         new_syntax_errors: new_errs.to_vec(),
         ignores,
+        new_test_spans,
         imports_changed,
         exports_changed,
         had_semantics: old_sem.is_some() || new_sem.is_some(),
@@ -665,4 +670,48 @@ fn effective_assertions(sym: &Symbol, file_syms: &[Symbol]) -> u32 {
         }
     }
     total
+}
+
+/// Compare two signatures ignoring pure formatting whitespace around punctuation and
+/// trailing commas before closing delimiters (`rustfmt`, `prettier`, `black`, `gofmt`),
+/// while preserving all identifier boundaries and punctuation tokens.
+fn signatures_token_equal(a: &str, b: &str) -> bool {
+    sig_tokens(a) == sig_tokens(b)
+}
+
+fn sig_tokens(s: &str) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    let mut raw = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_alphanumeric() || b == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            raw.push(&s[start..i]);
+        } else {
+            let ch_len = s[i..].chars().next().map_or(1, char::len_utf8);
+            raw.push(&s[i..i + ch_len]);
+            i += ch_len;
+        }
+    }
+    // Drop trailing commas immediately preceding a closing delimiter.
+    let mut out = Vec::with_capacity(raw.len());
+    for (idx, &tok) in raw.iter().enumerate() {
+        if tok == ","
+            && raw
+                .get(idx + 1)
+                .is_some_and(|&next| matches!(next, ")" | "]" | "}" | ">"))
+        {
+            continue;
+        }
+        out.push(tok);
+    }
+    out
 }

@@ -47,14 +47,33 @@ timings: ingest_ms=81.78 diff_ms=0.58 parse_ms=1.00 analyze_ms=0.14 total_ms=83.
 
 ## Verified Benchmarks & Precision
 
-Measured locally on Windows (`cargo build --release`, stripped `opt-level = "z"` + fat LTO):
+Measured locally on **Microsoft Windows 11 Home / Intel Core Ultra 9 285H** (`target\release\tovmek.exe`, stripped `opt-level = "z"` + fat LTO):
 
 | Metric | Measured Value |
 | --- | --- |
-| Release binary size | ~5.7 MB (TS/TSX/JS, Python, Go, Rust grammars + `ratatui` TUI) |
-| 50-file / 5,000-LOC mixed diff | ~198 ms total (~31 ms parse, ~17 ms analysis) |
-| Peak RSS | ~21 MB |
+| Stripped release binary size | **18.15 MB** (`19,036,672` bytes — 10 tree-sitter grammars across 9 language families + `ratatui` TUI) |
+| Cold `--help` startup | **12.78 ms** (median of 5 runs via `bench_spike`) |
+| 50-file / 5,000-LOC mixed diff (`bench_spike`) | **183.05 ms** wall (**32.16 ms** parse, **15.14 ms** analysis, **21.28 MB** peak RSS) |
 | Real-world precision audit | **100% precision (7 TP, 0 FP)** across 96 real commits (`ripgrep`, `zod`, `fastapi`, `cobra`) |
+
+### Per-Language Benchmark
+
+Methodology: Windows 11 Home, Intel Core Ultra 9 285H, `target\release\tovmek.exe` (`18.15 MB`), 50 files / ~5,000 LOC per language (40 prod + 10 test files with imports, guards, error handlers, and assertions), median of 5 warm runs (1 warmup discarded).
+
+| Language | LOC | `total_ms` | `ingest_ms` | `diff_ms` | `parse_ms` | `analyze_ms` | `peak_rss_mb` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| TypeScript / TSX / JS | 5,009 | 135.20 | 110.32 | 1.24 | 19.03 | 4.59 | 14.07 |
+| Python | 5,009 | 143.67 | 119.20 | 1.65 | 18.50 | 3.81 | 13.44 |
+| Go | 5,060 | 147.07 | 120.54 | 1.51 | 23.36 | 3.82 | 14.90 |
+| Rust | 4,999 | 149.85 | 118.57 | 1.59 | 23.99 | 5.02 | 15.75 |
+| PHP | 5,119 | 157.06 | 128.05 | 1.58 | 22.06 | 5.96 | 18.04 |
+| Java | 5,109 | 142.77 | 118.63 | 1.49 | 18.55 | 5.46 | 16.10 |
+| C# | 5,160 | 140.20 | 111.16 | 1.40 | 22.13 | 5.07 | 17.03 |
+| Ruby | 5,069 | 145.85 | 119.38 | 1.60 | 19.89 | 5.43 | 15.55 |
+| C | 4,970 | 99.39 | 83.86 | 1.16 | 11.34 | 3.57 | 13.91 |
+| C++ | 5,130 | 156.80 | 129.22 | 1.44 | 21.78 | 4.48 | 16.03 |
+
+*Most of `total_ms` on Windows is the `git.exe` subprocess (`ingest_ms`); `diff_ms + parse_ms + analyze_ms` completes in **16–30 ms** across every language.*
 
 Perf and binary-size budgets are enforced in CI via `cargo run --release --example bench_spike -- --check-budgets`.
 
@@ -69,17 +88,21 @@ Perf and binary-size budgets are enforced in CI via `cargo run --release --examp
 
 ## Install
 
-### Pre-built binaries (GitHub Releases)
-
-Download the archive for your platform from [GitHub Releases](https://github.com/a209m/tovmek/releases) (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`), verify against `SHA256SUMS.txt`, and place `tovmek` on your `PATH`.
-
-### Cargo / cargo-binstall
+### Quick Install (macOS / Linux / Windows)
 
 ```sh
-cargo install --path .
-# Once published:
-cargo binstall tovmek
+cargo install --git https://github.com/a209m/tovmek --locked
 ```
+
+Requires Rust 1.90+ and a C compiler (for tree-sitter grammars). Or install from a local clone:
+
+```sh
+git clone https://github.com/a209m/tovmek && cd tovmek && cargo install --path . --locked
+```
+
+### Pre-built binaries (coming soon)
+
+Once tagged releases are published, pre-built archives (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`) + `SHA256SUMS.txt` will be available on [GitHub Releases](https://github.com/a209m/tovmek/releases) and via `cargo binstall tovmek`.
 
 ### Homebrew (macOS / Linux — coming soon)
 
@@ -107,7 +130,7 @@ Add to `.pre-commit-config.yaml` (requires `tovmek` on `PATH`):
 ```yaml
 repos:
   - repo: https://github.com/a209m/tovmek
-    rev: v0.1.0
+    rev: main
     hooks:
       - id: tovmek-check
 ```
@@ -213,6 +236,11 @@ sensitive = ["payments/**", "infra/terraform/**"]
   - Python: `.py`, `.pyi`
   - Go: `.go`
   - Rust: `.rs`
+  - PHP: `.php`
+  - Java: `.java`
+  - C#: `.cs`
+  - Ruby: `.rb`
+  - C / C++: `.c`, `.h`, `.cpp`, `.cc`, `.cxx`, `.hpp`, `.hh`
 
 Files that are oversized, minified, binary, generated, lockfiles, or unsupported skip AST parsing and still appear in the diff summary.
 
