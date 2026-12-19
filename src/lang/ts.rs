@@ -13,6 +13,7 @@ use crate::lang::{
 #[derive(Default)]
 struct BodyStats {
     assertion_count: u32,
+    weak_assertion_count: u32,
     guard_count: u32,
     error_handler_count: u32,
 }
@@ -29,22 +30,32 @@ fn collect_comments(root: Node<'_>, bytes: &[u8], file_is_test: bool, sem: &mut 
     while let Some(cur) = stack.pop() {
         if is_comment_kind(cur.kind()) {
             let text = node_text(cur, bytes);
-            for marker in [
-                "@ts-ignore",
-                "@ts-expect-error",
-                "eslint-disable",
-                "biome-ignore",
-            ] {
-                if marker == "@ts-expect-error" && file_is_test {
-                    continue;
+            let body = super::comment_directive_body(text);
+            let mut matched = false;
+            for line in body.lines() {
+                let l = line.trim().trim_start_matches('*').trim_start();
+                for marker in [
+                    "@ts-ignore",
+                    "@ts-expect-error",
+                    "@ts-nocheck",
+                    "eslint-disable",
+                    "biome-ignore",
+                ] {
+                    if marker == "@ts-expect-error" && file_is_test {
+                        continue;
+                    }
+                    if l.starts_with(marker) {
+                        sem.primitives.push(make_primitive(
+                            PrimitiveKind::LintSuppression,
+                            node_span(cur),
+                            file_is_test,
+                            normalize_ws(text),
+                        ));
+                        matched = true;
+                        break;
+                    }
                 }
-                if text.contains(marker) {
-                    sem.primitives.push(make_primitive(
-                        PrimitiveKind::LintSuppression,
-                        node_span(cur),
-                        file_is_test,
-                        normalize_ws(text),
-                    ));
+                if matched {
                     break;
                 }
             }
@@ -174,6 +185,18 @@ fn walk_statements(
                     } else {
                         let mut dummy = BodyStats::default();
                         scan_node_for_stats(expr, bytes, in_test, &mut dummy, sem);
+                    }
+                }
+            }
+            "for_statement" | "for_in_statement" => {
+                if let Some(body) = child.child_by_field_name("body") {
+                    if body.kind() == "statement_block" {
+                        walk_statements(body, bytes, in_test, false, owner, sem);
+                    } else if body.kind() == "expression_statement"
+                        && let Some(expr) = body.named_child(0)
+                        && expr.kind() == "call_expression"
+                    {
+                        handle_call_statement(expr, bytes, in_test, owner, sem);
                     }
                 }
             }
@@ -393,6 +416,7 @@ fn extract_function(
         body_hash,
         normalized_tokens: tokens,
         assertion_count: stats.assertion_count,
+        weak_assertion_count: stats.weak_assertion_count,
         guard_count: stats.guard_count,
         error_handler_count: stats.error_handler_count,
     })
@@ -435,6 +459,7 @@ fn extract_method(
         body_hash,
         normalized_tokens: tokens,
         assertion_count: stats.assertion_count,
+        weak_assertion_count: stats.weak_assertion_count,
         guard_count: stats.guard_count,
         error_handler_count: stats.error_handler_count,
     })
@@ -496,6 +521,7 @@ fn extract_class(
         body_hash,
         normalized_tokens: tokens,
         assertion_count: 0,
+        weak_assertion_count: 0,
         guard_count: 0,
         error_handler_count: 0,
     });
@@ -535,6 +561,7 @@ fn extract_simple_decl(
         body_hash,
         normalized_tokens: tokens,
         assertion_count: 0,
+        weak_assertion_count: 0,
         guard_count: 0,
         error_handler_count: 0,
     })
@@ -568,7 +595,7 @@ fn extract_lexical_decls(
             scan_node_for_stats(val, bytes, in_test, &mut dummy, sem);
             continue;
         }
-        if !exported {
+        if !exported && !in_test {
             let mut dummy = BodyStats::default();
             scan_node_for_stats(val, bytes, in_test, &mut dummy, sem);
             continue;
@@ -585,11 +612,16 @@ fn extract_lexical_decls(
         } else {
             (Vec::new(), fnv1a_64_str(""))
         };
+        if !exported && stats.assertion_count == 0 {
+            continue;
+        }
         let span = node_span(child);
-        sem.exports.push(Export {
-            name: name.clone(),
-            line: span.start_line,
-        });
+        if exported {
+            sem.exports.push(Export {
+                name: name.clone(),
+                line: span.start_line,
+            });
+        }
         sem.symbols.push(Symbol {
             name: name.clone(),
             qualified_name: name,
@@ -602,6 +634,7 @@ fn extract_lexical_decls(
             body_hash,
             normalized_tokens: tokens,
             assertion_count: stats.assertion_count,
+            weak_assertion_count: stats.weak_assertion_count,
             guard_count: stats.guard_count,
             error_handler_count: stats.error_handler_count,
         });
@@ -682,9 +715,21 @@ fn handle_call_statement(
             body_hash,
             normalized_tokens: tokens,
             assertion_count: stats.assertion_count,
+            weak_assertion_count: stats.weak_assertion_count,
             guard_count: stats.guard_count,
             error_handler_count: stats.error_handler_count,
         });
+        return;
+    }
+
+    if in_test
+        && callee.ends_with(".forEach")
+        && let Some(args) = call.child_by_field_name("arguments")
+        && let Some(cb) = args.named_child(0)
+        && let Some(body) = cb.child_by_field_name("body")
+        && body.kind() == "statement_block"
+    {
+        walk_statements(body, bytes, true, false, owner, sem);
         return;
     }
 
@@ -735,7 +780,11 @@ fn scan_node_for_stats(
             return;
         }
         "if_statement" => {
-            if let Some(cons) = node.child_by_field_name("consequence")
+            let falsy = node
+                .child_by_field_name("condition")
+                .is_some_and(|c| super::is_statically_falsy_condition(node_text(c, bytes)));
+            if !falsy
+                && let Some(cons) = node.child_by_field_name("consequence")
                 && block_directly_exits(cons)
             {
                 stats.guard_count += 1;
@@ -757,9 +806,25 @@ fn scan_node_for_stats(
                 let callee = normalize_ws(node_text(func, bytes));
                 if func.kind() == "member_expression"
                     && let Some(prop) = func.child_by_field_name("property")
-                    && node_text(prop, bytes) == "catch"
                 {
-                    stats.error_handler_count += 1;
+                    let prop_name = node_text(prop, bytes);
+                    if prop_name == "catch" {
+                        if is_empty_promise_catch(node) {
+                            sem.primitives.push(make_primitive(
+                                PrimitiveKind::EmptyErrorSwallow,
+                                node_span(node),
+                                in_test,
+                                "empty .catch() handler",
+                            ));
+                        } else {
+                            stats.error_handler_count += 1;
+                        }
+                    } else if matches!(prop_name, "toBeDefined" | "toBeTruthy")
+                        && let Some(obj) = func.child_by_field_name("object")
+                        && normalize_ws(node_text(obj, bytes)).starts_with("expect(")
+                    {
+                        stats.weak_assertion_count += 1;
+                    }
                 }
                 if is_assertion_callee(&callee) {
                     stats.assertion_count += 1;
@@ -814,6 +879,31 @@ fn is_assertion_callee(callee: &str) -> bool {
         || callee == "assertStrictEquals"
         || callee.starts_with("assert.")
         || callee.starts_with("chai.")
+}
+
+fn is_empty_promise_catch(call: Node<'_>) -> bool {
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return false;
+    };
+    let Some(cb) = args.named_child(0) else {
+        return false;
+    };
+    if !matches!(
+        cb.kind(),
+        "arrow_function" | "function_expression" | "function"
+    ) {
+        return false;
+    }
+    let Some(body) = cb.child_by_field_name("body") else {
+        return false;
+    };
+    if body.kind() != "statement_block" {
+        return false;
+    }
+    let empty = first_non_comment_named_child(body).is_none();
+    let commented =
+        has_comment_inside(body) || has_comment_in_range(cb, body.start_byte(), body.end_byte());
+    empty && !commented
 }
 
 fn unquote(s: &str) -> &str {

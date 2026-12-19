@@ -46,6 +46,7 @@ pub struct Symbol {
     pub body_hash: u64,
     pub normalized_tokens: Vec<String>,
     pub assertion_count: u32,
+    pub weak_assertion_count: u32,
     pub guard_count: u32,
     pub error_handler_count: u32,
 }

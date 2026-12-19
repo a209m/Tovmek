@@ -15,6 +15,7 @@ use crate::lang::{
 #[derive(Default)]
 struct BodyStats {
     assertion_count: u32,
+    weak_assertion_count: u32,
     guard_count: u32,
     error_handler_count: u32,
 }
@@ -32,10 +33,12 @@ fn collect_comments(root: Node<'_>, bytes: &[u8], file_is_test: bool, sem: &mut 
     while let Some(cur) = stack.pop() {
         if is_comment_kind(cur.kind()) {
             let text = node_text(cur, bytes);
-            let lower = text.to_ascii_lowercase();
-            if lower.contains("noqa")
-                || lower.contains("type: ignore")
-                || lower.contains("pylint: disable")
+            let body = super::comment_directive_body(text).to_ascii_lowercase();
+            if body.starts_with("noqa")
+                || body.starts_with("type: ignore")
+                || body.starts_with("type:ignore")
+                || body.starts_with("pylint: disable")
+                || body.starts_with("pylint:disable")
             {
                 sem.primitives.push(make_primitive(
                     PrimitiveKind::LintSuppression,
@@ -313,6 +316,7 @@ fn extract_function(
         body_hash,
         normalized_tokens: tokens,
         assertion_count: stats.assertion_count,
+        weak_assertion_count: stats.weak_assertion_count,
         guard_count: stats.guard_count,
         error_handler_count: stats.error_handler_count,
     });
@@ -369,6 +373,7 @@ fn extract_class(
         body_hash,
         normalized_tokens: tokens,
         assertion_count: 0,
+        weak_assertion_count: 0,
         guard_count: 0,
         error_handler_count: 0,
     });
@@ -400,6 +405,9 @@ fn scan_node_for_stats(
     match node.kind() {
         "assert_statement" => {
             stats.assertion_count += 1;
+            if is_tautological_py_assert(node) {
+                stats.weak_assertion_count += 1;
+            }
         }
         "call" => {
             if let Some(func) = node.child_by_field_name("function") {
@@ -410,7 +418,11 @@ fn scan_node_for_stats(
             }
         }
         "if_statement" => {
-            if let Some(cons) = node.child_by_field_name("consequence")
+            let falsy = node
+                .child_by_field_name("condition")
+                .is_some_and(|c| super::is_statically_falsy_condition(node_text(c, bytes)));
+            if !falsy
+                && let Some(cons) = node.child_by_field_name("consequence")
                 && all_non_comment_named_children(cons)
                     .iter()
                     .any(|c| matches!(c.kind(), "return_statement" | "raise_statement"))
@@ -476,6 +488,11 @@ fn is_pass_or_ellipsis(node: Node<'_>) -> bool {
         return expr.kind() == "ellipsis";
     }
     false
+}
+
+fn is_tautological_py_assert(node: Node<'_>) -> bool {
+    node.named_child(0)
+        .is_some_and(|expr| expr.kind() == "true")
 }
 
 fn unquote(s: &str) -> &str {

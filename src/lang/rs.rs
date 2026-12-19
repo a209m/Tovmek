@@ -266,6 +266,7 @@ fn extract_function(
         body_hash,
         normalized_tokens: tokens,
         assertion_count: stats.assertion_count,
+        weak_assertion_count: 0,
         guard_count: stats.guard_count,
         error_handler_count: stats.error_handler_count,
     });
@@ -312,6 +313,7 @@ fn extract_simple_item(
         body_hash,
         normalized_tokens: tokens,
         assertion_count: 0,
+        weak_assertion_count: 0,
         guard_count: 0,
         error_handler_count: 0,
     });
@@ -376,7 +378,9 @@ fn scan_node_for_stats(
         "if_expression" => {
             let cond = node.child_by_field_name("condition");
             if let Some(cons) = node.child_by_field_name("consequence") {
-                if block_directly_returns(cons) {
+                let falsy =
+                    cond.is_some_and(|c| super::is_statically_falsy_condition(node_text(c, bytes)));
+                if !falsy && block_directly_returns(cons) {
                     stats.guard_count += 1;
                 }
                 if cond.is_some_and(|c| is_err_let_condition(c, bytes)) {

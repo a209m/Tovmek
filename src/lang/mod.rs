@@ -248,6 +248,78 @@ pub(crate) fn is_stub_message(msg: &str) -> bool {
     lower.contains("not implemented") || lower.contains("todo")
 }
 
+/// Strips leading comment delimiters (`//`, `/*`, `*`, `#`) and whitespace so
+/// lint/type suppression directives are anchored at directive position instead of
+/// matching prose comments that merely mention `"@ts-ignore"` or `noqa`.
+pub(crate) fn comment_directive_body(raw: &str) -> &str {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix("//") {
+        rest.trim_start_matches('/').trim_start()
+    } else if let Some(rest) = s.strip_prefix("/*") {
+        rest.strip_suffix("*/")
+            .unwrap_or(rest)
+            .trim_start_matches('*')
+            .trim_start()
+    } else if let Some(rest) = s.strip_prefix('#') {
+        rest.trim_start()
+    } else {
+        s
+    }
+}
+
+/// Returns true if an `if` condition is statically falsy (`false`, `false && ...`,
+/// `False`, `False and ...`, `0`), meaning the guard clause is effectively neutered.
+pub(crate) fn is_statically_falsy_condition(cond_text: &str) -> bool {
+    let mut s = cond_text.trim();
+    while s.starts_with('(') && s.ends_with(')') && s.len() >= 2 {
+        let inner = &s[1..s.len() - 1];
+        let mut depth = 0i32;
+        let mut balanced = true;
+        for ch in inner.chars() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth < 0 {
+                        balanced = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if balanced && depth == 0 {
+            s = inner.trim();
+        } else {
+            break;
+        }
+    }
+
+    if matches!(s, "false" | "False" | "0") {
+        return true;
+    }
+    if s.contains("||") || s.contains(" or ") {
+        return false;
+    }
+    if s.contains("&&") {
+        return s.split("&&").any(|part| {
+            matches!(
+                part.trim().trim_matches(|c| c == '(' || c == ')').trim(),
+                "false" | "0"
+            )
+        });
+    }
+    if s.contains(" and ") {
+        return s.split(" and ").any(|part| {
+            matches!(
+                part.trim().trim_matches(|c| c == '(' || c == ')').trim(),
+                "False" | "0"
+            )
+        });
+    }
+    false
+}
+
 /// Counts direct child nodes of `body` that are non-comment named statements.
 /// Useful for checking empty catch/except/if blocks.
 pub(crate) fn first_non_comment_named_child<'a>(node: Node<'a>) -> Option<Node<'a>> {

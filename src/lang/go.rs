@@ -43,7 +43,8 @@ fn collect_comments(root: Node<'_>, bytes: &[u8], file_is_test: bool, sem: &mut 
     while let Some(cur) = stack.pop() {
         if is_comment_kind(cur.kind()) {
             let text = node_text(cur, bytes);
-            if text.contains("//nolint") || text.contains("// nolint") {
+            let body = super::comment_directive_body(text);
+            if body.starts_with("nolint") {
                 sem.primitives.push(make_primitive(
                     PrimitiveKind::LintSuppression,
                     node_span(cur),
@@ -179,6 +180,7 @@ fn extract_function(
         body_hash,
         normalized_tokens: tokens,
         assertion_count: stats.assertion_count,
+        weak_assertion_count: 0,
         guard_count: stats.guard_count,
         error_handler_count: stats.error_handler_count,
     });
@@ -223,6 +225,7 @@ fn extract_type_decl(node: Node<'_>, bytes: &[u8], file_is_test: bool, sem: &mut
             body_hash,
             normalized_tokens: tokens,
             assertion_count: 0,
+            weak_assertion_count: 0,
             guard_count: 0,
             error_handler_count: 0,
         });
@@ -261,6 +264,7 @@ fn extract_const_decl(node: Node<'_>, bytes: &[u8], file_is_test: bool, sem: &mu
                 body_hash,
                 normalized_tokens: tokens,
                 assertion_count: 0,
+                weak_assertion_count: 0,
                 guard_count: 0,
                 error_handler_count: 0,
             });
@@ -293,7 +297,9 @@ fn scan_node_for_stats(
             let cond = node.child_by_field_name("condition");
             let cons = node.child_by_field_name("consequence");
             if let Some(c) = cons {
-                if block_ends_with_exit(c, bytes) {
+                let falsy = cond
+                    .is_some_and(|cd| super::is_statically_falsy_condition(node_text(cd, bytes)));
+                if !falsy && block_ends_with_exit(c, bytes) {
                     stats.guard_count += 1;
                 }
                 if cond.is_some_and(|cd| is_err_not_nil(cd, bytes)) {

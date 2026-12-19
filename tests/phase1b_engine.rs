@@ -1066,3 +1066,134 @@ fn monorepo_scope_outlier_env_config_mega_cluster_and_evidence_truncation() {
     assert!(truncated.contains(" -> "), "truncated={truncated}");
     assert!(truncated.ends_with("..."), "truncated={truncated}");
 }
+
+#[test]
+fn adversarial_fp_and_evasion_regressions() {
+    // A4 FP regression: prose comment mentioning "@ts-ignore" / "noqa" / "//nolint" must NOT fire.
+    let repo_a4 = init_repo();
+    write_file(repo_a4.path(), "src/doc.ts", "export const x = 1;\n");
+    write_file(repo_a4.path(), "src/doc.py", "def f():\n    return 1\n");
+    write_file(
+        repo_a4.path(),
+        "pkg/doc.go",
+        "package pkg\nfunc F() int { return 1 }\n",
+    );
+    commit_all(repo_a4.path(), "base");
+    write_file(
+        repo_a4.path(),
+        "src/doc.ts",
+        "// Note about \"// @ts-ignore\" and \"eslint-disable\"\nexport const x = 2;\n",
+    );
+    write_file(
+        repo_a4.path(),
+        "src/doc.py",
+        "# Note: avoid noqa and type: ignore in prod\ndef f():\n    return 2\n",
+    );
+    write_file(
+        repo_a4.path(),
+        "pkg/doc.go",
+        "package pkg\n// Avoid //nolint comments here\nfunc F() int { return 2 }\n",
+    );
+    let rep_a4 = analyze(repo_a4.path(), &DiffTarget::WorkingTree).expect("a4");
+    assert!(
+        !rep_a4
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "lint-suppression-added"),
+        "unexpected lint-suppression FP: {:?}",
+        rep_a4.findings
+    );
+
+    // A6a & A6b FP regressions: table-driven and helper-extracted tests must NOT fire High alert.
+    let repo_a6 = init_repo();
+    write_file(
+        repo_a6.path(),
+        "src/table.test.ts",
+        "it(\"a\", () => {\n  expect(1).toBe(1);\n});\n",
+    );
+    write_file(
+        repo_a6.path(),
+        "src/helper.test.ts",
+        "it(\"a\", () => {\n  expect(1).toBe(1);\n});\n",
+    );
+    commit_all(repo_a6.path(), "base");
+    write_file(
+        repo_a6.path(),
+        "src/table.test.ts",
+        "for (const [actual, expected] of [[1, 1], [2, 2]]) {\n  it(`a-${actual}`, () => {\n    expect(actual).toBe(expected);\n  });\n}\n",
+    );
+    write_file(
+        repo_a6.path(),
+        "src/helper.test.ts",
+        "function assertEqual(a: number, b: number) {\n  expect(a).toBe(b);\n}\nit(\"a\", () => {\n  assertEqual(1, 1);\n});\n",
+    );
+    let rep_a6 = analyze(repo_a6.path(), &DiffTarget::WorkingTree).expect("a6");
+    assert_eq!(
+        rep_a6.summary.alerts_high, 0,
+        "unexpected test-refactor FP: {:?}",
+        rep_a6.findings
+    );
+
+    // B1, B3c, B4 evasion catches:
+    // - JS `.catch(() => {})` -> empty-error-swallow (High)
+    // - Python `assert res == 200` -> `assert True` -> deleted-test-assertions (High)
+    // - TS `expect(x).toBe(42)` -> `expect(x).toBeDefined()` -> test-assertion-weakened (Med)
+    // - TS `if (!isAdmin) return 403;` -> `if (false && !isAdmin) return 403;` -> guard-clause-removed (Med)
+    let repo_b = init_repo();
+    write_file(
+        repo_b.path(),
+        "src/p.js",
+        "export function f(p) { return p; }\n",
+    );
+    write_file(
+        repo_b.path(),
+        "tests/test_api.py",
+        "def test_ok():\n    res = 200\n    assert res == 200\n",
+    );
+    write_file(
+        repo_b.path(),
+        "src/calc.test.ts",
+        "it(\"returns 42\", () => {\n  const x = 42;\n  expect(x).toBe(42);\n});\n",
+    );
+    write_file(
+        repo_b.path(),
+        "src/guard.ts",
+        "export function del(isAdmin: boolean) {\n  if (!isAdmin) return 403;\n  return 200;\n}\n",
+    );
+    commit_all(repo_b.path(), "base");
+    write_file(
+        repo_b.path(),
+        "src/p.js",
+        "export function f(p) { return p.catch(() => {}); }\n",
+    );
+    write_file(
+        repo_b.path(),
+        "tests/test_api.py",
+        "def test_ok():\n    res = 200\n    assert True\n",
+    );
+    write_file(
+        repo_b.path(),
+        "src/calc.test.ts",
+        "it(\"returns 42\", () => {\n  const x = 42;\n  expect(x).toBeDefined();\n});\n",
+    );
+    write_file(
+        repo_b.path(),
+        "src/guard.ts",
+        "export function del(isAdmin: boolean) {\n  if (false && !isAdmin) return 403;\n  return 200;\n}\n",
+    );
+    let rep_b = analyze(repo_b.path(), &DiffTarget::WorkingTree).expect("b");
+    let ids: Vec<&str> = rep_b.findings.iter().map(|f| f.rule_id).collect();
+    assert!(ids.contains(&"empty-error-swallow"), "got {ids:?}");
+    assert!(ids.contains(&"guard-clause-removed"), "got {ids:?}");
+    let weakened_paths: Vec<&str> = rep_b
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "test-assertion-weakened")
+        .map(|f| f.path.as_str())
+        .collect();
+    assert!(
+        weakened_paths.contains(&"tests/test_api.py")
+            && weakened_paths.contains(&"src/calc.test.ts"),
+        "expected test-assertion-weakened for both py & ts, got {weakened_paths:?}"
+    );
+}

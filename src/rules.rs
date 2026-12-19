@@ -221,6 +221,22 @@ pub fn evaluate_file_rules_with_sensitive(
     // AST delta-only rules.
     let file_is_test = input.tier == FileTier::Test;
 
+    // Precompute file-level test assertion balance so table-driven / parameterized
+    // test refactors (`it("a")` -> `for (...) { it(`a-${x}`, ...) }`) do not false-positive.
+    let has_added_test_with_assertions = input.delta.symbols.iter().any(|s| {
+        s.is_test
+            && s.kind == crate::ir::SymbolKind::Test
+            && matches!(s.change, DeltaKind::Added)
+            && s.new_assertions > 0
+    });
+    let net_test_assertion_delta: i64 = input
+        .delta
+        .symbols
+        .iter()
+        .filter(|s| s.is_test && s.kind == crate::ir::SymbolKind::Test)
+        .map(|s| s.assertion_delta)
+        .sum();
+
     for sym in &input.delta.symbols {
         if sym.overlaps_error {
             continue;
@@ -266,7 +282,37 @@ pub fn evaluate_file_rules_with_sensitive(
                         ),
                     );
                 }
-                DeltaKind::Removed if sym.old_assertions > 0 => {
+                DeltaKind::SignatureChanged { .. } | DeltaKind::BodyChanged
+                    if sym.new_weak_assertions > sym.old_weak_assertions
+                        && sym.new_assertions <= sym.old_assertions =>
+                {
+                    push_if_allowed(
+                        &mut findings,
+                        make_finding(
+                            "test-assertion-weakened",
+                            Severity::Medium,
+                            FindingKind::Signal,
+                            input.path,
+                            target_line,
+                            end_line,
+                            Some(sym.qualified_name.clone()),
+                            format!(
+                                "Test `{}` weakened assertion matcher ({} -> {} weak)",
+                                sym.qualified_name,
+                                sym.old_weak_assertions,
+                                sym.new_weak_assertions
+                            ),
+                            Some(
+                                "replaced value assertion with weaker/tautological check"
+                                    .to_string(),
+                            ),
+                        ),
+                    );
+                }
+                DeltaKind::Removed
+                    if sym.old_assertions > 0
+                        && !(has_added_test_with_assertions && net_test_assertion_delta >= 0) =>
+                {
                     push_if_allowed(
                         &mut findings,
                         make_finding(

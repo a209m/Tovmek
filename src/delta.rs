@@ -45,6 +45,10 @@ pub struct SymbolDelta {
     pub old_assertions: u32,
     pub new_assertions: u32,
     pub assertion_delta: i64,
+    #[serde(skip)]
+    pub old_weak_assertions: u32,
+    #[serde(skip)]
+    pub new_weak_assertions: u32,
     pub old_guards: u32,
     pub new_guards: u32,
     pub guard_delta: i64,
@@ -476,8 +480,11 @@ fn stage_a_file<'a>(
             old_span: Some(os.span),
             new_span: Some(ns.span),
             old_assertions: os.assertion_count,
-            new_assertions: ns.assertion_count,
-            assertion_delta: i64::from(ns.assertion_count) - i64::from(os.assertion_count),
+            new_assertions: effective_assertions(ns, new_syms),
+            assertion_delta: i64::from(effective_assertions(ns, new_syms))
+                - i64::from(os.assertion_count),
+            old_weak_assertions: os.weak_assertion_count,
+            new_weak_assertions: ns.weak_assertion_count,
             old_guards: os.guard_count,
             new_guards: ns.guard_count,
             guard_delta: i64::from(ns.guard_count) - i64::from(os.guard_count),
@@ -510,6 +517,8 @@ fn stage_a_file<'a>(
             old_assertions: os.assertion_count,
             new_assertions: 0,
             assertion_delta: -i64::from(os.assertion_count),
+            old_weak_assertions: os.weak_assertion_count,
+            new_weak_assertions: 0,
             old_guards: os.guard_count,
             new_guards: 0,
             guard_delta: -i64::from(os.guard_count),
@@ -539,8 +548,10 @@ fn stage_a_file<'a>(
             old_span: None,
             new_span: Some(ns.span),
             old_assertions: 0,
-            new_assertions: ns.assertion_count,
-            assertion_delta: i64::from(ns.assertion_count),
+            new_assertions: effective_assertions(ns, new_syms),
+            assertion_delta: i64::from(effective_assertions(ns, new_syms)),
+            old_weak_assertions: 0,
+            new_weak_assertions: ns.weak_assertion_count,
             old_guards: 0,
             new_guards: ns.guard_count,
             guard_delta: i64::from(ns.guard_count),
@@ -638,4 +649,20 @@ fn stage_a_file<'a>(
     };
 
     (delta, added_refs, removed_refs)
+}
+
+fn effective_assertions(sym: &Symbol, file_syms: &[Symbol]) -> u32 {
+    if sym.kind != SymbolKind::Test {
+        return sym.assertion_count;
+    }
+    let mut total = sym.assertion_count;
+    for helper in file_syms {
+        if helper.kind != SymbolKind::Test
+            && helper.assertion_count > 0
+            && sym.normalized_tokens.iter().any(|t| t == &helper.name)
+        {
+            total = total.saturating_add(helper.assertion_count);
+        }
+    }
+    total
 }
