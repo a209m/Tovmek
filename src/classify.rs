@@ -243,5 +243,6 @@ fn is_config_path(norm: &str, name: &str) -> bool {
         || name.ends_with(".ini")
         || name.ends_with(".cfg")
         || name.ends_with(".env")
+        || name.starts_with(".env.")
         || norm.starts_with(".config/")
 }

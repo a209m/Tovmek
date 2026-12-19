@@ -206,7 +206,9 @@ pub fn format_agent_prompt(
             f.message
         ));
         if let Some(ev) = &f.evidence {
-            out.push_str(&format!("   evidence: {ev}\n"));
+            let compact =
+                crate::report::truncate_evidence(ev, crate::report::MAX_TEXT_EVIDENCE_CHARS);
+            out.push_str(&format!("   evidence: {compact}\n"));
         }
         if let Some(target_line) = f.line.or(focus_line) {
             push_context(&mut out, &lines, target_line, 5);

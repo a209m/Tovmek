@@ -108,7 +108,8 @@ pub fn render_text(report: &ReviewReport, use_color: bool, show_timings: bool) -
                 f.message
             );
             if let Some(ev) = &f.evidence {
-                let _ = writeln!(out, "       {}", paint(ev, "2", use_color));
+                let compact = truncate_evidence(ev, MAX_TEXT_EVIDENCE_CHARS);
+                let _ = writeln!(out, "       {}", paint(&compact, "2", use_color));
             }
         }
     }
@@ -129,7 +130,8 @@ pub fn render_text(report: &ReviewReport, use_color: bool, show_timings: bool) -
             };
             let _ = writeln!(out, "  {badge} [{}] {loc} — {}", f.rule_id, f.message);
             if let Some(ev) = &f.evidence {
-                let _ = writeln!(out, "       {}", paint(ev, "2", use_color));
+                let compact = truncate_evidence(ev, MAX_TEXT_EVIDENCE_CHARS);
+                let _ = writeln!(out, "       {}", paint(&compact, "2", use_color));
             }
         }
     }
@@ -255,7 +257,7 @@ pub fn render_prompt(report: &ReviewReport) -> String {
         let ev = f
             .evidence
             .as_deref()
-            .map(|e| format!(" ({e})"))
+            .map(|e| format!(" ({})", truncate_evidence(e, MAX_TEXT_EVIDENCE_CHARS)))
             .unwrap_or_default();
         let _ = writeln!(
             out,
@@ -266,6 +268,43 @@ pub fn render_prompt(report: &ReviewReport) -> String {
         );
     }
 
+    out
+}
+
+pub const MAX_TEXT_EVIDENCE_CHARS: usize = 140;
+
+pub fn truncate_evidence(ev: &str, max_chars: usize) -> std::borrow::Cow<'_, str> {
+    if ev.chars().count() <= max_chars {
+        return std::borrow::Cow::Borrowed(ev);
+    }
+    if let Some((lhs, rhs)) = ev.split_once(" -> ") {
+        let avail = max_chars.saturating_sub(4);
+        let lhs_len = lhs.chars().count();
+        let rhs_len = rhs.chars().count();
+        let half = avail / 2;
+        let (lhs_cap, rhs_cap) = if lhs_len <= half {
+            (lhs_len, avail.saturating_sub(lhs_len))
+        } else if rhs_len <= half {
+            (avail.saturating_sub(rhs_len), rhs_len)
+        } else {
+            (half, avail.saturating_sub(half))
+        };
+        return std::borrow::Cow::Owned(format!(
+            "{} -> {}",
+            truncate_chars(lhs, lhs_cap),
+            truncate_chars(rhs, rhs_cap)
+        ));
+    }
+    std::borrow::Cow::Owned(truncate_chars(ev, max_chars))
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let keep = max_chars.saturating_sub(3);
+    let mut out: String = s.chars().take(keep).collect();
+    out.push_str("...");
     out
 }
 

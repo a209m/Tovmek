@@ -219,7 +219,8 @@ pub fn cluster_files(files: &[GroupFileInput<'_>]) -> GroupingOutput {
     }
 
     // Scope-outlier detection: >= 5 non-noise changed files, singleton Prod file
-    // in a different top-level directory with zero edges to the largest cluster.
+    // in a different scope directory (respecting monorepo prefixes like `services/billing`)
+    // with zero edges to the largest cluster.
     let mut outliers = Vec::new();
     if non_noise.len() >= 5 && comp_map.len() >= 2 {
         let mut comps: Vec<&Vec<usize>> = comp_map.values().collect();
@@ -229,18 +230,18 @@ pub fn cluster_files(files: &[GroupFileInput<'_>]) -> GroupingOutput {
                 .then_with(|| norm_paths[a[0]].cmp(&norm_paths[b[0]]))
         });
         let main_comp = comps[0];
-        let main_top_dir = dominant_top_dir(main_comp, &norm_paths);
+        let main_scope_dir = dominant_scope_dir(main_comp, &norm_paths);
 
         for comp in &comps[1..] {
             if comp.len() == 1 {
                 let idx = comp[0];
                 if files[idx].tier == FileTier::Prod {
-                    let top_dir = top_level_dir(&norm_paths[idx]);
-                    if top_dir != main_top_dir {
+                    let file_scope_dir = scope_dir(&norm_paths[idx]);
+                    if file_scope_dir != main_scope_dir {
                         outliers.push((
                             files[idx].path.to_string(),
-                            top_dir.to_string(),
-                            main_top_dir.to_string(),
+                            file_scope_dir.to_string(),
+                            main_scope_dir.to_string(),
                         ));
                         file_reason_tags[idx].push("scope-outlier".to_string());
                     }
@@ -287,6 +288,8 @@ pub fn cluster_files(files: &[GroupFileInput<'_>]) -> GroupingOutput {
     }
 
     // Non-HighRisk, non-Noise components grouped by union-find component.
+    // Split oversized mega-clusters (> MAX_CLUSTER_FILES) along subsystem/dir boundaries
+    // so large monorepo diffs stay reviewable.
     let mut middle_comps: Vec<(ReviewBucket, Vec<usize>)> = Vec::new();
     for members in comp_map.into_values() {
         let filtered: Vec<usize> = members
@@ -296,14 +299,15 @@ pub fn cluster_files(files: &[GroupFileInput<'_>]) -> GroupingOutput {
         if filtered.is_empty() {
             continue;
         }
-        let mut sorted = filtered;
-        sorted.sort_by(|&a, &b| files[a].path.cmp(files[b].path));
-        let top_bucket = sorted
-            .iter()
-            .map(|&i| file_buckets[i])
-            .min()
-            .unwrap_or(ReviewBucket::Behavioral);
-        middle_comps.push((top_bucket, sorted));
+        for mut sub in split_large_cluster(filtered, &norm_paths) {
+            sub.sort_by(|&a, &b| files[a].path.cmp(files[b].path));
+            let top_bucket = sub
+                .iter()
+                .map(|&i| file_buckets[i])
+                .min()
+                .unwrap_or(ReviewBucket::Behavioral);
+            middle_comps.push((top_bucket, sub));
+        }
     }
 
     middle_comps.sort_by(|a, b| {
@@ -533,17 +537,45 @@ fn parent_dir(norm: &str) -> &str {
     }
 }
 
-fn top_level_dir(norm: &str) -> &str {
-    match norm.split_once('/') {
-        Some((top, _)) => top,
-        None => "",
+const MAX_CLUSTER_FILES: usize = 12;
+const MIN_SPLIT_SUBGROUP: usize = 3;
+const MONOREPO_PREFIXES: &[&str] = &[
+    "apps",
+    "packages",
+    "services",
+    "crates",
+    "libs",
+    "modules",
+    "workspaces",
+];
+
+fn scope_dir(norm: &str) -> &str {
+    let dir = parent_dir(norm);
+    if dir.is_empty() {
+        return "";
+    }
+    match dir.split_once('/') {
+        Some((first, rest))
+            if MONOREPO_PREFIXES
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(first)) =>
+        {
+            let second = rest.split('/').next().unwrap_or("");
+            if second.is_empty() {
+                first
+            } else {
+                &dir[..first.len() + 1 + second.len()]
+            }
+        }
+        Some((first, _)) => first,
+        None => dir,
     }
 }
 
-fn dominant_top_dir<'a>(indices: &[usize], norm_paths: &'a [String]) -> &'a str {
+fn dominant_scope_dir<'a>(indices: &[usize], norm_paths: &'a [String]) -> &'a str {
     let mut counts: HashMap<&str, usize> = HashMap::new();
     for &i in indices {
-        *counts.entry(top_level_dir(&norm_paths[i])).or_insert(0) += 1;
+        *counts.entry(scope_dir(&norm_paths[i])).or_insert(0) += 1;
     }
     counts
         .into_iter()
@@ -551,20 +583,138 @@ fn dominant_top_dir<'a>(indices: &[usize], norm_paths: &'a [String]) -> &'a str 
         .map_or("", |(dir, _)| dir)
 }
 
-fn shared_parent_dir(indices: &[usize], norm_paths: &[String]) -> Option<String> {
-    let first = parent_dir(&norm_paths[indices[0]]);
-    if !first.is_empty() && indices.iter().all(|&i| parent_dir(&norm_paths[i]) == first) {
-        return Some(first.to_string());
+fn dir_prefix_at_depth(dir: &str, depth: usize) -> Option<&str> {
+    if depth == 0 || dir.is_empty() {
+        return None;
     }
-    let top = top_level_dir(&norm_paths[indices[0]]);
-    if !top.is_empty()
-        && indices
+    let mut segs = 0usize;
+    for (idx, b) in dir.bytes().enumerate() {
+        if b == b'/' {
+            segs += 1;
+            if segs == depth {
+                return Some(&dir[..idx]);
+            }
+        }
+    }
+    if segs + 1 == depth { Some(dir) } else { None }
+}
+
+fn split_large_cluster(members: Vec<usize>, norm_paths: &[String]) -> Vec<Vec<usize>> {
+    if members.len() <= MAX_CLUSTER_FILES {
+        return vec![members];
+    }
+
+    // Pass 1: split along subsystem / workspace scope_dir boundaries.
+    let mut by_scope: std::collections::BTreeMap<&str, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for i in members {
+        by_scope
+            .entry(scope_dir(&norm_paths[i]))
+            .or_default()
+            .push(i);
+    }
+
+    let mut out = Vec::new();
+    for (scope, group) in by_scope {
+        if group.len() <= MAX_CLUSTER_FILES {
+            out.push(group);
+        } else {
+            let next_depth = if scope.is_empty() {
+                1
+            } else {
+                scope.split('/').count() + 1
+            };
+            out.extend(split_by_dir_depth(group, norm_paths, next_depth));
+        }
+    }
+    out
+}
+
+fn split_by_dir_depth(members: Vec<usize>, norm_paths: &[String], depth: usize) -> Vec<Vec<usize>> {
+    if members.len() <= MAX_CLUSTER_FILES {
+        return vec![members];
+    }
+
+    let mut buckets: std::collections::BTreeMap<&str, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    let mut shallow = Vec::new();
+    for &i in &members {
+        let dir = parent_dir(&norm_paths[i]);
+        if let Some(prefix) = dir_prefix_at_depth(dir, depth) {
+            buckets.entry(prefix).or_default().push(i);
+        } else {
+            shallow.push(i);
+        }
+    }
+
+    if buckets.is_empty() {
+        return vec![members];
+    }
+
+    // All files share the exact same prefix at this depth: try one level deeper if possible.
+    if buckets.len() == 1 && shallow.is_empty() {
+        let only = buckets.into_values().next().unwrap();
+        let can_descend = only
             .iter()
-            .all(|&i| top_level_dir(&norm_paths[i]) == top)
-    {
-        return Some(top.to_string());
+            .any(|&i| dir_prefix_at_depth(parent_dir(&norm_paths[i]), depth + 1).is_some());
+        if can_descend {
+            return split_by_dir_depth(only, norm_paths, depth + 1);
+        }
+        return vec![only];
     }
-    None
+
+    let mut large = Vec::new();
+    let mut leftover = shallow;
+    for group in buckets.into_values() {
+        if group.len() >= MIN_SPLIT_SUBGROUP {
+            large.push(group);
+        } else {
+            leftover.extend(group);
+        }
+    }
+
+    if large.is_empty() {
+        return vec![members];
+    }
+
+    let mut out = Vec::new();
+    for group in large {
+        if group.len() > MAX_CLUSTER_FILES {
+            out.extend(split_by_dir_depth(group, norm_paths, depth + 1));
+        } else {
+            out.push(group);
+        }
+    }
+    if !leftover.is_empty() {
+        out.push(leftover);
+    }
+    out
+}
+
+fn shared_parent_dir(indices: &[usize], norm_paths: &[String]) -> Option<String> {
+    let mut common: Vec<&str> = parent_dir(&norm_paths[indices[0]])
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    for &i in &indices[1..] {
+        let segs = parent_dir(&norm_paths[i])
+            .split('/')
+            .filter(|s| !s.is_empty());
+        let matched = common
+            .iter()
+            .zip(segs)
+            .take_while(|(a, b)| **a == *b)
+            .count();
+        common.truncate(matched);
+        if common.is_empty() {
+            return None;
+        }
+    }
+    if common.is_empty() {
+        None
+    } else {
+        Some(common.join("/"))
+    }
 }
 
 fn file_stem_key(norm: &str) -> &str {

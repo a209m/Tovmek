@@ -921,3 +921,148 @@ fn cli_exit_codes_0_1_2() {
     let (code_override_med, _, _) = run_cli(med.path(), &["--fail-on", "medium", "--no-color"]);
     assert_eq!(code_override_med, 1);
 }
+
+#[test]
+fn monorepo_scope_outlier_env_config_mega_cluster_and_evidence_truncation() {
+    use tovmek::classify::classify;
+    use tovmek::ingest::{ChangeKind, EntryKind};
+    use tovmek::report::{MAX_TEXT_EVIDENCE_CHARS, truncate_evidence};
+
+    // 1. `.env.example` / `.env.local` classify as Config (not Prod -> never scope-outlier).
+    for env_path in [".env", ".env.example", "apps/api/.env.local"] {
+        let c = classify(
+            env_path,
+            EntryKind::Blob,
+            &ChangeKind::Modified,
+            Some(b"A=1\n"),
+            Some(b"A=2\n"),
+        );
+        assert_eq!(c.tier, FileTier::Config, "expected Config for {env_path}");
+    }
+
+    // 2. Monorepo sibling prefix (`services/inventory/warehouse.rs` vs `services/billing/*`)
+    // fires `scope-outlier` with `services/inventory` vs `services/billing`.
+    let mut paths = vec![
+        "services/billing/a.ts",
+        "services/billing/b.ts",
+        "services/billing/c.ts",
+        "services/billing/d.ts",
+        "services/inventory/warehouse.ts",
+        ".env.example",
+    ];
+    let dummy_old = "export function f() { return 1; }\n";
+    let dummy_new = "export function f() { return 2; }\n";
+    let diff_sample = diff_lines(dummy_old.as_bytes(), dummy_new.as_bytes());
+    let delta_empty = tovmek::delta::FileDelta::default();
+    let empty_findings: Vec<Finding> = Vec::new();
+    let inputs: Vec<GroupFileInput<'_>> = paths
+        .drain(..)
+        .map(|p| GroupFileInput {
+            path: p,
+            tier: if p == ".env.example" {
+                FileTier::Config
+            } else {
+                FileTier::Prod
+            },
+            lang: if p == ".env.example" {
+                None
+            } else {
+                Some(Lang::TypeScript)
+            },
+            line_diff: &diff_sample,
+            delta: &delta_empty,
+            old_sem: None,
+            new_sem: None,
+            findings: &empty_findings,
+        })
+        .collect();
+    let grouped = cluster_files(&inputs);
+    assert_eq!(grouped.outliers.len(), 1, "{:?}", grouped.outliers);
+    assert_eq!(grouped.outliers[0].0, "services/inventory/warehouse.ts");
+    assert_eq!(grouped.outliers[0].1, "services/inventory");
+    assert_eq!(grouped.outliers[0].2, "services/billing");
+
+    // 3. Oversized connected component (>12 files across subsystems) splits along subsystem/dir boundaries.
+    let mut mega_paths: Vec<String> = Vec::new();
+    for i in 0..8 {
+        mega_paths.push(format!("apps/api/src/mod_{i}.ts"));
+    }
+    for i in 0..6 {
+        mega_paths.push(format!("frontend/app/dashboard/view_{i}.ts"));
+    }
+    for i in 0..4 {
+        mega_paths.push(format!("packages/contracts/src/schema_{i}.ts"));
+    }
+    // Tie all 18 files into one connected component via shared symbol `sharedContractToken`.
+    let sems: Vec<_> = mega_paths
+        .iter()
+        .map(|_| {
+            (
+                extract_opt(
+                    Lang::TypeScript,
+                    Some("export function sharedContractToken() { return 1; }\n"),
+                    false,
+                ),
+                extract_opt(
+                    Lang::TypeScript,
+                    Some("export function sharedContractToken() { return 2; }\n"),
+                    false,
+                ),
+            )
+        })
+        .collect();
+    let delta_in: Vec<_> = mega_paths
+        .iter()
+        .zip(&sems)
+        .map(|(p, (o, n))| (p.clone(), o.as_ref(), n.as_ref()))
+        .collect();
+    let deltas = compute_diff_deltas(&delta_in);
+    let mega_inputs: Vec<GroupFileInput<'_>> = mega_paths
+        .iter()
+        .enumerate()
+        .map(|(i, p)| GroupFileInput {
+            path: p,
+            tier: FileTier::Prod,
+            lang: Some(Lang::TypeScript),
+            line_diff: &diff_sample,
+            delta: &deltas[i],
+            old_sem: sems[i].0.as_ref(),
+            new_sem: sems[i].1.as_ref(),
+            findings: &empty_findings,
+        })
+        .collect();
+    let mega_grouped = cluster_files(&mega_inputs);
+    let titles: Vec<&str> = mega_grouped
+        .groups
+        .iter()
+        .map(|g| g.title.as_str())
+        .collect();
+    assert!(
+        mega_grouped.groups.len() == 3,
+        "expected 3 split subsystem groups, got {titles:?}"
+    );
+    assert!(
+        mega_grouped.groups.iter().all(|g| g.file_paths.len() <= 12),
+        "mega-cluster was not split: {titles:?}"
+    );
+    assert!(titles.contains(&"apps/api/src (8 files)"), "{titles:?}");
+    assert!(
+        titles.contains(&"frontend/app/dashboard (6 files)"),
+        "{titles:?}"
+    );
+    assert!(
+        titles.contains(&"packages/contracts/src (4 files)"),
+        "{titles:?}"
+    );
+
+    // 4. Long `before -> after` signature evidence truncates cleanly while preserving ` -> `.
+    let long_sig = format!(
+        "type AdminViewId = {} -> type AdminViewId = {}",
+        "\"a\" | ".repeat(40),
+        "\"b\" | ".repeat(45)
+    );
+    let truncated = truncate_evidence(&long_sig, MAX_TEXT_EVIDENCE_CHARS);
+    assert!(truncated.chars().count() <= MAX_TEXT_EVIDENCE_CHARS);
+    assert!(truncated.contains(" -> "), "truncated={truncated}");
+    assert!(truncated.ends_with("..."), "truncated={truncated}");
+}
