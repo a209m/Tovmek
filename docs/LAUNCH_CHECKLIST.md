@@ -83,7 +83,7 @@ Verify the release attaches:
 
 > Linters inspect a single snapshot, so they miss diff-delta regressions like a test losing all assertions, a guard clause disappearing, or a new `catch {}` block.
 >
-> `tovmek` parses before/after versions of changed files with tree-sitter (TS/TSX/JS, Python, Go, Rust), collapses lockfiles/docs/generated noise, and flags 7 high-severity alerts + 6 review signals. Zero LLM calls, no daemon, works offline on `git diff` / `--staged` / revision ranges.
+> `tovmek` parses before/after versions of changed files with tree-sitter (TS/TSX/JS, Python, Go, Rust), collapses lockfiles/docs/generated noise, and flags 7 high-severity alerts + 7 review signals. Zero LLM calls, no daemon, works offline on `git diff` / `--staged` / revision ranges.
 >
 > Measured on Windows: ~5.7 MB binary, ~198 ms on a 50-file / 5k-LOC diff, ~21 MB peak RSS, and 7 TP / 0 FP across 96 commits from `ripgrep`, `zod`, `fastapi`, and `cobra`.
 >

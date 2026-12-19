@@ -81,19 +81,21 @@ cargo install --path .
 cargo binstall tovmek
 ```
 
-### Homebrew (macOS / Linux)
+### Homebrew (macOS / Linux — coming soon)
 
-Formula template: [`packaging/homebrew/tovmek.rb.tmpl`](packaging/homebrew/tovmek.rb.tmpl).
+Formula template (tap not yet published): [`packaging/homebrew/tovmek.rb.tmpl`](packaging/homebrew/tovmek.rb.tmpl).
 
 ```sh
+# Coming soon once a209m/homebrew-tap is published:
 brew install a209m/tap/tovmek
 ```
 
-### Scoop (Windows)
+### Scoop (Windows — coming soon)
 
-Manifest template: [`packaging/scoop/tovmek.json.tmpl`](packaging/scoop/tovmek.json.tmpl).
+Manifest template (bucket not yet published): [`packaging/scoop/tovmek.json.tmpl`](packaging/scoop/tovmek.json.tmpl).
 
 ```powershell
+# Coming soon once a209m/scoop-tovmek is published:
 scoop bucket add tovmek https://github.com/a209m/scoop-tovmek
 scoop install tovmek
 ```
@@ -196,7 +198,7 @@ Loaded from `<repo_root>/.tovmek.toml` by default, or via `--config <PATH>`.
 ```toml
 [rules]
 disable = ["scope-outlier", "public-api-changed"]
-fail_on = "high" # "none" | "high" | "medium"
+fail_on = "high" # used by `tovmek check`: "none" | "high" | "medium"
 
 [paths]
 ignore = ["vendor/**", "generated/**/*.pb.go"]
