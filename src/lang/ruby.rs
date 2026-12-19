@@ -481,9 +481,37 @@ fn ruby_node_exits(node: Node<'_>, bytes: &[u8]) -> bool {
     }
 }
 
+fn strip_balanced_parens(mut s: &str) -> &str {
+    s = s.trim();
+    while s.starts_with('(') && s.ends_with(')') && s.len() >= 2 {
+        let inner = &s[1..s.len() - 1];
+        let mut depth = 0i32;
+        let mut balanced = true;
+        for ch in inner.chars() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth < 0 {
+                        balanced = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if balanced && depth == 0 {
+            s = inner.trim();
+        } else {
+            break;
+        }
+    }
+    s
+}
+
 /// Ruby falsy values are strictly `false` and `nil` (`0` is truthy in Ruby!).
 fn is_ruby_falsy_cond(cond: &str) -> bool {
-    let s = cond.trim().trim_matches(|c| c == '(' || c == ')').trim();
+    let s = strip_balanced_parens(cond);
     if matches!(s, "false" | "nil") {
         return true;
     }
@@ -491,27 +519,33 @@ fn is_ruby_falsy_cond(cond: &str) -> bool {
         return false;
     }
     if s.contains("&&") {
-        return s.split("&&").any(|p| {
-            matches!(
-                p.trim().trim_matches(|c| c == '(' || c == ')').trim(),
-                "false" | "nil"
-            )
-        });
+        return s
+            .split("&&")
+            .any(|p| matches!(strip_balanced_parens(p), "false" | "nil"));
     }
     if s.contains(" and ") {
-        return s.split(" and ").any(|p| {
-            matches!(
-                p.trim().trim_matches(|c| c == '(' || c == ')').trim(),
-                "false" | "nil"
-            )
-        });
+        return s
+            .split(" and ")
+            .any(|p| matches!(strip_balanced_parens(p), "false" | "nil"));
     }
     false
 }
 
 fn is_ruby_truthy_cond(cond: &str) -> bool {
-    let s = cond.trim().trim_matches(|c| c == '(' || c == ')').trim();
-    s == "true"
+    let s = strip_balanced_parens(cond);
+    if s == "true" {
+        return true;
+    }
+    if s.contains("&&") || s.contains(" and ") {
+        return false;
+    }
+    if s.contains("||") {
+        return s.split("||").any(|p| strip_balanced_parens(p) == "true");
+    }
+    if s.contains(" or ") {
+        return s.split(" or ").any(|p| strip_balanced_parens(p) == "true");
+    }
+    false
 }
 
 fn first_arg_text(args: Option<Node<'_>>, bytes: &[u8]) -> Option<String> {

@@ -68,8 +68,17 @@ pub fn is_dependency_manifest(path: &str) -> bool {
     let name = norm.rsplit('/').next().unwrap_or(&norm);
     matches!(
         name,
-        "cargo.toml" | "package.json" | "go.mod" | "pyproject.toml"
-    ) || (name.starts_with("requirements") && name.ends_with(".txt"))
+        "cargo.toml"
+            | "package.json"
+            | "go.mod"
+            | "pyproject.toml"
+            | "composer.json"
+            | "gemfile"
+            | "pom.xml"
+            | "build.gradle"
+            | "build.gradle.kts"
+    ) || name.ends_with(".csproj")
+        || (name.starts_with("requirements") && name.ends_with(".txt"))
 }
 
 pub fn is_sensitive_path(path: &str, tier: FileTier) -> Option<&'static str> {
@@ -621,6 +630,20 @@ fn make_finding(
         message,
         evidence,
         suppression_hint: format!("tovmek-ignore: {rule_id}"),
+    }
+}
+
+pub fn is_file_finding_suppressed(
+    new_parsed: bool,
+    delta: &FileDelta,
+    new_bytes: Option<&[u8]>,
+    rule_id: &str,
+) -> bool {
+    if new_parsed {
+        is_suppressed(&delta.ignores, rule_id, None)
+    } else {
+        let raw_ignores = new_bytes.map(extract_raw_ignores).unwrap_or_default();
+        is_suppressed(&raw_ignores, rule_id, None)
     }
 }
 

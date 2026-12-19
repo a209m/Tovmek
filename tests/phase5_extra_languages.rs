@@ -4,6 +4,8 @@ use std::process::Command;
 
 use tempfile::TempDir;
 use tovmek::analyze;
+use tovmek::classify::FileTier;
+use tovmek::group::ReviewBucket;
 use tovmek::ingest::DiffTarget;
 use tovmek::report::ReviewReport;
 use tovmek::rules::Severity;
@@ -453,5 +455,265 @@ fn c_and_cpp_recall_and_fp_traps() {
         !has_rule(&fp, "syntax-error", "include/widget.h"),
         "C++ .h header must route to tree-sitter-cpp without syntax errors: {:?}",
         fp.findings
+    );
+}
+
+#[test]
+fn extra_ecosystem_lockfiles_and_manifests_classify_and_signal() {
+    let report = run_diff(
+        &[
+            ("composer.lock", "{\"packages\":[]}\n"),
+            ("Gemfile.lock", "GEM\n  specs:\n"),
+            ("packages.lock.json", "{\"version\":1}\n"),
+            ("composer.json", "{\"name\":\"a/b\"}\n"),
+            ("Gemfile", "source 'https://rubygems.org'\n"),
+            ("pom.xml", "<project></project>\n"),
+            ("build.gradle", "dependencies {}\n"),
+            ("build.gradle.kts", "dependencies {}\n"),
+            ("src/App.csproj", "<Project></Project>\n"),
+        ],
+        &[
+            ("composer.lock", "{\"packages\":[{\"name\":\"x\"}]}\n"),
+            ("Gemfile.lock", "GEM\n  specs:\n    rack (3.0)\n"),
+            ("packages.lock.json", "{\"version\":2}\n"),
+            ("composer.json", "{\"name\":\"a/b\",\"require\":{}}\n"),
+            ("Gemfile", "source 'https://rubygems.org'\ngem 'rack'\n"),
+            ("pom.xml", "<project><version>2</version></project>\n"),
+            ("build.gradle", "dependencies { implementation 'a:b:1' }\n"),
+            (
+                "build.gradle.kts",
+                "dependencies { implementation(\"a:b:1\") }\n",
+            ),
+            ("src/App.csproj", "<Project><PropertyGroup /></Project>\n"),
+        ],
+    );
+
+    for lock in ["composer.lock", "Gemfile.lock", "packages.lock.json"] {
+        let f = report
+            .files
+            .iter()
+            .find(|f| f.path == lock)
+            .expect("lockfile report");
+        assert_eq!(f.tier, FileTier::Lockfile, "{lock} tier");
+        assert_eq!(f.bucket, ReviewBucket::MechanicalNoise, "{lock} bucket");
+    }
+
+    for manifest in [
+        "composer.json",
+        "Gemfile",
+        "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
+        "src/App.csproj",
+    ] {
+        let f = report
+            .files
+            .iter()
+            .find(|f| f.path == manifest)
+            .expect("manifest report");
+        assert_eq!(f.tier, FileTier::Config, "{manifest} tier");
+        assert_eq!(f.bucket, ReviewBucket::ApiAndConfig, "{manifest} bucket");
+        assert!(
+            report.findings.iter().any(|x| {
+                x.rule_id == "sensitive-surface-touched"
+                    && x.path == manifest
+                    && x.message.contains("dependency-manifest")
+            }),
+            "{manifest} must emit sensitive-surface-touched(dependency-manifest): {:?}",
+            report.findings
+        );
+    }
+}
+
+#[test]
+fn ruby_falsy_and_truthy_neutered_guards_respect_ruby_semantics() {
+    let report = run_diff(
+        &[(
+            "lib/auth.rb",
+            "class Auth\n  def check_false(u)\n    return false if u.nil?\n    true\n  end\n  def check_unless(u)\n    return false unless u.admin?\n    true\n  end\n  def check_zero(u)\n    return false if u.nil?\n    true\n  end\nend\n",
+        )],
+        &[(
+            "lib/auth.rb",
+            "class Auth\n  def check_false(u)\n    return false if (false && u.nil?)\n    true\n  end\n  def check_unless(u)\n    return false unless (true || u.admin?)\n    true\n  end\n  def check_zero(u)\n    return false if 0\n    true\n  end\nend\n",
+        )],
+    );
+
+    let guard_syms: Vec<&str> = report
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "guard-clause-removed")
+        .filter_map(|f| f.symbol.as_deref())
+        .collect();
+    assert!(
+        guard_syms.contains(&"Auth::check_false"),
+        "Ruby `if (false && ...)` must fire guard-clause-removed: {guard_syms:?}"
+    );
+    assert!(
+        guard_syms.contains(&"Auth::check_unless"),
+        "Ruby `unless (true || ...)` must fire guard-clause-removed: {guard_syms:?}"
+    );
+    assert!(
+        !guard_syms.contains(&"Auth::check_zero"),
+        "Ruby `0` is truthy so `if 0` must not be treated as falsy guard: {guard_syms:?}"
+    );
+}
+
+#[test]
+fn test_impl_pair_clusters_php_java_csharp_ruby_c_cpp() {
+    let report = run_diff(
+        &[
+            ("src/Invoice.php", "<?php\nfunction inv() { return 1; }\n"),
+            (
+                "tests/InvoiceTest.php",
+                "<?php\nclass InvoiceTest { public function testOk() { $this->assertEquals(1, 1); } }\n",
+            ),
+            (
+                "src/main/Order.java",
+                "class Order { int a() { return 1; } }\n",
+            ),
+            (
+                "src/test/OrderIT.java",
+                "class OrderIT { @Test void ok() { assertEquals(1, 1); } }\n",
+            ),
+            (
+                "src/main/Audit.java",
+                "class Audit { int a() { return 1; } }\n",
+            ),
+            ("src/Billing.cs", "class Billing { int A() => 1; }\n"),
+            (
+                "tests/BillingTests.cs",
+                "class BillingTests { [Fact] void Ok() { Assert.Equal(1, 1); } }\n",
+            ),
+            ("lib/cart.rb", "def cart; 1; end\n"),
+            (
+                "spec/cart_spec.rb",
+                "it 'ok' do\n  expect(1).to eq(1)\nend\n",
+            ),
+            ("src/math.c", "int add(int a) { return a; }\n"),
+            ("tests/math_test.c", "void test_add() { assert(1 == 1); }\n"),
+            ("src/parser.cpp", "int parse(int a) { return a; }\n"),
+            (
+                "tests/parser_unittest.cpp",
+                "TEST(P, Ok) { EXPECT_EQ(1, 1); }\n",
+            ),
+        ],
+        &[
+            ("src/Invoice.php", "<?php\nfunction inv() { return 2; }\n"),
+            (
+                "tests/InvoiceTest.php",
+                "<?php\nclass InvoiceTest { public function testOk() { $this->assertEquals(2, 2); } }\n",
+            ),
+            (
+                "src/main/Order.java",
+                "class Order { int a() { return 2; } }\n",
+            ),
+            (
+                "src/test/OrderIT.java",
+                "class OrderIT { @Test void ok() { assertEquals(2, 2); } }\n",
+            ),
+            (
+                "src/main/Audit.java",
+                "class Audit { int a() { return 2; } }\n",
+            ),
+            ("src/Billing.cs", "class Billing { int A() => 2; }\n"),
+            (
+                "tests/BillingTests.cs",
+                "class BillingTests { [Fact] void Ok() { Assert.Equal(2, 2); } }\n",
+            ),
+            ("lib/cart.rb", "def cart; 2; end\n"),
+            (
+                "spec/cart_spec.rb",
+                "it 'ok' do\n  expect(2).to eq(2)\nend\n",
+            ),
+            ("src/math.c", "int add(int a) { return a + 1; }\n"),
+            ("tests/math_test.c", "void test_add() { assert(2 == 2); }\n"),
+            ("src/parser.cpp", "int parse(int a) { return a + 1; }\n"),
+            (
+                "tests/parser_unittest.cpp",
+                "TEST(P, Ok) { EXPECT_EQ(2, 2); }\n",
+            ),
+        ],
+    );
+
+    for (impl_path, test_path) in [
+        ("src/Invoice.php", "tests/InvoiceTest.php"),
+        ("src/main/Order.java", "src/test/OrderIT.java"),
+        ("src/Billing.cs", "tests/BillingTests.cs"),
+        ("lib/cart.rb", "spec/cart_spec.rb"),
+        ("src/math.c", "tests/math_test.c"),
+        ("src/parser.cpp", "tests/parser_unittest.cpp"),
+    ] {
+        let paired = report.groups.iter().any(|g| {
+            g.file_paths.iter().any(|p| p == impl_path)
+                && g.file_paths.iter().any(|p| p == test_path)
+                && g.reason_tags.iter().any(|t| t == "test-pair")
+        });
+        assert!(
+            paired,
+            "expected ({impl_path}, {test_path}) paired with test-pair tag: {:?}",
+            report.groups
+        );
+    }
+
+    let audit = report
+        .files
+        .iter()
+        .find(|f| f.path == "src/main/Audit.java")
+        .expect("Audit.java");
+    assert_eq!(audit.tier, FileTier::Prod, "Audit.java must stay Prod");
+}
+
+#[test]
+fn inline_tovmek_ignore_line1_suppresses_scope_outlier() {
+    let report = run_diff(
+        &[
+            ("apps/web/a.ts", "export function a() { return 1; }\n"),
+            ("apps/web/b.ts", "export function b() { return 1; }\n"),
+            ("apps/web/c.ts", "export function c() { return 1; }\n"),
+            ("apps/web/d.ts", "export function d() { return 1; }\n"),
+            ("other/ignored.ts", "export function x() { return 1; }\n"),
+            ("wild/wildcard.sh", "echo old\n"),
+            ("late/line2.ts", "export function y() { return 1; }\n"),
+            ("keep/flagged.ts", "export function z() { return 1; }\n"),
+        ],
+        &[
+            ("apps/web/a.ts", "export function a() { return 2; }\n"),
+            ("apps/web/b.ts", "export function b() { return 2; }\n"),
+            ("apps/web/c.ts", "export function c() { return 2; }\n"),
+            ("apps/web/d.ts", "export function d() { return 2; }\n"),
+            (
+                "other/ignored.ts",
+                "// tovmek-ignore: scope-outlier\nexport function x() { return 2; }\n",
+            ),
+            ("wild/wildcard.sh", "# tovmek-ignore: *\necho new\n"),
+            (
+                "late/line2.ts",
+                "\n// tovmek-ignore: scope-outlier\nexport function y() { return 2; }\n",
+            ),
+            ("keep/flagged.ts", "export function z() { return 2; }\n"),
+        ],
+    );
+
+    let outlier_paths: Vec<&str> = report
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "scope-outlier")
+        .map(|f| f.path.as_str())
+        .collect();
+    assert!(
+        !outlier_paths.contains(&"other/ignored.ts"),
+        "line-1 tovmek-ignore: scope-outlier must suppress: {outlier_paths:?}"
+    );
+    assert!(
+        !outlier_paths.contains(&"wild/wildcard.sh"),
+        "line-1 tovmek-ignore: * on Tier-0 file must suppress: {outlier_paths:?}"
+    );
+    assert!(
+        outlier_paths.contains(&"late/line2.ts"),
+        "line-2 ignore must not suppress file-level scope-outlier: {outlier_paths:?}"
+    );
+    assert!(
+        outlier_paths.contains(&"keep/flagged.ts"),
+        "unignored outlier must still fire: {outlier_paths:?}"
     );
 }

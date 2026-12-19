@@ -814,17 +814,38 @@ fn is_test_impl_pair(a: &str, b: &str) -> bool {
 }
 
 fn looks_like_test_file(norm: &str) -> bool {
-    let name = norm.rsplit('/').next().unwrap_or(norm).to_ascii_lowercase();
+    let orig = norm.rsplit('/').next().unwrap_or(norm);
+    let name = orig.to_ascii_lowercase();
     name.starts_with("test_")
         || name.ends_with("_test.go")
         || name.ends_with("_test.rs")
         || name.ends_with("_test.py")
+        || name.ends_with("_test.php")
+        || name.ends_with("test.php")
+        || name.ends_with("test.java")
+        || name.ends_with("tests.java")
+        || orig.ends_with("IT.java")
+        || orig.ends_with("ITCase.java")
+        || name.ends_with("test.cs")
+        || name.ends_with("tests.cs")
+        || name.ends_with("spec.cs")
+        || name.ends_with("specs.cs")
+        || name.ends_with("_test.rb")
+        || name.ends_with("_spec.rb")
+        || name.ends_with("_test.c")
+        || name.ends_with("_test.cpp")
+        || name.ends_with("_test.cc")
+        || name.ends_with("_test.cxx")
+        || name.ends_with("_unittest.cc")
+        || name.ends_with("_unittest.cpp")
+        || name.ends_with("test.cpp")
         || name.contains(".test.")
         || name.contains(".spec.")
 }
 
 fn canonical_impl_stem(norm: &str) -> String {
-    let name = norm.rsplit('/').next().unwrap_or(norm).to_ascii_lowercase();
+    let orig = norm.rsplit('/').next().unwrap_or(norm);
+    let name = orig.to_ascii_lowercase();
     let stripped = name
         .strip_suffix(".test.ts")
         .or_else(|| name.strip_suffix(".test.tsx"))
@@ -837,10 +858,34 @@ fn canonical_impl_stem(norm: &str) -> String {
         .or_else(|| name.strip_suffix("_test.go"))
         .or_else(|| name.strip_suffix("_test.rs"))
         .or_else(|| name.strip_suffix("_test.py"))
+        .or_else(|| name.strip_suffix("_test.php"))
+        .or_else(|| name.strip_suffix("test.php"))
+        .or_else(|| name.strip_suffix("tests.java"))
+        .or_else(|| name.strip_suffix("test.java"))
         .or_else(|| {
-            name.strip_prefix("test_")
-                .and_then(|s| s.strip_suffix(".py"))
+            orig.ends_with("ITCase.java")
+                .then(|| name.strip_suffix("itcase.java"))
+                .flatten()
         })
+        .or_else(|| {
+            orig.ends_with("IT.java")
+                .then(|| name.strip_suffix("it.java"))
+                .flatten()
+        })
+        .or_else(|| name.strip_suffix("tests.cs"))
+        .or_else(|| name.strip_suffix("test.cs"))
+        .or_else(|| name.strip_suffix("specs.cs"))
+        .or_else(|| name.strip_suffix("spec.cs"))
+        .or_else(|| name.strip_suffix("_test.rb"))
+        .or_else(|| name.strip_suffix("_spec.rb"))
+        .or_else(|| name.strip_suffix("_unittest.cpp"))
+        .or_else(|| name.strip_suffix("_unittest.cc"))
+        .or_else(|| name.strip_suffix("_test.cpp"))
+        .or_else(|| name.strip_suffix("_test.cxx"))
+        .or_else(|| name.strip_suffix("_test.cc"))
+        .or_else(|| name.strip_suffix("_test.c"))
+        .or_else(|| name.strip_suffix("test.cpp"))
+        .or_else(|| name.strip_prefix("test_").map(strip_ext))
         .unwrap_or_else(|| strip_ext(&name));
     stripped.to_string()
 }

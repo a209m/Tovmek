@@ -28,7 +28,7 @@ use crate::parse::{Lang, ParseExtractJob, parallel_parse_extract};
 use crate::report::{FileReport, ReportSummary, ReviewReport, SCHEMA_VERSION, Timings};
 use crate::rules::{
     Finding, FindingKind, RuleFileInput, Severity, evaluate_file_rules_with_sensitive,
-    make_scope_outlier_finding, sort_findings,
+    is_file_finding_suppressed, make_scope_outlier_finding, sort_findings,
 };
 
 /// Raw normalized file bytes retained for the interactive TUI diff viewer and hunk actions.
@@ -202,12 +202,30 @@ fn run_analysis(
             findings: &per_file_findings[i],
         })
         .collect();
-    let grouping = cluster_files(&group_inputs);
+    let mut grouping = cluster_files(&group_inputs);
 
     let mut findings: Vec<Finding> = per_file_findings.into_iter().flatten().collect();
     if !config.is_rule_disabled("scope-outlier") {
         for (path, top_dir, main_dir) in grouping.outliers {
-            findings.push(make_scope_outlier_finding(&path, &top_dir, &main_dir));
+            let suppressed = prepared
+                .iter()
+                .position(|p| p.path == path)
+                .is_some_and(|i| {
+                    if is_file_finding_suppressed(
+                        prepared[i].new_parsed,
+                        &deltas[i],
+                        changed[i].new_bytes.as_deref(),
+                        "scope-outlier",
+                    ) {
+                        grouping.file_reason_tags[i].retain(|t| t != "scope-outlier");
+                        true
+                    } else {
+                        false
+                    }
+                });
+            if !suppressed {
+                findings.push(make_scope_outlier_finding(&path, &top_dir, &main_dir));
+            }
         }
     }
     sort_findings(&mut findings);

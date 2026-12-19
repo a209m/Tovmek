@@ -16,6 +16,9 @@ const LOCKFILES: &[&str] = &[
     "go.sum",
     "poetry.lock",
     "uv.lock",
+    "composer.lock",
+    "Gemfile.lock",
+    "packages.lock.json",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -166,6 +169,7 @@ pub fn is_minified(bytes: &[u8]) -> bool {
 }
 
 fn classify_path(path: &str) -> FileTier {
+    let orig_name = path.rsplit(['/', '\\']).next().unwrap_or(path);
     let norm = path.replace('\\', "/").to_ascii_lowercase();
     let name = norm.rsplit('/').next().unwrap_or(&norm);
 
@@ -201,7 +205,7 @@ fn classify_path(path: &str) -> FileTier {
         return FileTier::Docs;
     }
 
-    if is_test_path(&norm, name) {
+    if is_test_path(&norm, name, orig_name) {
         return FileTier::Test;
     }
 
@@ -212,7 +216,7 @@ fn classify_path(path: &str) -> FileTier {
     FileTier::Prod
 }
 
-fn is_test_path(norm: &str, name: &str) -> bool {
+fn is_test_path(norm: &str, name: &str, orig_name: &str) -> bool {
     norm.starts_with("tests/")
         || norm.contains("/tests/")
         || norm.contains("/__tests__/")
@@ -235,8 +239,8 @@ fn is_test_path(norm: &str, name: &str) -> bool {
         || name.ends_with("test.php")
         || name.ends_with("test.java")
         || name.ends_with("tests.java")
-        || name.ends_with("it.java")
-        || name.ends_with("itcase.java")
+        || orig_name.ends_with("IT.java")
+        || orig_name.ends_with("ITCase.java")
         || name.ends_with("test.cs")
         || name.ends_with("tests.cs")
         || name.ends_with("spec.cs")
@@ -254,9 +258,15 @@ fn is_config_path(norm: &str, name: &str) -> bool {
             | "tsconfig.json"
             | "pyproject.toml"
             | "go.mod"
+            | "composer.json"
+            | "gemfile"
+            | "pom.xml"
+            | "build.gradle"
+            | "build.gradle.kts"
             | "dockerfile"
             | "makefile"
-    ) || name.ends_with(".toml")
+    ) || name.ends_with(".csproj")
+        || name.ends_with(".toml")
         || name.ends_with(".yaml")
         || name.ends_with(".yml")
         || name.ends_with(".json")
