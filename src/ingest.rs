@@ -224,7 +224,7 @@ pub fn ingest(repo_root: &Path, target: &DiffTarget) -> Result<Vec<ChangedFile>,
                 None
             } else if !is_zero_oid(&entry.new_oid) {
                 blobs.get(&entry.new_oid).map(|b| normalize_text_eol(b))
-            } else if matches!(target, DiffTarget::WorkingTree) {
+            } else if !matches!(target, DiffTarget::Staged) {
                 read_worktree_file(repo_root, &entry.new_path).map(|b| normalize_text_eol(&b))
             } else {
                 None

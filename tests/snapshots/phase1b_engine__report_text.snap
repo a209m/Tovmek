@@ -1,0 +1,39 @@
+---
+source: tests/phase1b_engine.rs
+expression: text
+---
+tovmek [HEAD] 9 files (+11 -14, meaningful 7 / mechanical 2) | 1 alert, 8 medium, 1 info
+
+High-Risk Alerts
+  HIGH [empty-error-swallow] src/auth/service.ts:4 — Empty error swallow introduced in production code
+       empty catch clause
+
+Review Signals
+  MED  [sensitive-surface-touched] Cargo.toml — Sensitive surface touched (dependency-manifest)
+  MED  [sensitive-surface-touched] src/auth/audit.ts — Sensitive surface touched (auth)
+  MED  [sensitive-surface-touched] src/auth/handler.ts — Sensitive surface touched (auth)
+  MED  [sensitive-surface-touched] src/auth/policy.ts — Sensitive surface touched (auth)
+  MED  [sensitive-surface-touched] src/auth/service.ts — Sensitive surface touched (auth)
+  MED  [error-handling-weakened] src/auth/service.ts:1 — Error handling weakened in `authenticate` (1 -> 0)
+       1 -> 0 error handlers
+  MED  [guard-clause-removed] src/auth/service.ts:1 — Guard clause removed in `authenticate` (1 -> 0)
+       1 -> 0 guard clauses
+  MED  [public-api-changed] src/auth/service.ts:1 — Public signature changed for `authenticate`
+       function authenticate(token: string): boolean -> function authenticate(token: string, strict: boolean): boolean
+  INFO [scope-outlier] scripts/oneoff.ts — Isolated prod file outside main cluster (`scripts` vs `src`)
+       scripts (0 edges to src cluster)
+
+Review Queue
+  • High Risk — 1 alert
+      src/auth/service.ts
+  • src/auth (3 files)
+      src/auth/audit.ts
+      src/auth/handler.ts
+      src/auth/policy.ts
+  • scripts/oneoff.ts
+      scripts/oneoff.ts
+  • Cargo.toml
+      Cargo.toml
+  • tests/auth.test.ts
+      tests/auth.test.ts
+  · Mechanical Noise (2 collapsed) [docs, lockfile]

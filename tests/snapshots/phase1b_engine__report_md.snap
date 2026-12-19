@@ -1,0 +1,43 @@
+---
+source: tests/phase1b_engine.rs
+expression: md
+---
+## tovmek Review (`HEAD`)
+
+| Metric | Value |
+| --- | ---: |
+| Files (meaningful / mechanical) | 9 (7 / 2) |
+| Lines (+ / -) | +11 / -14 |
+| High-Risk Alerts | 1 |
+| Review Signals (med / info) | 8 / 1 |
+
+### Findings
+
+| Severity | Rule | Location | Message |
+| --- | --- | --- | --- |
+| `high` | `empty-error-swallow` | `src/auth/service.ts:4` | Empty error swallow introduced in production code |
+| `medium` | `sensitive-surface-touched` | `Cargo.toml` | Sensitive surface touched (dependency-manifest) |
+| `medium` | `sensitive-surface-touched` | `src/auth/audit.ts` | Sensitive surface touched (auth) |
+| `medium` | `sensitive-surface-touched` | `src/auth/handler.ts` | Sensitive surface touched (auth) |
+| `medium` | `sensitive-surface-touched` | `src/auth/policy.ts` | Sensitive surface touched (auth) |
+| `medium` | `sensitive-surface-touched` | `src/auth/service.ts` | Sensitive surface touched (auth) |
+| `medium` | `error-handling-weakened` | `src/auth/service.ts:1` | Error handling weakened in `authenticate` (1 -> 0) |
+| `medium` | `guard-clause-removed` | `src/auth/service.ts:1` | Guard clause removed in `authenticate` (1 -> 0) |
+| `medium` | `public-api-changed` | `src/auth/service.ts:1` | Public signature changed for `authenticate` |
+| `info` | `scope-outlier` | `scripts/oneoff.ts` | Isolated prod file outside main cluster (`scripts` vs `src`) |
+
+### Review Queue
+
+- **High Risk — 1 alert**
+  - `src/auth/service.ts`
+- **src/auth (3 files)**
+  - `src/auth/audit.ts`
+  - `src/auth/handler.ts`
+  - `src/auth/policy.ts`
+- **scripts/oneoff.ts**
+  - `scripts/oneoff.ts`
+- **Cargo.toml**
+  - `Cargo.toml`
+- **tests/auth.test.ts**
+  - `tests/auth.test.ts`
+- **Mechanical Noise (2 collapsed)**

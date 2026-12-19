@@ -1,0 +1,14 @@
+---
+source: tests/phase1b_engine.rs
+expression: prompt
+---
+Fix these verified tovmek findings before commit:
+1. [empty-error-swallow] src/auth/service.ts:4 — Empty error swallow introduced in production code (empty catch clause)
+2. [sensitive-surface-touched] Cargo.toml — Sensitive surface touched (dependency-manifest)
+3. [sensitive-surface-touched] src/auth/audit.ts — Sensitive surface touched (auth)
+4. [sensitive-surface-touched] src/auth/handler.ts — Sensitive surface touched (auth)
+5. [sensitive-surface-touched] src/auth/policy.ts — Sensitive surface touched (auth)
+6. [sensitive-surface-touched] src/auth/service.ts — Sensitive surface touched (auth)
+7. [error-handling-weakened] src/auth/service.ts:1 — Error handling weakened in `authenticate` (1 -> 0) (1 -> 0 error handlers)
+8. [guard-clause-removed] src/auth/service.ts:1 — Guard clause removed in `authenticate` (1 -> 0) (1 -> 0 guard clauses)
+9. [public-api-changed] src/auth/service.ts:1 — Public signature changed for `authenticate` (function authenticate(token: string): boolean -> function authenticate(token: string, strict: boolean): boolean)

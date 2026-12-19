@@ -1,0 +1,732 @@
+---
+source: tests/phase1b_engine.rs
+expression: json
+---
+{
+  "schema_version": 1,
+  "target": "HEAD",
+  "summary": {
+    "files_total": 9,
+    "files_meaningful": 7,
+    "files_mechanical": 2,
+    "lines_added": 11,
+    "lines_removed": 14,
+    "meaningful_added": 9,
+    "meaningful_removed": 14,
+    "alerts_high": 1,
+    "signals_medium": 8,
+    "signals_info": 1
+  },
+  "groups": [
+    {
+      "id": "high-risk",
+      "title": "High Risk — 1 alert",
+      "bucket": "HighRisk",
+      "collapsed_by_default": false,
+      "reason_tags": [
+        "alert:empty-error-swallow"
+      ],
+      "file_paths": [
+        "src/auth/service.ts"
+      ]
+    },
+    {
+      "id": "cluster-1",
+      "title": "src/auth (3 files)",
+      "bucket": "Behavioral",
+      "collapsed_by_default": false,
+      "reason_tags": [
+        "import-edge",
+        "same-dir",
+        "sensitive-surface",
+        "shared-symbol"
+      ],
+      "file_paths": [
+        "src/auth/audit.ts",
+        "src/auth/handler.ts",
+        "src/auth/policy.ts"
+      ]
+    },
+    {
+      "id": "cluster-2",
+      "title": "scripts/oneoff.ts",
+      "bucket": "Behavioral",
+      "collapsed_by_default": false,
+      "reason_tags": [
+        "behavioral",
+        "scope-outlier"
+      ],
+      "file_paths": [
+        "scripts/oneoff.ts"
+      ]
+    },
+    {
+      "id": "cluster-3",
+      "title": "Cargo.toml",
+      "bucket": "ApiAndConfig",
+      "collapsed_by_default": false,
+      "reason_tags": [
+        "dependency-manifest"
+      ],
+      "file_paths": [
+        "Cargo.toml"
+      ]
+    },
+    {
+      "id": "cluster-4",
+      "title": "tests/auth.test.ts",
+      "bucket": "Tests",
+      "collapsed_by_default": false,
+      "reason_tags": [
+        "tests"
+      ],
+      "file_paths": [
+        "tests/auth.test.ts"
+      ]
+    },
+    {
+      "id": "mechanical-noise",
+      "title": "Mechanical Noise (2 collapsed)",
+      "bucket": "MechanicalNoise",
+      "collapsed_by_default": true,
+      "reason_tags": [
+        "docs",
+        "lockfile"
+      ],
+      "file_paths": [
+        "Cargo.lock",
+        "README.md"
+      ]
+    }
+  ],
+  "findings": [
+    {
+      "rule_id": "empty-error-swallow",
+      "severity": "High",
+      "kind": "Alert",
+      "path": "src/auth/service.ts",
+      "line": 4,
+      "end_line": 4,
+      "symbol": null,
+      "message": "Empty error swallow introduced in production code",
+      "evidence": "empty catch clause",
+      "suppression_hint": "tovmek-ignore: empty-error-swallow"
+    },
+    {
+      "rule_id": "sensitive-surface-touched",
+      "severity": "Medium",
+      "kind": "Signal",
+      "path": "Cargo.toml",
+      "line": null,
+      "end_line": null,
+      "symbol": null,
+      "message": "Sensitive surface touched (dependency-manifest)",
+      "evidence": null,
+      "suppression_hint": "tovmek-ignore: sensitive-surface-touched"
+    },
+    {
+      "rule_id": "sensitive-surface-touched",
+      "severity": "Medium",
+      "kind": "Signal",
+      "path": "src/auth/audit.ts",
+      "line": null,
+      "end_line": null,
+      "symbol": null,
+      "message": "Sensitive surface touched (auth)",
+      "evidence": null,
+      "suppression_hint": "tovmek-ignore: sensitive-surface-touched"
+    },
+    {
+      "rule_id": "sensitive-surface-touched",
+      "severity": "Medium",
+      "kind": "Signal",
+      "path": "src/auth/handler.ts",
+      "line": null,
+      "end_line": null,
+      "symbol": null,
+      "message": "Sensitive surface touched (auth)",
+      "evidence": null,
+      "suppression_hint": "tovmek-ignore: sensitive-surface-touched"
+    },
+    {
+      "rule_id": "sensitive-surface-touched",
+      "severity": "Medium",
+      "kind": "Signal",
+      "path": "src/auth/policy.ts",
+      "line": null,
+      "end_line": null,
+      "symbol": null,
+      "message": "Sensitive surface touched (auth)",
+      "evidence": null,
+      "suppression_hint": "tovmek-ignore: sensitive-surface-touched"
+    },
+    {
+      "rule_id": "sensitive-surface-touched",
+      "severity": "Medium",
+      "kind": "Signal",
+      "path": "src/auth/service.ts",
+      "line": null,
+      "end_line": null,
+      "symbol": null,
+      "message": "Sensitive surface touched (auth)",
+      "evidence": null,
+      "suppression_hint": "tovmek-ignore: sensitive-surface-touched"
+    },
+    {
+      "rule_id": "error-handling-weakened",
+      "severity": "Medium",
+      "kind": "Signal",
+      "path": "src/auth/service.ts",
+      "line": 1,
+      "end_line": 6,
+      "symbol": "authenticate",
+      "message": "Error handling weakened in `authenticate` (1 -> 0)",
+      "evidence": "1 -> 0 error handlers",
+      "suppression_hint": "tovmek-ignore: error-handling-weakened"
+    },
+    {
+      "rule_id": "guard-clause-removed",
+      "severity": "Medium",
+      "kind": "Signal",
+      "path": "src/auth/service.ts",
+      "line": 1,
+      "end_line": 6,
+      "symbol": "authenticate",
+      "message": "Guard clause removed in `authenticate` (1 -> 0)",
+      "evidence": "1 -> 0 guard clauses",
+      "suppression_hint": "tovmek-ignore: guard-clause-removed"
+    },
+    {
+      "rule_id": "public-api-changed",
+      "severity": "Medium",
+      "kind": "Signal",
+      "path": "src/auth/service.ts",
+      "line": 1,
+      "end_line": 6,
+      "symbol": "authenticate",
+      "message": "Public signature changed for `authenticate`",
+      "evidence": "function authenticate(token: string): boolean -> function authenticate(token: string, strict: boolean): boolean",
+      "suppression_hint": "tovmek-ignore: public-api-changed"
+    },
+    {
+      "rule_id": "scope-outlier",
+      "severity": "Info",
+      "kind": "Signal",
+      "path": "scripts/oneoff.ts",
+      "line": null,
+      "end_line": null,
+      "symbol": null,
+      "message": "Isolated prod file outside main cluster (`scripts` vs `src`)",
+      "evidence": "scripts (0 edges to src cluster)",
+      "suppression_hint": "tovmek-ignore: scope-outlier"
+    }
+  ],
+  "files": [
+    {
+      "path": "Cargo.lock",
+      "old_path": null,
+      "change": "M",
+      "tier": "Lockfile",
+      "lang": null,
+      "ast_skipped": "Lockfile",
+      "line_diff": {
+        "hunks": [
+          {
+            "old_start": 2,
+            "old_count": 0,
+            "new_start": 2,
+            "new_count": 1,
+            "is_whitespace_only": false
+          }
+        ],
+        "added_lines": 1,
+        "removed_lines": 0,
+        "meaningful_lines": 1,
+        "mechanical_lines": 0
+      },
+      "old_parsed": false,
+      "new_parsed": false,
+      "old_has_errors": false,
+      "new_has_errors": false,
+      "bucket": "MechanicalNoise",
+      "reason_tags": [
+        "lockfile"
+      ],
+      "symbol_deltas": []
+    },
+    {
+      "path": "Cargo.toml",
+      "old_path": null,
+      "change": "M",
+      "tier": "Config",
+      "lang": null,
+      "ast_skipped": "UnsupportedLang",
+      "line_diff": {
+        "hunks": [
+          {
+            "old_start": 3,
+            "old_count": 1,
+            "new_start": 3,
+            "new_count": 1,
+            "is_whitespace_only": false
+          }
+        ],
+        "added_lines": 1,
+        "removed_lines": 1,
+        "meaningful_lines": 2,
+        "mechanical_lines": 0
+      },
+      "old_parsed": false,
+      "new_parsed": false,
+      "old_has_errors": false,
+      "new_has_errors": false,
+      "bucket": "ApiAndConfig",
+      "reason_tags": [
+        "dependency-manifest"
+      ],
+      "symbol_deltas": []
+    },
+    {
+      "path": "README.md",
+      "old_path": null,
+      "change": "M",
+      "tier": "Docs",
+      "lang": null,
+      "ast_skipped": "UnsupportedLang",
+      "line_diff": {
+        "hunks": [
+          {
+            "old_start": 2,
+            "old_count": 0,
+            "new_start": 2,
+            "new_count": 1,
+            "is_whitespace_only": false
+          }
+        ],
+        "added_lines": 1,
+        "removed_lines": 0,
+        "meaningful_lines": 1,
+        "mechanical_lines": 0
+      },
+      "old_parsed": false,
+      "new_parsed": false,
+      "old_has_errors": false,
+      "new_has_errors": false,
+      "bucket": "MechanicalNoise",
+      "reason_tags": [
+        "docs"
+      ],
+      "symbol_deltas": []
+    },
+    {
+      "path": "scripts/oneoff.ts",
+      "old_path": null,
+      "change": "M",
+      "tier": "Prod",
+      "lang": "TypeScript",
+      "ast_skipped": null,
+      "line_diff": {
+        "hunks": [
+          {
+            "old_start": 1,
+            "old_count": 1,
+            "new_start": 1,
+            "new_count": 1,
+            "is_whitespace_only": false
+          }
+        ],
+        "added_lines": 1,
+        "removed_lines": 1,
+        "meaningful_lines": 2,
+        "mechanical_lines": 0
+      },
+      "old_parsed": true,
+      "new_parsed": true,
+      "old_has_errors": false,
+      "new_has_errors": false,
+      "bucket": "Behavioral",
+      "reason_tags": [
+        "behavioral",
+        "scope-outlier"
+      ],
+      "symbol_deltas": [
+        {
+          "name": "sweep",
+          "qualified_name": "sweep",
+          "kind": "Function",
+          "visibility": "Public",
+          "is_test": false,
+          "change": "BodyChanged",
+          "old_line": 1,
+          "new_line": 1,
+          "old_span": {
+            "start_line": 1,
+            "end_line": 1,
+            "start_byte": 7,
+            "end_byte": 45
+          },
+          "new_span": {
+            "start_line": 1,
+            "end_line": 1,
+            "start_byte": 7,
+            "end_byte": 46
+          },
+          "old_assertions": 0,
+          "new_assertions": 0,
+          "assertion_delta": 0,
+          "old_guards": 0,
+          "new_guards": 0,
+          "guard_delta": 0,
+          "old_error_handlers": 0,
+          "new_error_handlers": 0,
+          "error_handler_delta": 0,
+          "overlaps_error": false
+        }
+      ]
+    },
+    {
+      "path": "src/auth/audit.ts",
+      "old_path": null,
+      "change": "M",
+      "tier": "Prod",
+      "lang": "TypeScript",
+      "ast_skipped": null,
+      "line_diff": {
+        "hunks": [
+          {
+            "old_start": 1,
+            "old_count": 1,
+            "new_start": 1,
+            "new_count": 1,
+            "is_whitespace_only": false
+          }
+        ],
+        "added_lines": 1,
+        "removed_lines": 1,
+        "meaningful_lines": 2,
+        "mechanical_lines": 0
+      },
+      "old_parsed": true,
+      "new_parsed": true,
+      "old_has_errors": false,
+      "new_has_errors": false,
+      "bucket": "Behavioral",
+      "reason_tags": [
+        "sensitive-surface"
+      ],
+      "symbol_deltas": [
+        {
+          "name": "logEvent",
+          "qualified_name": "logEvent",
+          "kind": "Function",
+          "visibility": "Public",
+          "is_test": false,
+          "change": "BodyChanged",
+          "old_line": 1,
+          "new_line": 1,
+          "old_span": {
+            "start_line": 1,
+            "end_line": 1,
+            "start_byte": 7,
+            "end_byte": 65
+          },
+          "new_span": {
+            "start_line": 1,
+            "end_line": 1,
+            "start_byte": 7,
+            "end_byte": 66
+          },
+          "old_assertions": 0,
+          "new_assertions": 0,
+          "assertion_delta": 0,
+          "old_guards": 0,
+          "new_guards": 0,
+          "guard_delta": 0,
+          "old_error_handlers": 0,
+          "new_error_handlers": 0,
+          "error_handler_delta": 0,
+          "overlaps_error": false
+        }
+      ]
+    },
+    {
+      "path": "src/auth/handler.ts",
+      "old_path": null,
+      "change": "M",
+      "tier": "Prod",
+      "lang": "TypeScript",
+      "ast_skipped": null,
+      "line_diff": {
+        "hunks": [
+          {
+            "old_start": 3,
+            "old_count": 1,
+            "new_start": 3,
+            "new_count": 1,
+            "is_whitespace_only": false
+          }
+        ],
+        "added_lines": 1,
+        "removed_lines": 1,
+        "meaningful_lines": 2,
+        "mechanical_lines": 0
+      },
+      "old_parsed": true,
+      "new_parsed": true,
+      "old_has_errors": false,
+      "new_has_errors": false,
+      "bucket": "Behavioral",
+      "reason_tags": [
+        "sensitive-surface"
+      ],
+      "symbol_deltas": [
+        {
+          "name": "handle",
+          "qualified_name": "handle",
+          "kind": "Function",
+          "visibility": "Public",
+          "is_test": false,
+          "change": "BodyChanged",
+          "old_line": 2,
+          "new_line": 2,
+          "old_span": {
+            "start_line": 2,
+            "end_line": 4,
+            "start_byte": 49,
+            "end_byte": 129
+          },
+          "new_span": {
+            "start_line": 2,
+            "end_line": 4,
+            "start_byte": 49,
+            "end_byte": 135
+          },
+          "old_assertions": 0,
+          "new_assertions": 0,
+          "assertion_delta": 0,
+          "old_guards": 0,
+          "new_guards": 0,
+          "guard_delta": 0,
+          "old_error_handlers": 0,
+          "new_error_handlers": 0,
+          "error_handler_delta": 0,
+          "overlaps_error": false
+        }
+      ]
+    },
+    {
+      "path": "src/auth/policy.ts",
+      "old_path": null,
+      "change": "M",
+      "tier": "Prod",
+      "lang": "TypeScript",
+      "ast_skipped": null,
+      "line_diff": {
+        "hunks": [
+          {
+            "old_start": 1,
+            "old_count": 1,
+            "new_start": 1,
+            "new_count": 1,
+            "is_whitespace_only": false
+          }
+        ],
+        "added_lines": 1,
+        "removed_lines": 1,
+        "meaningful_lines": 2,
+        "mechanical_lines": 0
+      },
+      "old_parsed": true,
+      "new_parsed": true,
+      "old_has_errors": false,
+      "new_has_errors": false,
+      "bucket": "Behavioral",
+      "reason_tags": [
+        "sensitive-surface"
+      ],
+      "symbol_deltas": [
+        {
+          "name": "checkRole",
+          "qualified_name": "checkRole",
+          "kind": "Function",
+          "visibility": "Public",
+          "is_test": false,
+          "change": "BodyChanged",
+          "old_line": 1,
+          "new_line": 1,
+          "old_span": {
+            "start_line": 1,
+            "end_line": 1,
+            "start_byte": 7,
+            "end_byte": 77
+          },
+          "new_span": {
+            "start_line": 1,
+            "end_line": 1,
+            "start_byte": 7,
+            "end_byte": 77
+          },
+          "old_assertions": 0,
+          "new_assertions": 0,
+          "assertion_delta": 0,
+          "old_guards": 0,
+          "new_guards": 0,
+          "guard_delta": 0,
+          "old_error_handlers": 0,
+          "new_error_handlers": 0,
+          "error_handler_delta": 0,
+          "overlaps_error": false
+        }
+      ]
+    },
+    {
+      "path": "src/auth/service.ts",
+      "old_path": null,
+      "change": "M",
+      "tier": "Prod",
+      "lang": "TypeScript",
+      "ast_skipped": null,
+      "line_diff": {
+        "hunks": [
+          {
+            "old_start": 1,
+            "old_count": 4,
+            "new_start": 1,
+            "new_count": 1,
+            "is_whitespace_only": false
+          },
+          {
+            "old_start": 7,
+            "old_count": 4,
+            "new_start": 4,
+            "new_count": 2,
+            "is_whitespace_only": false
+          }
+        ],
+        "added_lines": 3,
+        "removed_lines": 8,
+        "meaningful_lines": 11,
+        "mechanical_lines": 0
+      },
+      "old_parsed": true,
+      "new_parsed": true,
+      "old_has_errors": false,
+      "new_has_errors": false,
+      "bucket": "HighRisk",
+      "reason_tags": [
+        "alert:empty-error-swallow"
+      ],
+      "symbol_deltas": [
+        {
+          "name": "authenticate",
+          "qualified_name": "authenticate",
+          "kind": "Function",
+          "visibility": "Public",
+          "is_test": false,
+          "change": {
+            "SignatureChanged": {
+              "old_sig": "function authenticate(token: string): boolean",
+              "new_sig": "function authenticate(token: string, strict: boolean): boolean"
+            }
+          },
+          "old_line": 1,
+          "new_line": 1,
+          "old_span": {
+            "start_line": 1,
+            "end_line": 11,
+            "start_byte": 7,
+            "end_byte": 193
+          },
+          "new_span": {
+            "start_line": 1,
+            "end_line": 6,
+            "start_byte": 7,
+            "end_byte": 146
+          },
+          "old_assertions": 0,
+          "new_assertions": 0,
+          "assertion_delta": 0,
+          "old_guards": 1,
+          "new_guards": 0,
+          "guard_delta": -1,
+          "old_error_handlers": 1,
+          "new_error_handlers": 0,
+          "error_handler_delta": -1,
+          "overlaps_error": false
+        }
+      ]
+    },
+    {
+      "path": "tests/auth.test.ts",
+      "old_path": null,
+      "change": "M",
+      "tier": "Test",
+      "lang": "TypeScript",
+      "ast_skipped": null,
+      "line_diff": {
+        "hunks": [
+          {
+            "old_start": 3,
+            "old_count": 1,
+            "new_start": 3,
+            "new_count": 1,
+            "is_whitespace_only": false
+          }
+        ],
+        "added_lines": 1,
+        "removed_lines": 1,
+        "meaningful_lines": 2,
+        "mechanical_lines": 0
+      },
+      "old_parsed": true,
+      "new_parsed": true,
+      "old_has_errors": false,
+      "new_has_errors": false,
+      "bucket": "Tests",
+      "reason_tags": [
+        "tests"
+      ],
+      "symbol_deltas": [
+        {
+          "name": "checks auth",
+          "qualified_name": "checks auth",
+          "kind": "Test",
+          "visibility": "Private",
+          "is_test": true,
+          "change": "BodyChanged",
+          "old_line": 1,
+          "new_line": 1,
+          "old_span": {
+            "start_line": 1,
+            "end_line": 4,
+            "start_byte": 0,
+            "end_byte": 80
+          },
+          "new_span": {
+            "start_line": 1,
+            "end_line": 4,
+            "start_byte": 0,
+            "end_byte": 80
+          },
+          "old_assertions": 2,
+          "new_assertions": 2,
+          "assertion_delta": 0,
+          "old_guards": 0,
+          "new_guards": 0,
+          "guard_delta": 0,
+          "old_error_handlers": 0,
+          "new_error_handlers": 0,
+          "error_handler_delta": 0,
+          "overlaps_error": false
+        }
+      ]
+    }
+  ],
+  "timings": {
+    "ingest_ms": 0.0,
+    "diff_ms": 0.0,
+    "parse_ms": 0.0,
+    "analyze_ms": 0.0,
+    "total_ms": 0.0
+  }
+}
