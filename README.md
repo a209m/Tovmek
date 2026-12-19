@@ -145,14 +145,14 @@ Additional flags: `--repo <PATH>`, `--config <PATH>`, `--no-color`. Respects `NO
 | `s` | Stage hunk (Diff) or file (Queue) |
 | `x` | Discard hunk in worktree (confirmation modal) |
 | `e` | Open `file:line` in `$VISUAL` / `$EDITOR` |
-| `y` | Copy `--format prompt` output to clipboard |
+| `y` | Copy focused file findings + source context to clipboard |
 | `r` | Reload diff |
 | `?` | Toggle help modal |
 | `q` / `Ctrl+C` | Quit |
 
 ## Rules Reference
 
-`tovmek` emits 13 rules: **7 High Alerts** (exit 1 with `--fail-on high`) and **6 Review Signals** (4 Medium, 2 Info). AST rules compare old vs new parse trees and only fire on regressions introduced by the diff.
+`tovmek` emits 14 rules: **7 High Alerts** (exit 1 with `--fail-on high`) and **7 Review Signals** (5 Medium, 2 Info). AST rules compare old vs new parse trees and only fire on regressions introduced by the diff.
 
 ### High Alerts (7)
 
@@ -166,15 +166,16 @@ Additional flags: `--repo <PATH>`, `--config <PATH>`, `--no-color`. Respects `NO
 | `lint-suppression-added` | Tier 1 | New lint/type suppression (`@ts-ignore`, `eslint-disable`, `noqa`, `nolint`, `#[allow(...)]`); downgraded to Medium signal in test code |
 | `prod-stub-added` | Tier 1 | Placeholder/stub added in production code (`not implemented`, `todo!`, etc.) |
 
-### Review Signals (6)
+### Review Signals (7)
 
 | Rule ID | Severity | Tier | What it catches |
 | --- | --- | --- | --- |
 | `public-api-changed` | Medium | Tier 1 | Exported/public symbol signature changed or removed |
 | `error-handling-weakened` | Medium | Tier 1 | Error handler count decreased inside a modified production symbol |
 | `guard-clause-removed` | Medium | Tier 1 | Early-return / guard clause count decreased inside a modified production symbol |
+| `test-assertion-weakened` | Medium | Tier 1 | Test replaced a value assertion with a weaker or tautological check (e.g. `toBeDefined`, `toBeTruthy`, `not.toBeNull`, `assert True`) |
 | `sensitive-surface-touched` | Medium | Tier 0 | Touched migration, CI workflow, dependency manifest, `.env*`, auth/security/permission/rbac/crypto path, or custom `[paths].sensitive` glob |
-| `scope-outlier` | Info | Tier 0 | Isolated production file in a separate top-level directory from the main change cluster |
+| `scope-outlier` | Info | Tier 0 | Isolated production file in a separate top-level or monorepo scope directory (`apps/*`, `packages/*`, `services/*`, etc.) from the main change cluster |
 | `syntax-error` | Info | Tier 1 | New tree-sitter syntax error span (local structural checks skipped for that span) |
 
 ### Inline Suppression

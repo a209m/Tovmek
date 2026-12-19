@@ -809,7 +809,7 @@ fn scan_node_for_stats(
                 {
                     let prop_name = node_text(prop, bytes);
                     if prop_name == "catch" {
-                        if is_empty_promise_catch(node) {
+                        if is_empty_promise_catch(node, bytes) {
                             sem.primitives.push(make_primitive(
                                 PrimitiveKind::EmptyErrorSwallow,
                                 node_span(node),
@@ -819,11 +819,13 @@ fn scan_node_for_stats(
                         } else {
                             stats.error_handler_count += 1;
                         }
-                    } else if matches!(prop_name, "toBeDefined" | "toBeTruthy")
-                        && let Some(obj) = func.child_by_field_name("object")
-                        && normalize_ws(node_text(obj, bytes)).starts_with("expect(")
-                    {
-                        stats.weak_assertion_count += 1;
+                    } else if let Some(obj) = func.child_by_field_name("object") {
+                        let obj_text = normalize_ws(node_text(obj, bytes));
+                        let is_weak_matcher = matches!(prop_name, "toBeDefined" | "toBeTruthy")
+                            || (prop_name == "toBeNull" && obj_text.ends_with(".not"));
+                        if is_weak_matcher && obj_text.starts_with("expect(") {
+                            stats.weak_assertion_count += 1;
+                        }
                     }
                 }
                 if is_assertion_callee(&callee) {
@@ -881,7 +883,7 @@ fn is_assertion_callee(callee: &str) -> bool {
         || callee.starts_with("chai.")
 }
 
-fn is_empty_promise_catch(call: Node<'_>) -> bool {
+fn is_empty_promise_catch(call: Node<'_>, bytes: &[u8]) -> bool {
     let Some(args) = call.child_by_field_name("arguments") else {
         return false;
     };
@@ -897,13 +899,17 @@ fn is_empty_promise_catch(call: Node<'_>) -> bool {
     let Some(body) = cb.child_by_field_name("body") else {
         return false;
     };
-    if body.kind() != "statement_block" {
-        return false;
+    if body.kind() == "statement_block" {
+        let empty = first_non_comment_named_child(body).is_none();
+        let commented = has_comment_inside(body)
+            || has_comment_in_range(cb, body.start_byte(), body.end_byte());
+        return empty && !commented;
     }
-    let empty = first_non_comment_named_child(body).is_none();
-    let commented =
-        has_comment_inside(body) || has_comment_in_range(cb, body.start_byte(), body.end_byte());
-    empty && !commented
+    // `.catch(() => undefined)` / `.catch(() => void 0)`
+    matches!(
+        normalize_ws(node_text(body, bytes)).as_str(),
+        "undefined" | "void 0"
+    )
 }
 
 fn unquote(s: &str) -> &str {

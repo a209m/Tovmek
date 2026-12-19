@@ -1196,4 +1196,63 @@ fn adversarial_fp_and_evasion_regressions() {
             && weakened_paths.contains(&"src/calc.test.ts"),
         "expected test-assertion-weakened for both py & ts, got {weakened_paths:?}"
     );
+
+    // Subtle variants: `.catch(() => undefined)`, Python `assert (True)`, TS `expect(x).not.toBeNull()`.
+    let repo_b2 = init_repo();
+    write_file(
+        repo_b2.path(),
+        "src/u.js",
+        "export function f(p) { return p; }\n",
+    );
+    write_file(
+        repo_b2.path(),
+        "tests/test_p.py",
+        "def test_p():\n    res = 200\n    assert res == 200\n",
+    );
+    write_file(
+        repo_b2.path(),
+        "src/n.test.ts",
+        "it(\"n\", () => {\n  expect(42).toBe(42);\n});\n",
+    );
+    commit_all(repo_b2.path(), "base");
+    write_file(
+        repo_b2.path(),
+        "src/u.js",
+        "export function f(p) { return p.catch(() => undefined); }\n",
+    );
+    write_file(
+        repo_b2.path(),
+        "tests/test_p.py",
+        "def test_p():\n    res = 200\n    assert (True)\n",
+    );
+    write_file(
+        repo_b2.path(),
+        "src/n.test.ts",
+        "it(\"n\", () => {\n  expect(42).not.toBeNull();\n});\n",
+    );
+    let rep_b2 = analyze(repo_b2.path(), &DiffTarget::WorkingTree).expect("b2");
+    assert!(
+        rep_b2
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "empty-error-swallow" && f.path == "src/u.js"),
+        "{:?}",
+        rep_b2.findings
+    );
+    assert!(
+        rep_b2
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "test-assertion-weakened" && f.path == "tests/test_p.py"),
+        "{:?}",
+        rep_b2.findings
+    );
+    assert!(
+        rep_b2
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "test-assertion-weakened" && f.path == "src/n.test.ts"),
+        "{:?}",
+        rep_b2.findings
+    );
 }

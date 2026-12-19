@@ -230,8 +230,14 @@ fn oversized_json_minified_js_and_binary_png_skip_fast() {
     );
     assert_eq!(find("image.png").ast_skipped, Some(SkipReason::Binary));
     assert!(
-        elapsed_ms < 500,
-        "expected <500ms even in debug build, took {elapsed_ms}ms"
+        report.timings.parse_ms < 50.0,
+        "skipped heavy files should not invoke AST parsing, parse_ms={:.2}",
+        report.timings.parse_ms
+    );
+    let max_ms: u128 = if cfg!(windows) { 2_000 } else { 1_000 };
+    assert!(
+        elapsed_ms < max_ms,
+        "expected <{max_ms}ms even in parallel debug build, took {elapsed_ms}ms"
     );
 }
 

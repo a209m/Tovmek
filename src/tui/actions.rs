@@ -87,7 +87,7 @@ pub fn stage_hunk(
         return stage_file(repo_root, path);
     }
     let patch = hunk.to_patch(path, is_new_file, is_deleted_file);
-    run_git_apply(
+    run_git_apply_with_crlf_fallback(
         repo_root,
         &["apply", "--cached", "--unidiff-zero", "-"],
         &patch,
@@ -131,8 +131,52 @@ pub fn discard_hunk(
         return Err("Cannot reverse-patch new/untracked file".to_string());
     }
     let patch = hunk.to_patch(path, is_new_file, is_deleted_file);
-    run_git_apply(repo_root, &["apply", "-R", "--unidiff-zero", "-"], &patch)?;
+    run_git_apply_with_crlf_fallback(repo_root, &["apply", "-R", "--unidiff-zero", "-"], &patch)?;
     Ok(format!("Discarded hunk in {path}"))
+}
+
+fn run_git_apply_with_crlf_fallback(
+    repo_root: &Path,
+    args: &[&str],
+    patch: &str,
+) -> Result<(), String> {
+    match run_git_apply(repo_root, args, patch) {
+        Ok(()) => Ok(()),
+        Err(first_err) => {
+            if !patch.contains("\r\n") {
+                let crlf_patch = to_crlf_hunk_patch(patch);
+                if run_git_apply(repo_root, args, &crlf_patch).is_ok() {
+                    return Ok(());
+                }
+            }
+            Err(first_err)
+        }
+    }
+}
+
+/// Convert only hunk body lines (`+`, `-`, ` `) to CRLF while keeping unified-diff
+/// headers (`---`, `+++`, `@@`) LF so `git apply` matches CRLF files under `core.autocrlf=false`
+/// without converting them to LF.
+fn to_crlf_hunk_patch(patch: &str) -> String {
+    let mut out = String::with_capacity(patch.len() + 32);
+    let mut in_hunk = false;
+    for line in patch.split_inclusive('\n') {
+        let content = line.strip_suffix('\n').unwrap_or(line);
+        if content.starts_with("@@ ") {
+            in_hunk = true;
+            out.push_str(content);
+            out.push('\n');
+        } else if in_hunk && content.starts_with(['+', '-', ' ']) {
+            out.push_str(content);
+            out.push_str("\r\n");
+        } else {
+            out.push_str(content);
+            if line.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+    }
+    out
 }
 
 fn run_git_apply(repo_root: &Path, args: &[&str], patch: &str) -> Result<(), String> {

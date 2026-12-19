@@ -491,8 +491,16 @@ fn is_pass_or_ellipsis(node: Node<'_>) -> bool {
 }
 
 fn is_tautological_py_assert(node: Node<'_>) -> bool {
-    node.named_child(0)
-        .is_some_and(|expr| expr.kind() == "true")
+    let Some(mut expr) = node.named_child(0) else {
+        return false;
+    };
+    while expr.kind() == "parenthesized_expression" {
+        let Some(inner) = expr.named_child(0) else {
+            return false;
+        };
+        expr = inner;
+    }
+    expr.kind() == "true"
 }
 
 fn unquote(s: &str) -> &str {

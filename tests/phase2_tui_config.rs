@@ -763,3 +763,75 @@ fn viewport_highlighter_is_fast_and_unicode_safe_across_languages() {
         }
     }
 }
+
+#[test]
+fn crlf_hunk_stage_and_discard_preserve_crlf_when_autocrlf_false() {
+    // Stage hunk on CRLF file under core.autocrlf=false.
+    let td = tempfile::tempdir().unwrap();
+    let r = td.path();
+    init_repo(r);
+    fs::write(
+        r.join("crlf.ts"),
+        b"export const a = 1;\r\nexport const b = 2;\r\n",
+    )
+    .unwrap();
+    git(r, &["add", "-A"]);
+    git(r, &["commit", "-q", "-m", "base"]);
+    fs::write(
+        r.join("crlf.ts"),
+        b"export const a = 99;\r\nexport const b = 2;\r\n",
+    )
+    .unwrap();
+
+    let bundle = analyze_with_sources(r, &DiffTarget::WorkingTree, &Config::default()).unwrap();
+    let src = bundle.sources.get("crlf.ts").unwrap();
+    let diff = build_file_diff(
+        src.old_bytes.as_deref(),
+        src.new_bytes.as_deref(),
+        &[],
+        false,
+    );
+    assert_eq!(diff.hunks.len(), 1);
+    stage_hunk(r, "crlf.ts", &diff.hunks[0], false, false).expect("stage CRLF hunk");
+    assert_eq!(git(r, &["status", "--short"]).trim(), "M  crlf.ts");
+
+    // Discard hunk on CRLF file under core.autocrlf=false preserves CRLF bytes.
+    let td2 = tempfile::tempdir().unwrap();
+    let r2 = td2.path();
+    init_repo(r2);
+    fs::write(
+        r2.join("crlf.ts"),
+        b"export const a = 1;\r\nexport const b = 2;\r\n",
+    )
+    .unwrap();
+    git(r2, &["add", "-A"]);
+    git(r2, &["commit", "-q", "-m", "base"]);
+    fs::write(
+        r2.join("crlf.ts"),
+        b"export const a = 99;\r\nexport const b = 2;\r\n",
+    )
+    .unwrap();
+
+    let bundle2 = analyze_with_sources(r2, &DiffTarget::WorkingTree, &Config::default()).unwrap();
+    let src2 = bundle2.sources.get("crlf.ts").unwrap();
+    let diff2 = build_file_diff(
+        src2.old_bytes.as_deref(),
+        src2.new_bytes.as_deref(),
+        &[],
+        false,
+    );
+    discard_hunk(
+        r2,
+        &DiffTarget::WorkingTree,
+        "crlf.ts",
+        &diff2.hunks[0],
+        false,
+        false,
+    )
+    .expect("discard CRLF hunk");
+    assert_eq!(git(r2, &["status", "--short"]).trim(), "");
+    assert_eq!(
+        fs::read(r2.join("crlf.ts")).unwrap(),
+        b"export const a = 1;\r\nexport const b = 2;\r\n"
+    );
+}
