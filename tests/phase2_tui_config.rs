@@ -1,0 +1,680 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use std::time::Instant;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use ratatui::style::Style;
+
+use tovmek::classify::FileTier;
+use tovmek::config::{Config, ConfigFailOn, glob_match};
+use tovmek::group::{ReviewBucket, ReviewGroup};
+use tovmek::ingest::DiffTarget;
+use tovmek::line_diff::LineDiffSummary;
+use tovmek::parse::{Lang, parse_bytes};
+use tovmek::report::{FileReport, ReportSummary, ReviewReport, Timings};
+use tovmek::rules::{Finding, FindingKind, Severity};
+use tovmek::tui::actions::{
+    build_editor_command_from, discard_hunk, format_agent_prompt, stage_hunk,
+};
+use tovmek::tui::diff_view::{build_file_diff, highlight_byte_range, style_line};
+use tovmek::tui::state::{ActionRequest, AppState, FilterMode, ListItem, Modal, Pane};
+use tovmek::tui::ui::{display_width, render, truncate_display};
+use tovmek::{AnalysisBundle, FileSource, analyze_with_config, analyze_with_sources};
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn init_repo(dir: &Path) {
+    git(dir, &["init", "-q", "-b", "main"]);
+    git(dir, &["config", "user.email", "test@example.com"]);
+    git(dir, &["config", "user.name", "Test"]);
+    git(dir, &["config", "core.autocrlf", "false"]);
+}
+
+fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
+    let buf = terminal.backend().buffer();
+    let mut out = String::new();
+    for y in 0..buf.area.height {
+        let mut x = 0;
+        while x < buf.area.width {
+            let sym = buf[(x, y)].symbol();
+            out.push_str(sym);
+            let step = display_width(sym).max(1) as u16;
+            x += step;
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn make_multi_group_bundle() -> AnalysisBundle {
+    let files = vec![
+        FileReport {
+            path: "src/billing.rs".to_string(),
+            old_path: None,
+            change: "M",
+            tier: FileTier::Prod,
+            lang: Some(Lang::Rust),
+            ast_skipped: None,
+            line_diff: LineDiffSummary {
+                added_lines: 3,
+                removed_lines: 1,
+                meaningful_lines: 4,
+                mechanical_lines: 0,
+                hunks: Vec::new(),
+            },
+            old_parsed: true,
+            new_parsed: true,
+            old_has_errors: false,
+            new_has_errors: false,
+            bucket: ReviewBucket::HighRisk,
+            reason_tags: vec!["alert:deleted-test-assertions".to_string()],
+            symbol_deltas: Vec::new(),
+        },
+        FileReport {
+            path: "src/service.ts".to_string(),
+            old_path: None,
+            change: "M",
+            tier: FileTier::Prod,
+            lang: Some(Lang::TypeScript),
+            ast_skipped: None,
+            line_diff: LineDiffSummary {
+                added_lines: 2,
+                removed_lines: 1,
+                meaningful_lines: 3,
+                mechanical_lines: 0,
+                hunks: Vec::new(),
+            },
+            old_parsed: true,
+            new_parsed: true,
+            old_has_errors: false,
+            new_has_errors: false,
+            bucket: ReviewBucket::Behavioral,
+            reason_tags: vec!["api-change".to_string()],
+            symbol_deltas: Vec::new(),
+        },
+        FileReport {
+            path: "Cargo.lock".to_string(),
+            old_path: None,
+            change: "M",
+            tier: FileTier::Lockfile,
+            lang: None,
+            ast_skipped: None,
+            line_diff: LineDiffSummary {
+                added_lines: 20,
+                removed_lines: 10,
+                meaningful_lines: 0,
+                mechanical_lines: 30,
+                hunks: Vec::new(),
+            },
+            old_parsed: false,
+            new_parsed: false,
+            old_has_errors: false,
+            new_has_errors: false,
+            bucket: ReviewBucket::MechanicalNoise,
+            reason_tags: vec!["lockfile".to_string()],
+            symbol_deltas: Vec::new(),
+        },
+    ];
+
+    let findings = vec![
+        Finding {
+            rule_id: "deleted-test-assertions",
+            severity: Severity::High,
+            kind: FindingKind::Alert,
+            path: "src/billing.rs".to_string(),
+            line: Some(3),
+            end_line: Some(4),
+            symbol: Some("charge".to_string()),
+            message: "Test dropped assertions (2 -> 0)".to_string(),
+            evidence: Some("2 -> 0 assertions".to_string()),
+            suppression_hint: "tovmek-ignore: deleted-test-assertions".to_string(),
+        },
+        Finding {
+            rule_id: "public-api-changed",
+            severity: Severity::Medium,
+            kind: FindingKind::Signal,
+            path: "src/service.ts".to_string(),
+            line: Some(2),
+            end_line: Some(2),
+            symbol: Some("charge".to_string()),
+            message: "Public signature changed".to_string(),
+            evidence: None,
+            suppression_hint: "tovmek-ignore: public-api-changed".to_string(),
+        },
+    ];
+
+    let groups = vec![
+        ReviewGroup {
+            id: "high-risk".to_string(),
+            title: "High Risk — 1 alert".to_string(),
+            bucket: ReviewBucket::HighRisk,
+            collapsed_by_default: false,
+            reason_tags: vec!["alert:deleted-test-assertions".to_string()],
+            file_paths: vec!["src/billing.rs".to_string()],
+        },
+        ReviewGroup {
+            id: "cluster-1".to_string(),
+            title: "src/service.ts".to_string(),
+            bucket: ReviewBucket::Behavioral,
+            collapsed_by_default: false,
+            reason_tags: vec!["api-change".to_string()],
+            file_paths: vec!["src/service.ts".to_string()],
+        },
+        ReviewGroup {
+            id: "mechanical-noise".to_string(),
+            title: "Mechanical Noise (1 collapsed)".to_string(),
+            bucket: ReviewBucket::MechanicalNoise,
+            collapsed_by_default: true,
+            reason_tags: vec!["lockfile".to_string()],
+            file_paths: vec!["Cargo.lock".to_string()],
+        },
+    ];
+
+    let mut sources = HashMap::new();
+    sources.insert(
+        "src/billing.rs".to_string(),
+        FileSource {
+            old_bytes: Some(
+                "pub fn charge(amount: i64) -> i64 {\n    // old comment\n    assert!(amount > 0);\n    amount\n}\n"
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            new_bytes: Some(
+                "pub fn charge(amount: i64) -> i64 {\n    // 日本語コメント 🚀 テスト\n    let msg = \"課金処理 ✅\";\n    println!(\"{msg}\");\n    amount + 1\n}\n"
+                    .as_bytes()
+                    .to_vec(),
+            ),
+        },
+    );
+    sources.insert(
+        "src/service.ts".to_string(),
+        FileSource {
+            old_bytes: Some(
+                "export function run(a: number): number { return a; }\n"
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            new_bytes: Some(
+                "export function run(a: number, b: number): number { return a + b; }\n"
+                    .as_bytes()
+                    .to_vec(),
+            ),
+        },
+    );
+    sources.insert(
+        "Cargo.lock".to_string(),
+        FileSource {
+            old_bytes: Some("version = 3\n".as_bytes().to_vec()),
+            new_bytes: Some("version = 4\n".as_bytes().to_vec()),
+        },
+    );
+
+    AnalysisBundle {
+        report: ReviewReport {
+            schema_version: 1,
+            target: "worktree".to_string(),
+            summary: ReportSummary {
+                files_total: 3,
+                files_meaningful: 2,
+                files_mechanical: 1,
+                lines_added: 25,
+                lines_removed: 12,
+                meaningful_added: 5,
+                meaningful_removed: 2,
+                alerts_high: 1,
+                signals_medium: 1,
+                signals_info: 0,
+            },
+            groups,
+            findings,
+            files,
+            timings: Timings::default(),
+        },
+        sources,
+    }
+}
+
+#[test]
+fn glob_matcher_supports_star_doublestar_and_question() {
+    assert!(glob_match("vendor/**", "vendor/a.rs"));
+    assert!(glob_match("vendor/**", "vendor/sub/deep/b.go"));
+    assert!(!glob_match("vendor/**", "vendor"));
+    assert!(!glob_match("vendor/**", "src/vendor/a.rs"));
+
+    assert!(glob_match("**/payments/**", "payments/card.rs"));
+    assert!(glob_match("**/payments/**", "src/billing/payments/card.rs"));
+    assert!(!glob_match("**/payments/**", "src/payment/card.rs"));
+
+    assert!(glob_match("src/*.rs", "src/lib.rs"));
+    assert!(!glob_match("src/*.rs", "src/sub/lib.rs"));
+
+    assert!(glob_match("foo?.txt", "foo1.txt"));
+    assert!(!glob_match("foo?.txt", "foo12.txt"));
+    assert!(glob_match("**/*.gen.ts", "a.gen.ts"));
+    assert!(glob_match("**/*.gen.ts", "src/x/a.gen.ts"));
+    assert!(glob_match("billing/**", ".\\billing\\invoice.rs"));
+}
+
+#[test]
+fn config_filters_ignored_paths_disables_rules_and_marks_sensitive() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    init_repo(root);
+
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("vendor")).unwrap();
+    fs::create_dir_all(root.join("billing")).unwrap();
+    fs::create_dir_all(root.join("app/payments")).unwrap();
+
+    fs::write(root.join("src/main.rs"), "pub fn ok() -> i32 { 1 }\n").unwrap();
+    fs::write(root.join("vendor/lib.rs"), "pub fn vendored() {}\n").unwrap();
+    fs::write(root.join("billing/core.rs"), "pub fn bill() {}\n").unwrap();
+    fs::write(root.join("app/payments/pay.rs"), "pub fn pay() {}\n").unwrap();
+    fs::write(
+        root.join(".tovmek.toml"),
+        r#"
+[rules]
+disable = ["lint-suppression-added"]
+fail_on = "medium"
+
+[paths]
+ignore = ["vendor/**"]
+sensitive = ["billing/**", "**/payments/**"]
+"#,
+    )
+    .unwrap();
+
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "base"]);
+
+    fs::write(
+        root.join("vendor/lib.rs"),
+        "#[allow(dead_code)]\npub fn vendored() {}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/main.rs"),
+        "#[allow(dead_code)]\npub fn ok() -> i32 { 2 }\n",
+    )
+    .unwrap();
+    fs::write(root.join("billing/core.rs"), "pub fn bill() -> i32 { 1 }\n").unwrap();
+    fs::write(
+        root.join("app/payments/pay.rs"),
+        "pub fn pay() -> i32 { 1 }\n",
+    )
+    .unwrap();
+
+    let cfg = Config::load(root, None).unwrap();
+    assert_eq!(cfg.rules.fail_on, Some(ConfigFailOn::Medium));
+    let report = analyze_with_config(root, &DiffTarget::WorkingTree, &cfg).unwrap();
+
+    // Ignored vendor file is absent from report.
+    assert!(report.files.iter().all(|f| !f.path.starts_with("vendor/")));
+    // Disabled rule produces no finding.
+    assert!(
+        report
+            .findings
+            .iter()
+            .all(|f| f.rule_id != "lint-suppression-added")
+    );
+    // Custom sensitive globs trigger sensitive-surface-touched.
+    let sensitive_paths: Vec<&str> = report
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "sensitive-surface-touched")
+        .map(|f| f.path.as_str())
+        .collect();
+    assert!(sensitive_paths.contains(&"billing/core.rs"));
+    assert!(sensitive_paths.contains(&"app/payments/pay.rs"));
+
+    // Verify CLI `tovmek check` respects fail_on = "medium" from .tovmek.toml -> exit 1.
+    let exe = env!("CARGO_BIN_EXE_tovmek");
+    let status = Command::new(exe)
+        .args(["check", "--repo"])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert_eq!(status.status.code(), Some(1));
+
+    // Missing explicit config fails cleanly.
+    assert!(Config::load(root, Some(&root.join("missing.toml"))).is_err());
+    // Missing default config returns defaults.
+    let empty_dir = tempfile::tempdir().unwrap();
+    assert_eq!(
+        Config::load(empty_dir.path(), None).unwrap(),
+        Config::default()
+    );
+}
+
+#[test]
+fn tui_renders_at_80x24_and_160x50_with_unicode_and_modals() {
+    // 80x24 narrow layout (stacked panes).
+    let mut state = AppState::new(make_multi_group_bundle(), DiffTarget::WorkingTree);
+    let backend = TestBackend::new(80, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| render(f, &mut state)).unwrap();
+    let txt80 = buffer_text(&terminal);
+    assert!(txt80.contains("tovmek [worktree]"));
+    assert!(txt80.contains("High Risk"));
+    assert!(txt80.contains("Mechanical Noise"));
+    assert!(txt80.contains("deleted-test-assertions"));
+
+    // 160x50 wide layout (2-pane split) with CJK/emoji visible.
+    let backend160 = TestBackend::new(160, 50);
+    let mut term160 = Terminal::new(backend160).unwrap();
+    term160.draw(|f| render(f, &mut state)).unwrap();
+    let txt160 = buffer_text(&term160);
+    assert!(txt160.contains("Reviewed 0/3"));
+    assert!(txt160.contains("日本語コメント"));
+    assert!(txt160.contains("High Risk"));
+
+    // `?` help overlay.
+    state.handle_key(key(KeyCode::Char('?')));
+    assert_eq!(state.modal, Modal::Help);
+    term160.draw(|f| render(f, &mut state)).unwrap();
+    let help_txt = buffer_text(&term160);
+    assert!(help_txt.contains("Keybindings"));
+    assert!(help_txt.contains("Discard hunk"));
+    state.handle_key(key(KeyCode::Esc));
+    assert_eq!(state.modal, Modal::None);
+
+    // `x` confirm discard modal.
+    state.handle_key(key(KeyCode::Char('x')));
+    assert!(matches!(state.modal, Modal::ConfirmDiscard { .. }));
+    term160.draw(|f| render(f, &mut state)).unwrap();
+    let discard_txt = buffer_text(&term160);
+    assert!(discard_txt.contains("Discard hunk in src/billing.rs? [y/N]"));
+    state.handle_key(key(KeyCode::Char('n')));
+    assert_eq!(state.modal, Modal::None);
+
+    // Unicode display truncation never panics or slices mid-char.
+    assert!(display_width(&truncate_display("日本語🚀test", 5)) <= 5);
+    assert_eq!(truncate_display("a🚀b", 2), "a");
+}
+
+#[test]
+fn tui_state_machine_navigation_collapse_filter_jump_and_prompt() {
+    let mut state = AppState::new(make_multi_group_bundle(), DiffTarget::WorkingTree);
+
+    // MechanicalNoise starts collapsed.
+    assert_eq!(state.collapsed_groups.get("mechanical-noise"), Some(&true));
+    assert!(
+        state
+            .items
+            .iter()
+            .all(|it| !matches!(it, ListItem::File { path, .. } if path == "Cargo.lock"))
+    );
+
+    // Navigate to MechanicalNoise group header and expand with Enter.
+    state.handle_key(key(KeyCode::Char('G')));
+    assert!(matches!(
+        state.items.get(state.cursor),
+        Some(ListItem::Group { id, collapsed: true, .. }) if id == "mechanical-noise"
+    ));
+    state.handle_key(key(KeyCode::Enter));
+    assert_eq!(state.collapsed_groups.get("mechanical-noise"), Some(&false));
+    assert!(
+        state
+            .items
+            .iter()
+            .any(|it| matches!(it, ListItem::File { path, .. } if path == "Cargo.lock"))
+    );
+
+    // Jump to first file and toggle reviewed with Space -> auto-advances.
+    state.handle_key(key(KeyCode::Char('g')));
+    state.handle_key(key(KeyCode::Char('j')));
+    assert_eq!(state.selected_file_path(), Some("src/billing.rs"));
+    state.handle_key(key(KeyCode::Char(' ')));
+    assert!(state.reviewed.contains("src/billing.rs"));
+    assert_eq!(state.reviewed_count(), 1);
+    assert_eq!(state.selected_file_path(), Some("src/service.ts"));
+
+    // Filter cycling: All -> FindingsOnly -> UnreviewedOnly -> All.
+    assert_eq!(state.filter, FilterMode::All);
+    state.handle_key(key(KeyCode::Char('f')));
+    assert_eq!(state.filter, FilterMode::FindingsOnly);
+    assert!(
+        state
+            .items
+            .iter()
+            .all(|it| !matches!(it, ListItem::File { path, .. } if path == "Cargo.lock"))
+    );
+    state.handle_key(key(KeyCode::Char('f')));
+    assert_eq!(state.filter, FilterMode::UnreviewedOnly);
+    assert!(
+        state
+            .items
+            .iter()
+            .all(|it| !matches!(it, ListItem::File { path, .. } if path == "src/billing.rs"))
+    );
+    state.handle_key(key(KeyCode::Char('f')));
+    assert_eq!(state.filter, FilterMode::All);
+
+    // n/N jumps across files with findings.
+    state.handle_key(key(KeyCode::Char('n')));
+    let first = state.active_file_path.clone().unwrap();
+    state.handle_key(key(KeyCode::Char('n')));
+    let second = state.active_file_path.clone().unwrap();
+    assert_ne!(first, second);
+    state.handle_key(key(KeyCode::Char('N')));
+    assert_eq!(state.active_file_path.as_deref(), Some(first.as_str()));
+
+    // Tab switches pane.
+    assert_eq!(state.active_pane, Pane::Left);
+    state.handle_key(key(KeyCode::Tab));
+    assert_eq!(state.active_pane, Pane::Right);
+
+    // `y` returns CopyPrompt and formatted prompt includes finding + context.
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('y'))),
+        ActionRequest::CopyPrompt
+    );
+    let prompt = state.build_prompt_for_active().unwrap();
+    assert!(prompt.contains(&first));
+    assert!(prompt.contains("```"));
+
+    // Discard disallowed in Staged mode.
+    let mut staged = AppState::new(make_multi_group_bundle(), DiffTarget::Staged);
+    staged.handle_key(key(KeyCode::Char('x')));
+    assert_eq!(staged.modal, Modal::None);
+    assert!(
+        staged
+            .status_toast
+            .as_deref()
+            .unwrap_or("")
+            .contains("working-tree")
+    );
+
+    // Format direct agent prompt test.
+    let f = &state.report.findings[0];
+    let src = b"l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n";
+    let p = format_agent_prompt("src/billing.rs", &[f], Some(src), Some(3));
+    assert!(p.contains("deleted-test-assertions"));
+    assert!(p.contains(">    3 | l3"));
+}
+
+#[test]
+fn real_git_repo_stage_and_discard_hunks() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    init_repo(root);
+
+    let mut base = String::new();
+    for i in 1..=25 {
+        base.push_str(&format!("line {i}\n"));
+    }
+    fs::write(root.join("file.txt"), &base).unwrap();
+    git(root, &["add", "file.txt"]);
+    git(root, &["commit", "-q", "-m", "init"]);
+
+    // Two well-separated edits -> 2 distinct hunks.
+    let modified = base
+        .replace("line 2\n", "line TWO\n")
+        .replace("line 23\n", "line TWENTY_THREE\n");
+    fs::write(root.join("file.txt"), &modified).unwrap();
+
+    let bundle = analyze_with_sources(root, &DiffTarget::WorkingTree, &Config::default()).unwrap();
+    let src = bundle.sources.get("file.txt").unwrap();
+    let diff = build_file_diff(
+        src.old_bytes.as_deref(),
+        src.new_bytes.as_deref(),
+        &[],
+        false,
+    );
+    assert_eq!(diff.hunks.len(), 2);
+
+    // Stage ONLY hunk 0.
+    stage_hunk(root, "file.txt", &diff.hunks[0], false, false).unwrap();
+    let staged_diff = git(root, &["diff", "--staged"]);
+    assert!(staged_diff.contains("+line TWO"));
+    assert!(!staged_diff.contains("+line TWENTY_THREE"));
+
+    // Discard ONLY hunk 1 in worktree.
+    discard_hunk(
+        root,
+        &DiffTarget::WorkingTree,
+        "file.txt",
+        &diff.hunks[1],
+        false,
+        false,
+    )
+    .unwrap();
+    let after = fs::read_to_string(root.join("file.txt")).unwrap();
+    assert!(after.contains("line TWO\n"));
+    assert!(after.contains("line 23\n"));
+    assert!(!after.contains("line TWENTY_THREE\n"));
+
+    // Discard rejected on Staged / Range.
+    assert!(
+        discard_hunk(
+            root,
+            &DiffTarget::Staged,
+            "file.txt",
+            &diff.hunks[0],
+            false,
+            false
+        )
+        .is_err()
+    );
+    assert!(
+        discard_hunk(
+            root,
+            &DiffTarget::Range("HEAD~1..HEAD".to_string()),
+            "file.txt",
+            &diff.hunks[0],
+            false,
+            false
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn editor_command_builder_detects_known_editors() {
+    let path = Path::new("src/main.rs");
+    let code = build_editor_command_from("code --wait", path, 42);
+    let code_args: Vec<String> = code
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(code_args, vec!["--wait", "--goto", "src/main.rs:42"]);
+
+    let nvim = build_editor_command_from("nvim", path, 10);
+    let nvim_args: Vec<String> = nvim
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(nvim_args, vec!["+10", "src/main.rs"]);
+
+    let fallback = build_editor_command_from("myed", path, 5);
+    let fb_args: Vec<String> = fallback
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(fb_args, vec!["src/main.rs"]);
+}
+
+#[test]
+fn viewport_highlighter_is_fast_and_unicode_safe_across_languages() {
+    let samples: Vec<(Lang, String)> = vec![
+        (
+            Lang::Rust,
+            (0..500)
+                .map(|i| format!("pub fn f_{i}(x: i64) -> i64 {{ let s = \"日本語🚀{i}\"; x + {i} }}\n"))
+                .collect(),
+        ),
+        (
+            Lang::TypeScript,
+            (0..500)
+                .map(|i| format!("export function f_{i}(x: number): number {{ const s = \"🚀{i}\"; return x + {i}; }}\n"))
+                .collect(),
+        ),
+        (
+            Lang::Python,
+            (0..500)
+                .map(|i| format!("def f_{i}(x: int) -> int: return x + {i} # コメント🚀\n"))
+                .collect(),
+        ),
+        (
+            Lang::Go,
+            format!(
+                "package main\n{}",
+                (0..499)
+                    .map(|i| format!("func F{i}(x int) int {{ s := \"🚀{i}\"; _ = s; return x + {i} }}\n"))
+                    .collect::<String>()
+            ),
+        ),
+    ];
+
+    for (lang, src) in samples {
+        let tree = parse_bytes(lang, src.as_bytes()).expect("parse sample");
+        let start_byte = src.len() / 2;
+        let end_byte = (start_byte + 2000).min(src.len());
+
+        let t0 = Instant::now();
+        let spans = highlight_byte_range(lang, &tree, start_byte, end_byte);
+        let elapsed = t0.elapsed();
+
+        assert!(!spans.is_empty(), "expected highlight spans for {lang:?}");
+        assert!(
+            spans
+                .iter()
+                .all(|s| s.start >= start_byte && s.end <= end_byte),
+            "highlight span escaped viewport for {lang:?}"
+        );
+        assert!(
+            elapsed.as_secs_f64() * 1000.0 < 5.0,
+            "viewport highlight too slow for {lang:?}: {:.2}ms",
+            elapsed.as_secs_f64() * 1000.0
+        );
+
+        // Verify style_line handles UTF-8 line with emoji/CJK safely without panic.
+        if let Some(first_line) = src.lines().next() {
+            let styled = style_line(first_line, (0, first_line.len()), &spans, Style::default());
+            let reconstructed: String = styled.iter().map(|s| s.content.as_ref()).collect();
+            assert_eq!(reconstructed, first_line);
+        }
+    }
+}

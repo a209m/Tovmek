@@ -1,4 +1,5 @@
 pub mod classify;
+pub mod config;
 pub mod delta;
 pub mod group;
 pub mod ingest;
@@ -8,13 +9,16 @@ pub mod line_diff;
 pub mod parse;
 pub mod report;
 pub mod rules;
+pub mod tui;
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::Instant;
 
 use rayon::prelude::*;
 
 use crate::classify::{Classification, FileTier, SkipReason, classify};
+use crate::config::Config;
 use crate::delta::compute_diff_deltas;
 use crate::group::{GroupFileInput, ReviewBucket, cluster_files};
 use crate::ingest::{ChangeKind, DiffTarget, IngestError, ingest};
@@ -23,15 +27,57 @@ use crate::line_diff::{LineDiffSummary, diff_lines};
 use crate::parse::{Lang, ParseExtractJob, parallel_parse_extract};
 use crate::report::{FileReport, ReportSummary, ReviewReport, SCHEMA_VERSION, Timings};
 use crate::rules::{
-    Finding, FindingKind, RuleFileInput, Severity, evaluate_file_rules, make_scope_outlier_finding,
-    sort_findings,
+    Finding, FindingKind, RuleFileInput, Severity, evaluate_file_rules_with_sensitive,
+    make_scope_outlier_finding, sort_findings,
 };
 
+/// Raw normalized file bytes retained for the interactive TUI diff viewer and hunk actions.
+#[derive(Debug, Clone, Default)]
+pub struct FileSource {
+    pub old_bytes: Option<Vec<u8>>,
+    pub new_bytes: Option<Vec<u8>>,
+}
+
+/// Combined report + per-file source bytes returned by [`analyze_with_sources`].
+#[derive(Debug, Clone)]
+pub struct AnalysisBundle {
+    pub report: ReviewReport,
+    pub sources: HashMap<String, FileSource>,
+}
+
 pub fn analyze(repo_root: &Path, target: &DiffTarget) -> Result<ReviewReport, IngestError> {
+    analyze_with_config(repo_root, target, &Config::default())
+}
+
+pub fn analyze_with_config(
+    repo_root: &Path,
+    target: &DiffTarget,
+    config: &Config,
+) -> Result<ReviewReport, IngestError> {
+    Ok(run_analysis(repo_root, target, config, false)?.report)
+}
+
+pub fn analyze_with_sources(
+    repo_root: &Path,
+    target: &DiffTarget,
+    config: &Config,
+) -> Result<AnalysisBundle, IngestError> {
+    run_analysis(repo_root, target, config, true)
+}
+
+fn run_analysis(
+    repo_root: &Path,
+    target: &DiffTarget,
+    config: &Config,
+    keep_sources: bool,
+) -> Result<AnalysisBundle, IngestError> {
     let total_start = Instant::now();
 
     let ingest_start = Instant::now();
-    let changed = ingest(repo_root, target)?;
+    let mut changed = ingest(repo_root, target)?;
+    if !config.paths.ignore.is_empty() {
+        changed.retain(|f| !config.is_ignored_path(&f.path));
+    }
     let ingest_ms = ingest_start.elapsed().as_secs_f64() * 1000.0;
 
     let diff_start = Instant::now();
@@ -124,7 +170,11 @@ pub fn analyze(repo_root: &Path, target: &DiffTarget) -> Result<ReviewReport, In
                 delta: &deltas[i],
                 new_parsed: p.new_parsed,
             };
-            evaluate_file_rules(&input)
+            let mut findings = evaluate_file_rules_with_sensitive(&input, &config.paths.sensitive);
+            if !config.rules.disable.is_empty() {
+                findings.retain(|f| !config.is_rule_disabled(f.rule_id));
+            }
+            findings
         })
         .collect();
 
@@ -145,8 +195,10 @@ pub fn analyze(repo_root: &Path, target: &DiffTarget) -> Result<ReviewReport, In
     let grouping = cluster_files(&group_inputs);
 
     let mut findings: Vec<Finding> = per_file_findings.into_iter().flatten().collect();
-    for (path, top_dir, main_dir) in grouping.outliers {
-        findings.push(make_scope_outlier_finding(&path, &top_dir, &main_dir));
+    if !config.is_rule_disabled("scope-outlier") {
+        for (path, top_dir, main_dir) in grouping.outliers {
+            findings.push(make_scope_outlier_finding(&path, &top_dir, &main_dir));
+        }
     }
     sort_findings(&mut findings);
 
@@ -198,23 +250,43 @@ pub fn analyze(repo_root: &Path, target: &DiffTarget) -> Result<ReviewReport, In
         }
     }
 
+    let sources = if keep_sources {
+        changed
+            .into_iter()
+            .map(|c| {
+                (
+                    c.path,
+                    FileSource {
+                        old_bytes: c.old_bytes,
+                        new_bytes: c.new_bytes,
+                    },
+                )
+            })
+            .collect()
+    } else {
+        HashMap::new()
+    };
+
     let analyze_ms = analyze_start.elapsed().as_secs_f64() * 1000.0;
     let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
 
-    Ok(ReviewReport {
-        schema_version: SCHEMA_VERSION,
-        target: target_label(target),
-        summary,
-        groups: grouping.groups,
-        findings,
-        files,
-        timings: Timings {
-            ingest_ms,
-            diff_ms,
-            parse_ms,
-            analyze_ms,
-            total_ms,
+    Ok(AnalysisBundle {
+        report: ReviewReport {
+            schema_version: SCHEMA_VERSION,
+            target: target_label(target),
+            summary,
+            groups: grouping.groups,
+            findings,
+            files,
+            timings: Timings {
+                ingest_ms,
+                diff_ms,
+                parse_ms,
+                analyze_ms,
+                total_ms,
+            },
         },
+        sources,
     })
 }
 

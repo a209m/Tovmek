@@ -96,6 +96,13 @@ pub fn is_sensitive_path(path: &str, tier: FileTier) -> Option<&'static str> {
 }
 
 pub fn evaluate_file_rules(input: &RuleFileInput<'_>) -> Vec<Finding> {
+    evaluate_file_rules_with_sensitive(input, &[])
+}
+
+pub fn evaluate_file_rules_with_sensitive(
+    input: &RuleFileInput<'_>,
+    extra_sensitive_globs: &[String],
+) -> Vec<Finding> {
     let mut findings = Vec::new();
     let raw_ignores = if !input.new_parsed {
         input.new_bytes.map(extract_raw_ignores).unwrap_or_default()
@@ -176,6 +183,9 @@ pub fn evaluate_file_rules(input: &RuleFileInput<'_>) -> Vec<Finding> {
     }
 
     // Rule 11: sensitive-surface-touched (Tier 0).
+    let custom_sensitive = extra_sensitive_globs
+        .iter()
+        .find(|pat| crate::config::glob_match(pat, input.path));
     if let Some(reason) = is_sensitive_path(input.path, input.tier) {
         push_if_allowed(
             &mut findings,
@@ -188,6 +198,21 @@ pub fn evaluate_file_rules(input: &RuleFileInput<'_>) -> Vec<Finding> {
                 None,
                 None,
                 format!("Sensitive surface touched ({reason})"),
+                None,
+            ),
+        );
+    } else if let Some(pat) = custom_sensitive {
+        push_if_allowed(
+            &mut findings,
+            make_finding(
+                "sensitive-surface-touched",
+                Severity::Medium,
+                FindingKind::Signal,
+                input.path,
+                None,
+                None,
+                None,
+                format!("Sensitive surface touched (config:{pat})"),
                 None,
             ),
         );

@@ -5,9 +5,11 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
-use tovmek::analyze;
+use tovmek::analyze_with_config;
+use tovmek::config::{Config, ConfigFailOn};
 use tovmek::ingest::{DiffTarget, resolve_repo_root};
 use tovmek::report::{render_json, render_markdown, render_prompt, render_text};
+use tovmek::tui::run_tui;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum OutputFormat {
@@ -22,6 +24,16 @@ enum FailOn {
     None,
     High,
     Medium,
+}
+
+impl From<ConfigFailOn> for FailOn {
+    fn from(value: ConfigFailOn) -> Self {
+        match value {
+            ConfigFailOn::None => Self::None,
+            ConfigFailOn::High => Self::High,
+            ConfigFailOn::Medium => Self::Medium,
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -53,6 +65,14 @@ struct CommonArgs {
     /// Path inside the target git repository (defaults to current directory)
     #[arg(long, value_name = "PATH")]
     repo: Option<PathBuf>,
+
+    /// Path to .tovmek.toml config file (defaults to <repo_root>/.tovmek.toml)
+    #[arg(long, value_name = "PATH")]
+    config: Option<PathBuf>,
+
+    /// Launch interactive TUI reviewer
+    #[arg(short = 'i', long)]
+    interactive: bool,
 }
 
 #[derive(Debug, Parser)]
@@ -73,15 +93,17 @@ struct Cli {
 enum Commands {
     /// CI gate alias defaulting to --fail-on high
     Check(CommonArgs),
+    /// Launch interactive TUI diff reviewer
+    Tui(CommonArgs),
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let (args, default_fail_on) = match cli.command {
-        Some(Commands::Check(check_args)) => (check_args, FailOn::High),
-        None => (cli.args, FailOn::None),
+    let (args, is_check, force_tui) = match cli.command {
+        Some(Commands::Check(check_args)) => (check_args, true, false),
+        Some(Commands::Tui(tui_args)) => (tui_args, false, true),
+        None => (cli.args, false, false),
     };
-    let fail_on = args.fail_on.unwrap_or(default_fail_on);
 
     let start_dir = match args.repo {
         Some(dir) => dir,
@@ -101,6 +123,26 @@ fn main() -> ExitCode {
         }
     };
 
+    let config = match Config::load(&repo_root, args.config.as_deref()) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let fail_on = args.fail_on.unwrap_or_else(|| {
+        if is_check {
+            config
+                .rules
+                .fail_on
+                .map(FailOn::from)
+                .unwrap_or(FailOn::High)
+        } else {
+            FailOn::None
+        }
+    });
+
     let target = if args.staged {
         DiffTarget::Staged
     } else if let Some(range) = args.range {
@@ -109,7 +151,17 @@ fn main() -> ExitCode {
         DiffTarget::WorkingTree
     };
 
-    let report = match analyze(&repo_root, &target) {
+    if force_tui || args.interactive {
+        return match run_tui(&repo_root, &target, &config) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::from(2)
+            }
+        };
+    }
+
+    let report = match analyze_with_config(&repo_root, &target, &config) {
         Ok(rep) => rep,
         Err(e) => {
             eprintln!("error: {e}");
