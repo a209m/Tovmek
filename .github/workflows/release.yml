@@ -1,0 +1,148 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            archive: tar.gz
+            run_tests: true
+            musl: true
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
+            run_tests: true
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            run_tests: true
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            archive: tar.gz
+            run_tests: false
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            run_tests: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install musl-tools
+        if: matrix.musl
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Run tests
+        if: matrix.run_tests
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: cargo test --target ${{ matrix.target }} --locked
+
+      - name: Build release binary
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: cargo build --release --target ${{ matrix.target }} --locked
+
+      - name: Resolve version tag (Unix)
+        if: runner.os != 'Windows'
+        id: tag_unix
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            ver=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)
+            echo "tag=v${ver}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Resolve version tag (Windows)
+        if: runner.os == 'Windows'
+        id: tag_win
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like "refs/tags/v*") {
+            "tag=$env:GITHUB_REF_NAME" >> $env:GITHUB_OUTPUT
+          } else {
+            $ver = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+            "tag=v$ver" >> $env:GITHUB_OUTPUT
+          }
+
+      - name: Package archive (Unix)
+        if: runner.os != 'Windows'
+        env:
+          TAG: ${{ steps.tag_unix.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir -p dist/pkg
+          cp "target/${TARGET}/release/tovmek" dist/pkg/
+          cp LICENSE-MIT LICENSE-APACHE README.md dist/pkg/
+          tar -C dist/pkg -czf "dist/tovmek-${TAG}-${TARGET}.tar.gz" tovmek LICENSE-MIT LICENSE-APACHE README.md
+          rm -rf dist/pkg
+
+      - name: Package archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TAG: ${{ steps.tag_win.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/pkg | Out-Null
+          Copy-Item "target/$env:TARGET/release/tovmek.exe" dist/pkg/
+          Copy-Item LICENSE-MIT, LICENSE-APACHE, README.md dist/pkg/
+          Compress-Archive -Path dist/pkg/* -DestinationPath "dist/tovmek-$env:TAG-$env:TARGET.zip" -Force
+          Remove-Item -Recurse -Force dist/pkg
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/tovmek-*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum tovmek-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload checksums artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sha256sums
+          path: dist/SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/tovmek-*
+            dist/SHA256SUMS.txt

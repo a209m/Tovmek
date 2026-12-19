@@ -1,0 +1,216 @@
+# tovmek
+
+Fast, zero-LLM, deterministic local CLI and TUI that groups large (especially AI-generated) git diffs by risk and catches diff-delta regressions linters miss.
+
+Runs locally against `git`. No API keys, no network calls, no AST indexing daemon.
+
+## Output
+
+Captured from `target/release/tovmek.exe --repo <demo> --timings --no-color` on a 5-file TypeScript diff (Windows 11, warm cache):
+
+```text
+tovmek [worktree] 5 files (+19 -14, meaningful 3 / mechanical 2) | 5 alerts, 5 medium, 0 info
+
+High-Risk Alerts
+  HIGH [lint-suppression-added] src/auth/session.ts:1 — Lint or type suppression added
+       // @ts-ignore
+  HIGH [empty-error-swallow] src/auth/session.ts:5 — Empty error swallow introduced in production code
+       empty catch clause
+  HIGH [prod-stub-added] src/auth/session.ts:10 — Production stub/placeholder added
+       throw new Error("not implemented");
+  HIGH [deleted-test-assertions] tests/session.test.ts:4 — Test `rejects empty token` dropped all assertions (1 -> 0)
+       1 -> 0 assertions
+  HIGH [skipped-test-added] tests/session.test.ts:8 — Skipped test added
+       test.skip
+
+Review Signals
+  MED  [sensitive-surface-touched] src/auth/config.ts — Sensitive surface touched (auth)
+  MED  [sensitive-surface-touched] src/auth/session.ts — Sensitive surface touched (auth)
+  MED  [error-handling-weakened] src/auth/session.ts:2 — Error handling weakened in `verifySession` (1 -> 0)
+       1 -> 0 error handlers
+  MED  [guard-clause-removed] src/auth/session.ts:2 — Guard clause removed in `verifySession` (1 -> 0)
+       1 -> 0 guard clauses
+  MED  [public-api-changed] src/auth/session.ts:2 — Public signature changed for `verifySession`
+       async function verifySession(token: string): Promise<boolean> -> async function verifySession(token: string, strict = true): Promise<boolean>
+
+Review Queue
+  • High Risk — 5 alerts
+      src/auth/session.ts
+      tests/session.test.ts
+  • src/auth/config.ts
+      src/auth/config.ts
+  · Mechanical Noise (2 collapsed) [docs, lockfile]
+timings: ingest_ms=72.20 diff_ms=0.46 parse_ms=1.21 analyze_ms=0.46 total_ms=74.33
+```
+
+`ingest_ms` is the `git` subprocess spawn on Windows; diff + tree-sitter parse + delta analysis finished in **2.13 ms**.
+
+## Verified Benchmarks & Precision
+
+Measured locally on Windows (`cargo build --release`, stripped `opt-level = "z"` + fat LTO):
+
+| Metric | Measured Value |
+| --- | --- |
+| Release binary size | ~5.7 MB (TS/TSX/JS, Python, Go, Rust grammars + `ratatui` TUI) |
+| 50-file / 5,000-LOC mixed diff | ~198 ms total (~31 ms parse, ~17 ms analysis) |
+| Peak RSS | ~21 MB |
+| Real-world precision audit | **100% precision (7 TP, 0 FP)** across 96 real commits (`ripgrep`, `zod`, `fastapi`, `cobra`) |
+
+Perf and binary-size budgets are enforced in CI via `cargo run --release --example bench_spike -- --check-budgets`.
+
+## Why `tovmek`?
+
+| Tool | Strength | What it misses |
+| --- | --- | --- |
+| `git diff` / `delta` | Accurate line rendering | No risk grouping, no noise collapsing, treats lockfiles and deleted assertions alike |
+| `lazygit` | Fast git staging/rebasing UI | Flat file list; does not parse AST deltas or flag weakened error handling |
+| `eslint` / `ruff` / `clippy` | Deep single-snapshot static analysis | Do not compare before/after: miss dropped assertions, removed guard clauses, weakened error handlers |
+| Cloud AI PR reviewers | Narrative summaries | Slow, nondeterministic, billed per token, leak diffs off-machine |
+
+## Install
+
+### Pre-built binaries (GitHub Releases)
+
+Download the archive for your platform from [GitHub Releases](https://github.com/a209m/tovmek/releases) (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`), verify against `SHA256SUMS.txt`, and place `tovmek` on your `PATH`.
+
+### Cargo / cargo-binstall
+
+```sh
+cargo install --path .
+# Once published:
+cargo binstall tovmek
+```
+
+### Homebrew (macOS / Linux)
+
+Formula template: [`packaging/homebrew/tovmek.rb.tmpl`](packaging/homebrew/tovmek.rb.tmpl).
+
+```sh
+brew install a209m/tap/tovmek
+```
+
+### Scoop (Windows)
+
+Manifest template: [`packaging/scoop/tovmek.json.tmpl`](packaging/scoop/tovmek.json.tmpl).
+
+```powershell
+scoop bucket add tovmek https://github.com/a209m/scoop-tovmek
+scoop install tovmek
+```
+
+### pre-commit hook
+
+Add to `.pre-commit-config.yaml` (requires `tovmek` on `PATH`):
+
+```yaml
+repos:
+  - repo: https://github.com/a209m/tovmek
+    rev: v0.1.0
+    hooks:
+      - id: tovmek-check
+```
+
+Hook definition runs `tovmek check --staged --fail-on high`.
+
+## Usage
+
+```sh
+tovmek                          # analyze working tree vs HEAD
+tovmek --staged                 # analyze staged changes (index vs HEAD)
+tovmek main..HEAD               # analyze revision range
+tovmek check --fail-on high     # CI/hook gate (exit 1 on high alerts, 2 on errors)
+tovmek check --fail-on medium   # stricter gate (high alerts or medium signals)
+tovmek --format json            # machine-readable JSON (schema_version: 1)
+tovmek --format md              # Markdown summary for PR descriptions
+tovmek --format prompt          # compact fix-list ready to paste back into an AI agent
+tovmek --timings                # print per-stage timings
+tovmek tui                      # launch interactive TUI reviewer (also: tovmek -i)
+```
+
+Additional flags: `--repo <PATH>`, `--config <PATH>`, `--no-color`. Respects `NO_COLOR`.
+
+### TUI Keybindings
+
+| Key | Action |
+| --- | --- |
+| `j` / `k` (or arrows) | Move cursor / scroll diff |
+| `Tab` (or `h` / `l`) | Switch Queue / Diff pane |
+| `n` / `N` | Next / previous finding across files |
+| `]` / `[` | Next / previous hunk |
+| `Enter` / `c` | Expand or collapse group (`Enter` opens diff) |
+| `Space` | Toggle reviewed and advance |
+| `f` | Cycle filter: All / Findings / Unreviewed |
+| `s` | Stage hunk (Diff) or file (Queue) |
+| `x` | Discard hunk in worktree (confirmation modal) |
+| `e` | Open `file:line` in `$VISUAL` / `$EDITOR` |
+| `y` | Copy `--format prompt` output to clipboard |
+| `r` | Reload diff |
+| `?` | Toggle help modal |
+| `q` / `Ctrl+C` | Quit |
+
+## Rules Reference
+
+`tovmek` emits 13 rules: **7 High Alerts** (exit 1 with `--fail-on high`) and **6 Review Signals** (4 Medium, 2 Info). AST rules compare old vs new parse trees and only fire on regressions introduced by the diff.
+
+### High Alerts (7)
+
+| Rule ID | Tier | What it catches |
+| --- | --- | --- |
+| `merge-conflict-marker` | Tier 0 | Added `<<<<<<<`, `>>>>>>>`, or paired `=======` conflict markers |
+| `verified-secret` | Tier 0 | High-confidence token/key patterns added outside test files (redacted in output) |
+| `deleted-test-assertions` | Tier 1 | Test case lost assertions or was removed with assertions present |
+| `skipped-test-added` | Tier 1 | Newly introduced skipped/ignored test directive (e.g. `test.skip`, `@pytest.mark.skip`, `t.Skip`, `#[ignore]`) |
+| `empty-error-swallow` | Tier 1 | Empty `catch`/`except`/error handler added in production code |
+| `lint-suppression-added` | Tier 1 | New lint/type suppression (`@ts-ignore`, `eslint-disable`, `noqa`, `nolint`, `#[allow(...)]`); downgraded to Medium signal in test code |
+| `prod-stub-added` | Tier 1 | Placeholder/stub added in production code (`not implemented`, `todo!`, etc.) |
+
+### Review Signals (6)
+
+| Rule ID | Severity | Tier | What it catches |
+| --- | --- | --- | --- |
+| `public-api-changed` | Medium | Tier 1 | Exported/public symbol signature changed or removed |
+| `error-handling-weakened` | Medium | Tier 1 | Error handler count decreased inside a modified production symbol |
+| `guard-clause-removed` | Medium | Tier 1 | Early-return / guard clause count decreased inside a modified production symbol |
+| `sensitive-surface-touched` | Medium | Tier 0 | Touched migration, CI workflow, dependency manifest, `.env*`, auth/security/permission/rbac/crypto path, or custom `[paths].sensitive` glob |
+| `scope-outlier` | Info | Tier 0 | Isolated production file in a separate top-level directory from the main change cluster |
+| `syntax-error` | Info | Tier 1 | New tree-sitter syntax error span (local structural checks skipped for that span) |
+
+### Inline Suppression
+
+Suppress a finding on the same line or the immediately preceding line (or line 1 for file-level findings):
+
+```ts
+// tovmek-ignore: empty-error-swallow
+try { cleanup(); } catch {}
+```
+
+Use `tovmek-ignore: *` to suppress all rules on that target line.
+
+### Configuration (`.tovmek.toml`)
+
+Loaded from `<repo_root>/.tovmek.toml` by default, or via `--config <PATH>`.
+
+```toml
+[rules]
+disable = ["scope-outlier", "public-api-changed"]
+fail_on = "high" # "none" | "high" | "medium"
+
+[paths]
+ignore = ["vendor/**", "generated/**/*.pb.go"]
+sensitive = ["payments/**", "infra/terraform/**"]
+```
+
+## Supported Languages
+
+- **Tier 0 (universal — all files):** conflict markers, secret scanning, sensitive path detection, and mechanical noise collapsing (lockfiles, generated files, docs, binaries, submodules, symlinks).
+- **Tier 1 (tree-sitter AST delta + risk primitives):**
+  - TypeScript / TSX / JavaScript: `.ts`, `.mts`, `.cts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`
+  - Python: `.py`, `.pyi`
+  - Go: `.go`
+  - Rust: `.rs`
+
+Files that are oversized, minified, binary, generated, lockfiles, or unsupported skip AST parsing and still appear in the diff summary.
+
+## License
+
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

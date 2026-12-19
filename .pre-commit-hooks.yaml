@@ -1,0 +1,7 @@
+- id: tovmek-check
+  name: tovmek structural diff check
+  description: Run tovmek against staged changes and fail on high-severity alerts
+  entry: tovmek check --staged --fail-on high
+  language: system
+  pass_filenames: false
+  always_run: true

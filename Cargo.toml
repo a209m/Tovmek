@@ -4,7 +4,20 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Fast, zero-LLM, deterministic structural diff analyzer"
+repository = "https://github.com/a209m/tovmek"
+homepage = "https://github.com/a209m/tovmek"
+readme = "README.md"
+keywords = ["git", "diff", "code-review", "tree-sitter", "tui"]
+categories = ["command-line-utilities", "development-tools"]
 rust-version = "1.90"
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }.{ archive-format }"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
 
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"] }
