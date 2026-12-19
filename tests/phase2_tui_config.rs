@@ -22,7 +22,7 @@ use tovmek::tui::actions::{
 };
 use tovmek::tui::diff_view::{build_file_diff, highlight_byte_range, style_line};
 use tovmek::tui::state::{ActionRequest, AppState, FilterMode, ListItem, Modal, Pane};
-use tovmek::tui::ui::{display_width, render, truncate_display};
+use tovmek::tui::ui::{display_width, render, truncate_display, truncate_left_display};
 use tovmek::{AnalysisBundle, FileSource, analyze_with_config, analyze_with_sources};
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -834,4 +834,130 @@ fn crlf_hunk_stage_and_discard_preserve_crlf_when_autocrlf_false() {
         fs::read(r2.join("crlf.ts")).unwrap(),
         b"export const a = 1;\r\nexport const b = 2;\r\n"
     );
+}
+
+#[test]
+fn tui_wraps_long_diff_lines_dedups_group_counts_and_keeps_filenames_visible() {
+    assert_eq!(truncate_left_display("abc", 3), "abc");
+    assert_eq!(truncate_left_display("a/b/c/file.tsx", 10), "…/file.tsx");
+    assert_eq!(truncate_left_display("a/b/c/file.tsx", 0), "");
+    assert_eq!(truncate_left_display("a/b/c/file.tsx", 1), "…");
+    let left_uni = truncate_left_display("日本語🚀test", 6);
+    assert!(display_width(&left_uni) <= 6);
+    assert!(left_uni.ends_with("test"));
+
+    let p1 = "frontend/app/doctology_admin/components/AlphaModal.tsx";
+    let p2 = "frontend/app/doctology_admin/components/BetaTable.tsx";
+    let p3 = "frontend/app/doctology_admin/components/very/deeply/nested/GammaDrawer.tsx";
+    let long_start = "export const message = \"START_MARKER_";
+    let long_end = "END_MARKER_TAIL\";";
+    let long_line = format!("{long_start}{}{long_end}\n", "x".repeat(120));
+    let long_finding_msg = format!(
+        "Public signature expanded with extra optional parameter {}",
+        "detail ".repeat(18)
+    );
+
+    let make_file = |path: &str| FileReport {
+        path: path.to_string(),
+        old_path: None,
+        change: "M",
+        tier: FileTier::Prod,
+        lang: Some(Lang::Tsx),
+        ast_skipped: None,
+        line_diff: LineDiffSummary {
+            added_lines: 1,
+            removed_lines: 1,
+            meaningful_lines: 2,
+            mechanical_lines: 0,
+            hunks: Vec::new(),
+        },
+        old_parsed: true,
+        new_parsed: true,
+        old_has_errors: false,
+        new_has_errors: false,
+        bucket: ReviewBucket::Behavioral,
+        reason_tags: vec!["api-change".to_string()],
+        symbol_deltas: Vec::new(),
+    };
+
+    let mut sources = HashMap::new();
+    sources.insert(
+        p1.to_string(),
+        FileSource {
+            old_bytes: Some(b"export const message = \"old\";\n".to_vec()),
+            new_bytes: Some(long_line.as_bytes().to_vec()),
+        },
+    );
+    for p in [p2, p3] {
+        sources.insert(
+            p.to_string(),
+            FileSource {
+                old_bytes: Some(b"export const a = 1;\n".to_vec()),
+                new_bytes: Some(b"export const a = 2;\n".to_vec()),
+            },
+        );
+    }
+
+    let bundle = AnalysisBundle {
+        report: ReviewReport {
+            schema_version: 1,
+            target: "HEAD~5..HEAD".to_string(),
+            summary: ReportSummary {
+                files_total: 3,
+                files_meaningful: 3,
+                files_mechanical: 0,
+                lines_added: 3,
+                lines_removed: 3,
+                meaningful_added: 3,
+                meaningful_removed: 3,
+                alerts_high: 0,
+                signals_medium: 1,
+                signals_info: 0,
+            },
+            groups: vec![ReviewGroup {
+                id: "cluster-1".to_string(),
+                title: "frontend/app/doctology_admin (3 files)".to_string(),
+                bucket: ReviewBucket::Behavioral,
+                collapsed_by_default: false,
+                reason_tags: vec!["same-dir".to_string()],
+                file_paths: vec![p1.to_string(), p2.to_string(), p3.to_string()],
+            }],
+            findings: vec![Finding {
+                rule_id: "public-api-changed",
+                severity: Severity::Medium,
+                kind: FindingKind::Signal,
+                path: p1.to_string(),
+                line: Some(1),
+                end_line: Some(1),
+                symbol: Some("message".to_string()),
+                message: long_finding_msg,
+                evidence: None,
+                suppression_hint: "tovmek-ignore: public-api-changed".to_string(),
+            }],
+            files: vec![make_file(p1), make_file(p2), make_file(p3)],
+            timings: Timings::default(),
+        },
+        sources,
+    };
+
+    let mut state = AppState::new(bundle, DiffTarget::Range("HEAD~5..HEAD".to_string()));
+    let mut term110 = Terminal::new(TestBackend::new(110, 30)).unwrap();
+    term110.draw(|f| render(f, &mut state)).unwrap();
+    let txt110 = buffer_text(&term110);
+
+    assert!(
+        txt110.contains("frontend/app/doctology_admin [3]"),
+        "{txt110}"
+    );
+    assert!(!txt110.contains("(3 files) [3]"), "{txt110}");
+    assert!(txt110.contains("AlphaModal.tsx"), "{txt110}");
+    assert!(txt110.contains("BetaTable.tsx"), "{txt110}");
+    assert!(txt110.contains("GammaDrawer.tsx"), "{txt110}");
+    assert!(txt110.contains("START_MARKER_"), "{txt110}");
+    assert!(txt110.contains("END_MARKER_TAIL"), "{txt110}");
+    assert!(txt110.contains("↳"), "{txt110}");
+
+    // Narrow pane must not panic.
+    let mut term50 = Terminal::new(TestBackend::new(50, 20)).unwrap();
+    term50.draw(|f| render(f, &mut state)).unwrap();
 }

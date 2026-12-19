@@ -117,95 +117,125 @@ fn render_left_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     }
 
     let max_width = inner.width as usize;
-    let lines: Vec<Line<'static>> = state
+    let mut active_group_dir: Option<String> = state.items
+        [..=state.list_scroll.min(state.items.len() - 1)]
+        .iter()
+        .rev()
+        .find_map(|it| match it {
+            ListItem::Group { title, .. } => Some(strip_group_count_suffix(title).to_string()),
+            ListItem::File { .. } => None,
+        });
+
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(visible_height);
+    for (idx, item) in state
         .items
         .iter()
         .enumerate()
         .skip(state.list_scroll)
         .take(visible_height)
-        .map(|(idx, item)| {
-            let selected = idx == state.cursor;
-            let base_bg = if selected {
-                if state.active_pane == Pane::Left {
-                    Style::default().bg(Color::Blue).fg(Color::White)
-                } else {
-                    Style::default().bg(Color::DarkGray).fg(Color::White)
-                }
+    {
+        let selected = idx == state.cursor;
+        let base_bg = if selected {
+            if state.active_pane == Pane::Left {
+                Style::default().bg(Color::Blue).fg(Color::White)
             } else {
-                Style::default()
-            };
-
-            match item {
-                ListItem::Group {
-                    title,
-                    bucket,
-                    collapsed,
-                    file_count,
-                    ..
-                } => {
-                    let caret = if *collapsed { "▸" } else { "▾" };
-                    let color = match bucket {
-                        ReviewBucket::HighRisk => Color::Red,
-                        ReviewBucket::Behavioral => Color::Yellow,
-                        ReviewBucket::ApiAndConfig => Color::Cyan,
-                        ReviewBucket::Tests => Color::Green,
-                        ReviewBucket::MechanicalNoise => Color::DarkGray,
-                    };
-                    let raw = format!("{caret} {title} [{file_count}]");
-                    let clipped = truncate_display(&raw, max_width);
-                    Line::from(Span::styled(
-                        clipped,
-                        base_bg
-                            .fg(if selected { Color::White } else { color })
-                            .add_modifier(Modifier::BOLD),
-                    ))
-                }
-                ListItem::File {
-                    path,
-                    change,
-                    reviewed,
-                    alerts_high,
-                    signals_other,
-                } => {
-                    let check = if *reviewed { "[x]" } else { "[ ]" };
-                    let mut badges = String::new();
-                    if *alerts_high > 0 {
-                        badges.push_str(&format!(" !{alerts_high}"));
-                    }
-                    if *signals_other > 0 {
-                        badges.push_str(&format!(" ~{signals_other}"));
-                    }
-                    let prefix = format!("  {check} {change} ");
-                    let budget = max_width
-                        .saturating_sub(display_width(&prefix))
-                        .saturating_sub(display_width(&badges));
-                    let name = truncate_display(path, budget);
-
-                    let check_style = if *reviewed && !selected {
-                        base_bg.fg(Color::Green)
-                    } else {
-                        base_bg
-                    };
-                    let badge_color = if *alerts_high > 0 {
-                        Color::Red
-                    } else {
-                        Color::Yellow
-                    };
-                    let mut spans = vec![
-                        Span::styled(prefix, check_style),
-                        Span::styled(name, base_bg),
-                    ];
-                    if !badges.is_empty() {
-                        spans.push(Span::styled(
-                            badges,
-                            base_bg.fg(if selected { Color::White } else { badge_color }),
-                        ));
-                    }
-                    Line::from(spans)
-                }
+                Style::default().bg(Color::DarkGray).fg(Color::White)
             }
-        })
-        .collect();
+        } else {
+            Style::default()
+        };
+
+        let line = match item {
+            ListItem::Group {
+                title,
+                bucket,
+                collapsed,
+                file_count,
+                ..
+            } => {
+                let caret = if *collapsed { "▸" } else { "▾" };
+                let color = match bucket {
+                    ReviewBucket::HighRisk => Color::Red,
+                    ReviewBucket::Behavioral => Color::Yellow,
+                    ReviewBucket::ApiAndConfig => Color::Cyan,
+                    ReviewBucket::Tests => Color::Green,
+                    ReviewBucket::MechanicalNoise => Color::DarkGray,
+                };
+                let clean = strip_group_count_suffix(title);
+                active_group_dir = Some(clean.to_string());
+                let prefix = format!("{caret} ");
+                let suffix = format!(" [{file_count}]");
+                let title_budget = max_width
+                    .saturating_sub(display_width(&prefix))
+                    .saturating_sub(display_width(&suffix));
+                let header = if title_budget == 0 {
+                    truncate_display(&format!("{prefix}{clean}{suffix}"), max_width)
+                } else {
+                    let clipped_title = if clean.contains('/') {
+                        truncate_left_display(clean, title_budget)
+                    } else {
+                        truncate_display(clean, title_budget)
+                    };
+                    format!("{prefix}{clipped_title}{suffix}")
+                };
+                Line::from(Span::styled(
+                    header,
+                    base_bg
+                        .fg(if selected { Color::White } else { color })
+                        .add_modifier(Modifier::BOLD),
+                ))
+            }
+            ListItem::File {
+                path,
+                change,
+                reviewed,
+                alerts_high,
+                signals_other,
+            } => {
+                let check = if *reviewed { "[x]" } else { "[ ]" };
+                let mut badges = String::new();
+                if *alerts_high > 0 {
+                    badges.push_str(&format!(" !{alerts_high}"));
+                }
+                if *signals_other > 0 {
+                    badges.push_str(&format!(" ~{signals_other}"));
+                }
+                let prefix = format!("  {check} {change} ");
+                let budget = max_width
+                    .saturating_sub(display_width(&prefix))
+                    .saturating_sub(display_width(&badges));
+                let display_path = active_group_dir
+                    .as_deref()
+                    .and_then(|dir| path.strip_prefix(dir))
+                    .and_then(|rest| rest.strip_prefix('/'))
+                    .unwrap_or(path.as_str());
+                let name = truncate_left_display(display_path, budget);
+
+                let check_style = if *reviewed && !selected {
+                    base_bg.fg(Color::Green)
+                } else {
+                    base_bg
+                };
+                let badge_color = if *alerts_high > 0 {
+                    Color::Red
+                } else {
+                    Color::Yellow
+                };
+                let mut spans = vec![
+                    Span::styled(prefix, check_style),
+                    Span::styled(name, base_bg),
+                ];
+                if !badges.is_empty() {
+                    spans.push(Span::styled(
+                        badges,
+                        base_bg.fg(if selected { Color::White } else { badge_color }),
+                    ));
+                }
+                Line::from(spans)
+            }
+        };
+        lines.push(line);
+    }
 
     frame.render_widget(Paragraph::new(lines), inner);
 }
@@ -219,7 +249,7 @@ fn render_right_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let title = match &state.active_file_path {
         Some(path) => {
             let max_t = area.width.saturating_sub(6) as usize;
-            let clipped = truncate_display(path, max_t);
+            let clipped = truncate_left_display(path, max_t);
             format!(" {clipped} ")
         }
         None => " Diff ".to_string(),
@@ -291,10 +321,16 @@ fn render_right_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     };
 
     let max_width = inner.width as usize;
-    let lines: Vec<Line<'_>> = visible_rows
-        .iter()
-        .map(|row| format_diff_row(row, max_width, &new_spans, &old_spans))
-        .collect();
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(visible_height);
+    for row in visible_rows {
+        let remaining = visible_height.saturating_sub(lines.len());
+        if remaining == 0 {
+            break;
+        }
+        lines.extend(format_diff_row(
+            row, max_width, remaining, &new_spans, &old_spans,
+        ));
+    }
 
     frame.render_widget(Paragraph::new(lines), inner);
 }
@@ -302,18 +338,23 @@ fn render_right_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
 fn format_diff_row(
     row: &crate::tui::diff_view::DiffRow,
     max_width: usize,
+    max_lines: usize,
     new_spans: &[HighlightSpan],
     old_spans: &[HighlightSpan],
-) -> Line<'static> {
+) -> Vec<Line<'static>> {
     match row.kind {
         DiffRowKind::HunkHeader => {
-            let clipped = truncate_display(&row.text, max_width);
-            Line::from(Span::styled(
-                clipped,
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ))
+            let style = Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD);
+            wrap_styled_spans(
+                vec![Span::styled(row.text.clone(), style)],
+                max_width,
+                max_lines,
+            )
+            .into_iter()
+            .map(Line::from)
+            .collect()
         }
         DiffRowKind::FindingBanner(sev, kind) => {
             let (fg, bg) = match (sev, kind) {
@@ -321,15 +362,26 @@ fn format_diff_row(
                 (Severity::Medium, _) => (Color::Black, Color::Yellow),
                 _ => (Color::Black, Color::Cyan),
             };
-            let padded = truncate_display(&format!(" {text} ", text = row.text), max_width);
-            Line::from(Span::styled(
-                padded,
-                Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD),
-            ))
+            let style = Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD);
+            wrap_styled_spans(
+                vec![Span::styled(format!(" {} ", row.text), style)],
+                max_width,
+                max_lines,
+            )
+            .into_iter()
+            .map(Line::from)
+            .collect()
         }
         DiffRowKind::Notice => {
-            let clipped = truncate_display(&row.text, max_width);
-            Line::from(Span::styled(clipped, Style::default().fg(Color::DarkGray)))
+            let style = Style::default().fg(Color::DarkGray);
+            wrap_styled_spans(
+                vec![Span::styled(row.text.clone(), style)],
+                max_width,
+                max_lines,
+            )
+            .into_iter()
+            .map(Line::from)
+            .collect()
         }
         DiffRowKind::Context | DiffRowKind::Added | DiffRowKind::Removed => {
             let old_s = row
@@ -357,49 +409,103 @@ fn format_diff_row(
             let gutter = format!("{old_s} {new_s} {prefix} ");
             let gutter_w = display_width(&gutter);
             let body_budget = max_width.saturating_sub(gutter_w);
-            let normalized = row.text.replace('\t', "    ");
-
-            let mut spans = vec![Span::styled(gutter, gutter_style)];
-            if body_budget > 0 {
-                // Only apply byte-offset syntax spans directly when no tabs expanded.
-                let active_spans = if normalized.len() == row.text.len() {
-                    if row.is_old_side {
-                        old_spans
-                    } else {
-                        new_spans
-                    }
-                } else {
-                    &[]
-                };
-                if let Some(br) = row.byte_range
-                    && !active_spans.is_empty()
-                {
-                    let styled = style_line(&normalized, br, active_spans, line_style);
-                    let mut remaining = body_budget;
-                    for sp in styled {
-                        if remaining == 0 {
-                            break;
-                        }
-                        let w = display_width(sp.content.as_ref());
-                        if w <= remaining {
-                            spans.push(Span::styled(sp.content.into_owned(), sp.style));
-                            remaining -= w;
-                        } else {
-                            let part = truncate_display(sp.content.as_ref(), remaining);
-                            if !part.is_empty() {
-                                spans.push(Span::styled(part, sp.style));
-                            }
-                            break;
-                        }
-                    }
-                } else {
-                    let clipped = truncate_display(&normalized, body_budget);
-                    spans.push(Span::styled(clipped, line_style));
-                }
+            if body_budget == 0 {
+                return vec![Line::from(Span::styled(
+                    truncate_display(&gutter, max_width),
+                    gutter_style,
+                ))];
             }
-            Line::from(spans)
+
+            let normalized = row.text.replace('\t', "    ");
+            // Only apply byte-offset syntax spans directly when no tabs expanded.
+            let active_spans = if normalized.len() == row.text.len() {
+                if row.is_old_side {
+                    old_spans
+                } else {
+                    new_spans
+                }
+            } else {
+                &[]
+            };
+            let styled_body: Vec<Span<'static>> = if let Some(br) = row.byte_range
+                && !active_spans.is_empty()
+            {
+                style_line(&normalized, br, active_spans, line_style)
+                    .into_iter()
+                    .map(|sp| Span::styled(sp.content.into_owned(), sp.style))
+                    .collect()
+            } else {
+                vec![Span::styled(normalized, line_style)]
+            };
+
+            let cont_gutter = format!("{}↳ ", " ".repeat(gutter_w.saturating_sub(2)));
+            wrap_styled_spans(styled_body, body_budget, max_lines)
+                .into_iter()
+                .enumerate()
+                .map(|(i, chunk)| {
+                    let mut spans = Vec::with_capacity(chunk.len() + 1);
+                    if i == 0 {
+                        spans.push(Span::styled(gutter.clone(), gutter_style));
+                    } else {
+                        spans.push(Span::styled(
+                            cont_gutter.clone(),
+                            Style::default().fg(Color::DarkGray),
+                        ));
+                    }
+                    spans.extend(chunk);
+                    Line::from(spans)
+                })
+                .collect()
         }
     }
+}
+
+fn wrap_styled_spans(
+    spans: Vec<Span<'static>>,
+    width: usize,
+    max_lines: usize,
+) -> Vec<Vec<Span<'static>>> {
+    if max_lines == 0 {
+        return Vec::new();
+    }
+    if width == 0 {
+        return vec![Vec::new()];
+    }
+
+    let mut out: Vec<Vec<Span<'static>>> = Vec::new();
+    let mut cur_line: Vec<Span<'static>> = Vec::new();
+    let mut cur_w = 0usize;
+
+    'outer: for span in spans {
+        let style = span.style;
+        let mut buf = String::new();
+        for ch in span.content.chars() {
+            if matches!(ch, '\n' | '\r') {
+                break;
+            }
+            let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+            if cur_w > 0 && cur_w + w > width {
+                if !buf.is_empty() {
+                    cur_line.push(Span::styled(std::mem::take(&mut buf), style));
+                }
+                out.push(std::mem::take(&mut cur_line));
+                cur_w = 0;
+                if out.len() >= max_lines {
+                    break 'outer;
+                }
+            }
+            buf.push(ch);
+            cur_w += w;
+        }
+        if !buf.is_empty() {
+            cur_line.push(Span::styled(buf, style));
+        }
+    }
+
+    if out.len() < max_lines && (!cur_line.is_empty() || out.is_empty()) {
+        out.push(cur_line);
+    }
+    out
 }
 
 fn render_bottom_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
@@ -486,6 +592,23 @@ fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
     Rect::new(x, y, w, h)
 }
 
+fn strip_group_count_suffix(title: &str) -> &str {
+    let Some((prefix, tail)) = title.rsplit_once(" (") else {
+        return title;
+    };
+    if prefix.is_empty() {
+        return title;
+    }
+    let count = tail
+        .strip_suffix(" files)")
+        .or_else(|| tail.strip_suffix(" file)"))
+        .or_else(|| tail.strip_suffix(" collapsed)"));
+    match count {
+        Some(n) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => prefix,
+        _ => title,
+    }
+}
+
 pub fn display_width(s: &str) -> usize {
     s.chars()
         .map(|c| UnicodeWidthChar::width(c).unwrap_or(0))
@@ -511,5 +634,36 @@ pub fn truncate_display(s: &str, max_cols: usize) -> String {
         out.push(ch);
         used += w;
     }
+    out
+}
+
+/// Safely left-truncate `s` to at most `max_cols` terminal display columns,
+/// prefixing with `…` so trailing filenames remain visible.
+pub fn truncate_left_display(s: &str, max_cols: usize) -> String {
+    let line = s.split(['\n', '\r']).next().unwrap_or("");
+    if max_cols == 0 {
+        return String::new();
+    }
+    if display_width(line) <= max_cols {
+        return line.to_string();
+    }
+    if max_cols == 1 {
+        return "…".to_string();
+    }
+    let budget = max_cols - 1;
+    let mut kept = Vec::new();
+    let mut used = 0usize;
+    for ch in line.chars().rev() {
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + w > budget || (w == 0 && used == budget) {
+            break;
+        }
+        kept.push(ch);
+        used += w;
+    }
+    kept.reverse();
+    let mut out = String::with_capacity(3 + kept.len() * 2);
+    out.push('…');
+    out.extend(kept);
     out
 }
