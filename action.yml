@@ -1,0 +1,260 @@
+name: "tovmek"
+description: "Run tovmek fast, zero-LLM structural diff checks and optional SARIF output in CI"
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  version:
+    description: "Release tag to install (e.g. v0.1.0) or 'latest'"
+    required: false
+    default: "latest"
+  range:
+    description: "Git revision range to diff (e.g. origin/main..HEAD). Defaults to PR base..HEAD or HEAD~1..HEAD."
+    required: false
+    default: ""
+  fail-on:
+    description: "Severity threshold that exits 1: none, high, or medium"
+    required: false
+    default: "high"
+  format:
+    description: "Stdout output format: text, json, md, prompt, or sarif"
+    required: false
+    default: "text"
+  config:
+    description: "Optional path to .tovmek.toml"
+    required: false
+    default: ""
+  sarif-file:
+    description: "Optional file path to write SARIF 2.1.0 output (for github/codeql-action/upload-sarif)"
+    required: false
+    default: ""
+
+runs:
+  using: "composite"
+  steps:
+    - name: Run tovmek (Linux/macOS)
+      if: runner.os != 'Windows'
+      shell: bash
+      env:
+        TOVMEK_VERSION: ${{ inputs.version }}
+        TOVMEK_RANGE: ${{ inputs.range }}
+        TOVMEK_FAIL_ON: ${{ inputs.fail-on }}
+        TOVMEK_FORMAT: ${{ inputs.format }}
+        TOVMEK_CONFIG: ${{ inputs.config }}
+        TOVMEK_SARIF_FILE: ${{ inputs.sarif-file }}
+        RUNNER_OS_NAME: ${{ runner.os }}
+        RUNNER_ARCH_NAME: ${{ runner.arch }}
+      run: |
+        set -euo pipefail
+
+        # Validate inputs strictly (never interpolate inputs directly into shell).
+        case "$TOVMEK_FAIL_ON" in
+          none|high|medium) ;;
+          *) echo "::error::Invalid fail-on value '$TOVMEK_FAIL_ON' (expected: none, high, medium)" >&2; exit 2 ;;
+        esac
+        case "$TOVMEK_FORMAT" in
+          text|json|md|prompt|sarif) ;;
+          *) echo "::error::Invalid format value '$TOVMEK_FORMAT' (expected: text, json, md, prompt, sarif)" >&2; exit 2 ;;
+        esac
+        case "$TOVMEK_RANGE" in
+          -*) echo "::error::Invalid range '$TOVMEK_RANGE': git range must not start with '-'" >&2; exit 2 ;;
+        esac
+        if [[ "$TOVMEK_VERSION" != "latest" ]] && [[ ! "$TOVMEK_VERSION" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+          echo "::error::Invalid version '$TOVMEK_VERSION' (expected 'latest' or a v* release tag)" >&2
+          exit 2
+        fi
+
+        # Resolve target triple matching .github/workflows/release.yml exactly.
+        case "${RUNNER_OS_NAME}:${RUNNER_ARCH_NAME}" in
+          Linux:X64)   TARGET="x86_64-unknown-linux-musl" ;;
+          Linux:ARM64) TARGET="aarch64-unknown-linux-gnu" ;;
+          macOS:ARM64) TARGET="aarch64-apple-darwin" ;;
+          macOS:X64)   TARGET="x86_64-apple-darwin" ;;
+          *) echo "::error::Unsupported runner ${RUNNER_OS_NAME}/${RUNNER_ARCH_NAME}" >&2; exit 2 ;;
+        esac
+
+        TAG="$TOVMEK_VERSION"
+        if [[ "$TAG" == "latest" ]]; then
+          EFFECTIVE_URL="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/a209m/Tovmek/releases/latest")"
+          TAG="${EFFECTIVE_URL##*/tag/}"
+          if [[ -z "$TAG" || "$TAG" == "$EFFECTIVE_URL" || ! "$TAG" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+            echo "::error::Could not resolve latest release tag from GitHub Releases (no published release yet?)" >&2
+            exit 2
+          fi
+        fi
+
+        ARCHIVE="tovmek-${TAG}-${TARGET}.tar.gz"
+        BASE_URL="https://github.com/a209m/Tovmek/releases/download/${TAG}"
+        TMP_DIR="$(mktemp -d)"
+        trap 'rm -rf "$TMP_DIR"' EXIT
+
+        curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
+        curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
+
+        EXPECTED_SHA="$(awk -v file="$ARCHIVE" '$2 == file { print $1 }' "${TMP_DIR}/SHA256SUMS.txt")"
+        if [[ -z "$EXPECTED_SHA" ]]; then
+          echo "::error::Checksum entry for ${ARCHIVE} not found in SHA256SUMS.txt" >&2
+          exit 2
+        fi
+        if command -v sha256sum >/dev/null 2>&1; then
+          ACTUAL_SHA="$(sha256sum "${TMP_DIR}/${ARCHIVE}" | awk '{ print $1 }')"
+        else
+          ACTUAL_SHA="$(shasum -a 256 "${TMP_DIR}/${ARCHIVE}" | awk '{ print $1 }')"
+        fi
+        if [[ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]]; then
+          echo "::error::SHA-256 mismatch for ${ARCHIVE}" >&2
+          exit 2
+        fi
+
+        tar -C "$TMP_DIR" -xzf "${TMP_DIR}/${ARCHIVE}" tovmek
+        chmod +x "${TMP_DIR}/tovmek"
+        BIN="${TMP_DIR}/tovmek"
+
+        # Resolve git diff range if omitted.
+        RANGE="$TOVMEK_RANGE"
+        if [[ -z "$RANGE" ]]; then
+          if [[ "${GITHUB_EVENT_NAME:-}" == "pull_request" && -n "${GITHUB_BASE_REF:-}" ]] && git rev-parse --verify "origin/${GITHUB_BASE_REF}" >/dev/null 2>&1; then
+            RANGE="origin/${GITHUB_BASE_REF}..HEAD"
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            RANGE="HEAD~1..HEAD"
+          fi
+        fi
+        case "$RANGE" in
+          -*) echo "::error::Resolved range '$RANGE' must not start with '-'" >&2; exit 2 ;;
+        esac
+
+        COMMON_ARGS=()
+        if [[ -n "$TOVMEK_CONFIG" ]]; then
+          COMMON_ARGS+=(--config "$TOVMEK_CONFIG")
+        fi
+        RANGE_ARGS=()
+        if [[ -n "$RANGE" ]]; then
+          RANGE_ARGS+=("$RANGE")
+        fi
+
+        if [[ -n "$TOVMEK_SARIF_FILE" ]]; then
+          mkdir -p "$(dirname "$TOVMEK_SARIF_FILE")"
+          set +e
+          "$BIN" check --format sarif --fail-on "$TOVMEK_FAIL_ON" "${COMMON_ARGS[@]}" "${RANGE_ARGS[@]}" > "$TOVMEK_SARIF_FILE"
+          EXIT_CODE=$?
+          set -e
+          if [[ "$TOVMEK_FORMAT" != "sarif" ]]; then
+            "$BIN" --format "$TOVMEK_FORMAT" --fail-on none "${COMMON_ARGS[@]}" "${RANGE_ARGS[@]}" || true
+          fi
+          exit "$EXIT_CODE"
+        else
+          exec "$BIN" check --format "$TOVMEK_FORMAT" --fail-on "$TOVMEK_FAIL_ON" "${COMMON_ARGS[@]}" "${RANGE_ARGS[@]}"
+        fi
+
+    - name: Run tovmek (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        TOVMEK_VERSION: ${{ inputs.version }}
+        TOVMEK_RANGE: ${{ inputs.range }}
+        TOVMEK_FAIL_ON: ${{ inputs.fail-on }}
+        TOVMEK_FORMAT: ${{ inputs.format }}
+        TOVMEK_CONFIG: ${{ inputs.config }}
+        TOVMEK_SARIF_FILE: ${{ inputs.sarif-file }}
+        RUNNER_ARCH_NAME: ${{ runner.arch }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $PSNativeCommandUseErrorActionPreference = $false
+
+        if ($env:TOVMEK_FAIL_ON -notin @('none', 'high', 'medium')) {
+          Write-Error "Invalid fail-on value '$env:TOVMEK_FAIL_ON' (expected: none, high, medium)"
+          exit 2
+        }
+        if ($env:TOVMEK_FORMAT -notin @('text', 'json', 'md', 'prompt', 'sarif')) {
+          Write-Error "Invalid format value '$env:TOVMEK_FORMAT' (expected: text, json, md, prompt, sarif)"
+          exit 2
+        }
+        if ($env:TOVMEK_RANGE.StartsWith('-')) {
+          Write-Error "Invalid range '$env:TOVMEK_RANGE': git range must not start with '-'"
+          exit 2
+        }
+        if ($env:TOVMEK_VERSION -ne 'latest' -and $env:TOVMEK_VERSION -notmatch '^v[0-9A-Za-z._-]+$') {
+          Write-Error "Invalid version '$env:TOVMEK_VERSION' (expected 'latest' or a v* release tag)"
+          exit 2
+        }
+        if ($env:RUNNER_ARCH_NAME -ne 'X64') {
+          Write-Error "Unsupported Windows arch '$env:RUNNER_ARCH_NAME' (expected X64)"
+          exit 2
+        }
+
+        $tag = $env:TOVMEK_VERSION
+        if ($tag -eq 'latest') {
+          $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/a209m/Tovmek/releases/latest" -Headers @{ "User-Agent" = "tovmek-action" }
+          $tag = $rel.tag_name
+          if (-not $tag -or $tag -notmatch '^v[0-9A-Za-z._-]+$') {
+            Write-Error "Could not resolve latest release tag from GitHub Releases"
+            exit 2
+          }
+        }
+
+        $target = "x86_64-pc-windows-msvc"
+        $archive = "tovmek-$tag-$target.zip"
+        $baseUrl = "https://github.com/a209m/Tovmek/releases/download/$tag"
+        $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("tovmek-action-" + [guid]::NewGuid().ToString("N"))
+        New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+
+        try {
+          $archivePath = Join-Path $tmpDir $archive
+          $sumsPath = Join-Path $tmpDir "SHA256SUMS.txt"
+          Invoke-WebRequest -Uri "$baseUrl/$archive" -OutFile $archivePath
+          Invoke-WebRequest -Uri "$baseUrl/SHA256SUMS.txt" -OutFile $sumsPath
+
+          $sumLine = Get-Content $sumsPath | Where-Object { $_ -match "\s$([regex]::Escape($archive))$" } | Select-Object -First 1
+          if (-not $sumLine) {
+            Write-Error "Checksum entry for $archive not found in SHA256SUMS.txt"
+            exit 2
+          }
+          $expectedSha = ($sumLine -split '\s+')[0].ToLowerInvariant()
+          $actualSha = (Get-FileHash -Algorithm SHA256 -Path $archivePath).Hash.ToLowerInvariant()
+          if ($actualSha -ne $expectedSha) {
+            Write-Error "SHA-256 mismatch for $archive"
+            exit 2
+          }
+
+          Expand-Archive -Path $archivePath -DestinationPath $tmpDir -Force
+          $bin = Join-Path $tmpDir "tovmek.exe"
+
+          $range = $env:TOVMEK_RANGE
+          if (-not $range) {
+            if ($env:GITHUB_EVENT_NAME -eq 'pull_request' -and $env:GITHUB_BASE_REF) {
+              git rev-parse --verify "origin/$env:GITHUB_BASE_REF" *> $null
+              if ($LASTEXITCODE -eq 0) { $range = "origin/$env:GITHUB_BASE_REF..HEAD" }
+            }
+            if (-not $range) {
+              git rev-parse --verify "HEAD~1" *> $null
+              if ($LASTEXITCODE -eq 0) { $range = "HEAD~1..HEAD" }
+            }
+          }
+          if ($range.StartsWith('-')) {
+            Write-Error "Resolved range '$range' must not start with '-'"
+            exit 2
+          }
+
+          $commonArgs = @()
+          if ($env:TOVMEK_CONFIG) { $commonArgs += @('--config', $env:TOVMEK_CONFIG) }
+          $rangeArgs = @()
+          if ($range) { $rangeArgs += $range }
+
+          if ($env:TOVMEK_SARIF_FILE) {
+            $parent = Split-Path -Parent $env:TOVMEK_SARIF_FILE
+            if ($parent) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
+            $sarifOut = & $bin check --format sarif --fail-on $env:TOVMEK_FAIL_ON @commonArgs @rangeArgs
+            $exitCode = $LASTEXITCODE
+            [System.IO.File]::WriteAllText($env:TOVMEK_SARIF_FILE, (($sarifOut -join "`n") + "`n"), [System.Text.UTF8Encoding]::new($false))
+            if ($env:TOVMEK_FORMAT -ne 'sarif') {
+              & $bin --format $env:TOVMEK_FORMAT --fail-on none @commonArgs @rangeArgs
+            }
+            exit $exitCode
+          } else {
+            & $bin check --format $env:TOVMEK_FORMAT --fail-on $env:TOVMEK_FAIL_ON @commonArgs @rangeArgs
+            exit $LASTEXITCODE
+          }
+        } finally {
+          if (Test-Path $tmpDir) { Remove-Item -Recurse -Force $tmpDir }
+        }

@@ -177,6 +177,316 @@ pub fn render_json(report: &ReviewReport) -> String {
     serde_json::to_string_pretty(report).expect("ReviewReport JSON serialization")
 }
 
+pub const SARIF_SCHEMA_URI: &str = "https://json.schemastore.org/sarif-2.1.0.json";
+pub const SARIF_VERSION: &str = "2.1.0";
+const TOOL_INFO_URI: &str = "https://github.com/a209m/Tovmek";
+
+#[derive(Serialize)]
+struct SarifLog {
+    #[serde(rename = "$schema")]
+    schema: &'static str,
+    version: &'static str,
+    runs: Vec<SarifRun>,
+}
+
+#[derive(Serialize)]
+struct SarifRun {
+    tool: SarifTool,
+    results: Vec<SarifResult>,
+}
+
+#[derive(Serialize)]
+struct SarifTool {
+    driver: SarifDriver,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SarifDriver {
+    name: &'static str,
+    version: &'static str,
+    information_uri: &'static str,
+    rules: Vec<SarifRuleDescriptor>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SarifRuleDescriptor {
+    id: &'static str,
+    short_description: SarifMessage,
+    default_configuration: SarifDefaultConfiguration,
+}
+
+#[derive(Serialize)]
+struct SarifDefaultConfiguration {
+    level: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SarifResult {
+    rule_id: &'static str,
+    level: &'static str,
+    message: SarifMessage,
+    locations: Vec<SarifLocation>,
+}
+
+#[derive(Serialize)]
+struct SarifMessage {
+    text: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SarifLocation {
+    physical_location: SarifPhysicalLocation,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SarifPhysicalLocation {
+    artifact_location: SarifArtifactLocation,
+    region: SarifRegion,
+}
+
+#[derive(Serialize)]
+struct SarifArtifactLocation {
+    uri: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SarifRegion {
+    start_line: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    end_line: Option<usize>,
+}
+
+fn sarif_level(sev: Severity) -> &'static str {
+    match sev {
+        Severity::High => "error",
+        Severity::Medium => "warning",
+        Severity::Info => "note",
+    }
+}
+
+fn sarif_rule_catalog() -> Vec<SarifRuleDescriptor> {
+    const RULES: &[(&str, &str, &str)] = &[
+        (
+            "merge-conflict-marker",
+            "error",
+            "Added git merge conflict marker",
+        ),
+        (
+            "verified-secret",
+            "error",
+            "Added verified secret token, private key, or remote database password",
+        ),
+        (
+            "ci-gate-weakened",
+            "error",
+            "CI workflow gate weakened via continue-on-error or ignored test/lint failure",
+        ),
+        (
+            "destructive-sql-migration",
+            "error",
+            "Destructive SQL or ORM migration operation added",
+        ),
+        (
+            "deleted-test-assertions",
+            "error",
+            "Test case lost assertions or was removed with assertions present",
+        ),
+        (
+            "skipped-test-added",
+            "error",
+            "Test skip or ignore directive added",
+        ),
+        (
+            "empty-error-swallow",
+            "error",
+            "Uncommented empty error handler added in production code",
+        ),
+        (
+            "lint-suppression-added",
+            "error",
+            "Lint or type suppression directive added",
+        ),
+        (
+            "prod-stub-added",
+            "error",
+            "Unimplemented stub or placeholder added in production code",
+        ),
+        (
+            "tls-verification-disabled",
+            "error",
+            "TLS certificate or hostname verification disabled in production code",
+        ),
+        (
+            "command-injection-added",
+            "error",
+            "Potential command injection via dynamic shell execution",
+        ),
+        (
+            "sql-interpolation-added",
+            "error",
+            "Potential SQL injection via dynamic string interpolation",
+        ),
+        (
+            "debug-artifact-added",
+            "error",
+            "Debugger artifact added in production code",
+        ),
+        (
+            "auth-bypass-added",
+            "error",
+            "Explicit authentication or JWT signature verification bypass added",
+        ),
+        (
+            "cors-wildcard-credentials",
+            "error",
+            "CORS wildcard or reflected origin combined with credentials enabled",
+        ),
+        (
+            "import-boundary-violated",
+            "error",
+            "Newly added import violates configured architectural boundary",
+        ),
+        (
+            "public-api-changed",
+            "warning",
+            "Public symbol signature changed or removed",
+        ),
+        (
+            "error-handling-weakened",
+            "warning",
+            "Error handler count decreased in modified production symbol",
+        ),
+        (
+            "guard-clause-removed",
+            "warning",
+            "Early-return or throw guard clause removed in modified production symbol",
+        ),
+        (
+            "auth-guard-removed",
+            "warning",
+            "Auth guard decorator or parameter removed in modified production symbol",
+        ),
+        (
+            "test-assertion-weakened",
+            "warning",
+            "Test assertion replaced with a weaker or tautological matcher",
+        ),
+        (
+            "unsafe-html-sink-added",
+            "warning",
+            "Unsafe HTML sink added with dynamic input",
+        ),
+        (
+            "blocking-call-in-async",
+            "warning",
+            "Blocking synchronous I/O or sleep call added inside async function",
+        ),
+        (
+            "sensitive-surface-touched",
+            "warning",
+            "Migration, CI workflow, manifest, env, or sensitive path modified",
+        ),
+        (
+            "scope-outlier",
+            "note",
+            "Isolated production file changed outside the main scope directory",
+        ),
+        (
+            "syntax-error",
+            "note",
+            "Tree-sitter syntax error detected in modified file",
+        ),
+    ];
+
+    RULES
+        .iter()
+        .map(|&(id, level, desc)| SarifRuleDescriptor {
+            id,
+            short_description: SarifMessage {
+                text: desc.to_string(),
+            },
+            default_configuration: SarifDefaultConfiguration { level },
+        })
+        .collect()
+}
+
+pub fn render_sarif(report: &ReviewReport) -> String {
+    let mut rules = sarif_rule_catalog();
+    for f in &report.findings {
+        if !rules.iter().any(|r| r.id == f.rule_id) {
+            rules.push(SarifRuleDescriptor {
+                id: f.rule_id,
+                short_description: SarifMessage {
+                    text: f.message.clone(),
+                },
+                default_configuration: SarifDefaultConfiguration {
+                    level: sarif_level(f.severity),
+                },
+            });
+        }
+    }
+
+    let results = report
+        .findings
+        .iter()
+        .map(|f| {
+            let text = match &f.evidence {
+                Some(ev) => format!(
+                    "{} ({})",
+                    f.message,
+                    truncate_evidence(ev, MAX_TEXT_EVIDENCE_CHARS)
+                ),
+                None => f.message.clone(),
+            };
+            let uri = f
+                .path
+                .replace('\\', "/")
+                .trim_start_matches("./")
+                .to_string();
+            let start_line = f.line.unwrap_or(1).max(1);
+            let end_line = f.end_line.filter(|&e| e >= start_line);
+            SarifResult {
+                rule_id: f.rule_id,
+                level: sarif_level(f.severity),
+                message: SarifMessage { text },
+                locations: vec![SarifLocation {
+                    physical_location: SarifPhysicalLocation {
+                        artifact_location: SarifArtifactLocation { uri },
+                        region: SarifRegion {
+                            start_line,
+                            end_line,
+                        },
+                    },
+                }],
+            }
+        })
+        .collect();
+
+    let log = SarifLog {
+        schema: SARIF_SCHEMA_URI,
+        version: SARIF_VERSION,
+        runs: vec![SarifRun {
+            tool: SarifTool {
+                driver: SarifDriver {
+                    name: "tovmek",
+                    version: env!("CARGO_PKG_VERSION"),
+                    information_uri: TOOL_INFO_URI,
+                    rules,
+                },
+            },
+            results,
+        }],
+    };
+
+    serde_json::to_string_pretty(&log).expect("SARIF JSON serialization")
+}
+
 pub fn render_markdown(report: &ReviewReport) -> String {
     let mut out = String::new();
     let s = &report.summary;

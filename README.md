@@ -92,11 +92,30 @@ tovmek check --fail-on medium   # fail on high alerts or medium signals
 tovmek --format prompt          # compact fix list to paste back into an agent
 tovmek --format json            # JSON output (schema_version: 1)
 tovmek --format md              # Markdown summary for PR descriptions
+tovmek --format sarif           # SARIF 2.1.0 output for GitHub Code Scanning
 tovmek --timings                # print per-stage timings
 tovmek tui                      # optional interactive TUI reviewer (shorthand: tovmek -i)
 ```
 
-Other flags: `--repo <PATH>`, `--config <PATH>`, `--no-color` (also respects `NO_COLOR`), `--fail-on none|high|medium`, `-h`/`--help`, `-V`/`--version`.
+Other flags: `--repo <PATH>`, `--config <PATH>`, `--no-color` (also respects `NO_COLOR`), `--format text|json|md|prompt|sarif`, `--fail-on none|high|medium`, `-h`/`--help`, `-V`/`--version`.
+
+### Integrations (Claude Code, Cursor, GitHub Actions)
+
+See [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md) for copy-paste setups covering a Claude Code `Stop` hook, Cursor `.cursor/rules/tovmek.mdc`, `AGENTS.md` / `CLAUDE.md`, and GitHub Code Scanning SARIF uploads.
+
+Minimal GitHub Actions PR gate (using the root [action.yml](action.yml); pre-built binary download goes live once the first tagged release publishes):
+
+```yaml
+- uses: actions/checkout@v4
+  with:
+    fetch-depth: 0
+- uses: a209m/Tovmek@v0.1.0
+  with:
+    version: v0.1.0
+    range: origin/${{ github.base_ref }}..HEAD
+    fail-on: high
+    sarif-file: tovmek.sarif
+```
 
 ### Optional TUI (`tovmek tui`)
 

@@ -8,7 +8,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use tovmek::analyze_with_config;
 use tovmek::config::{Config, ConfigFailOn};
 use tovmek::ingest::{DiffTarget, resolve_repo_root};
-use tovmek::report::{render_json, render_markdown, render_prompt, render_text};
+use tovmek::report::{render_json, render_markdown, render_prompt, render_sarif, render_text};
 use tovmek::tui::run_tui;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -17,6 +17,7 @@ enum OutputFormat {
     Json,
     Md,
     Prompt,
+    Sarif,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -191,6 +192,7 @@ fn main() -> ExitCode {
         OutputFormat::Json => format!("{}\n", render_json(&report)),
         OutputFormat::Md => render_markdown(&report),
         OutputFormat::Prompt => render_prompt(&report),
+        OutputFormat::Sarif => format!("{}\n", render_sarif(&report)),
     };
     print!("{rendered}");
 

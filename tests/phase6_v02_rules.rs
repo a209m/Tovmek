@@ -9,6 +9,9 @@ use tovmek::delta::compute_diff_deltas;
 use tovmek::group::ReviewBucket;
 use tovmek::ingest::DiffTarget;
 use tovmek::line_diff::diff_lines;
+use tovmek::report::{
+    ReportSummary, ReviewReport, SARIF_SCHEMA_URI, SARIF_VERSION, Timings, render_sarif,
+};
 use tovmek::rules::{
     Finding, FindingKind, RuleFileInput, Severity, evaluate_file_rules, sort_findings,
 };
@@ -2970,4 +2973,192 @@ def bad(url):
         "{:#?}",
         rep.findings
     );
+}
+
+#[test]
+fn sarif_format_schema_levels_redaction_paths_empty_and_exit_codes() {
+    // 1. Empty report produces valid SARIF 2.1.0 with results: [].
+    let empty_report = ReviewReport {
+        schema_version: 1,
+        target: "worktree".to_string(),
+        summary: ReportSummary::default(),
+        groups: Vec::new(),
+        findings: Vec::new(),
+        files: Vec::new(),
+        timings: Timings::default(),
+    };
+    let empty_sarif_str = render_sarif(&empty_report);
+    let empty_val: serde_json::Value = serde_json::from_str(&empty_sarif_str).expect("valid json");
+    assert_eq!(empty_val["version"], SARIF_VERSION);
+    assert_eq!(empty_val["$schema"], SARIF_SCHEMA_URI);
+    assert_eq!(empty_val["runs"][0]["tool"]["driver"]["name"], "tovmek");
+    assert_eq!(
+        empty_val["runs"][0]["tool"]["driver"]["version"],
+        env!("CARGO_PKG_VERSION")
+    );
+    assert_eq!(
+        empty_val["runs"][0]["tool"]["driver"]["rules"]
+            .as_array()
+            .unwrap()
+            .len(),
+        26
+    );
+    assert_eq!(empty_val["runs"][0]["results"].as_array().unwrap().len(), 0);
+
+    // 2. Unit check: severity mapping, forward-slash URI normalization, startLine clamping (>= 1).
+    let synth = ReviewReport {
+        schema_version: 1,
+        target: "worktree".to_string(),
+        summary: ReportSummary::default(),
+        groups: Vec::new(),
+        findings: vec![
+            Finding {
+                rule_id: "debug-artifact-added",
+                severity: Severity::High,
+                kind: FindingKind::Alert,
+                path: r".\src\nested\app.ts".to_string(),
+                line: Some(0),
+                end_line: Some(0),
+                symbol: None,
+                message: "Debugger artifact added".to_string(),
+                evidence: Some("debugger;".to_string()),
+                suppression_hint: "tovmek-ignore: debug-artifact-added".to_string(),
+            },
+            Finding {
+                rule_id: "sensitive-surface-touched",
+                severity: Severity::Medium,
+                kind: FindingKind::Signal,
+                path: r"src\auth\policy.ts".to_string(),
+                line: None,
+                end_line: None,
+                symbol: None,
+                message: "Sensitive surface touched (auth)".to_string(),
+                evidence: None,
+                suppression_hint: "tovmek-ignore: sensitive-surface-touched".to_string(),
+            },
+            Finding {
+                rule_id: "scope-outlier",
+                severity: Severity::Info,
+                kind: FindingKind::Signal,
+                path: "other/util.ts".to_string(),
+                line: None,
+                end_line: None,
+                symbol: None,
+                message: "Isolated prod file".to_string(),
+                evidence: None,
+                suppression_hint: "tovmek-ignore: scope-outlier".to_string(),
+            },
+        ],
+        files: Vec::new(),
+        timings: Timings::default(),
+    };
+    let synth_val: serde_json::Value =
+        serde_json::from_str(&render_sarif(&synth)).expect("valid sarif");
+    let res = synth_val["runs"][0]["results"].as_array().unwrap();
+    assert_eq!(res.len(), 3);
+    assert_eq!(res[0]["ruleId"], "debug-artifact-added");
+    assert_eq!(res[0]["level"], "error");
+    assert_eq!(
+        res[0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+        "src/nested/app.ts"
+    );
+    assert_eq!(
+        res[0]["locations"][0]["physicalLocation"]["region"]["startLine"],
+        1
+    );
+    assert!(
+        res[0]["locations"][0]["physicalLocation"]["region"]
+            .get("endLine")
+            .is_none()
+    );
+    assert_eq!(res[1]["level"], "warning");
+    assert_eq!(
+        res[1]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+        "src/auth/policy.ts"
+    );
+    assert_eq!(
+        res[1]["locations"][0]["physicalLocation"]["region"]["startLine"],
+        1
+    );
+    assert_eq!(res[2]["level"], "note");
+
+    // 3. End-to-end CLI check: secret redaction + `tovmek check --format sarif` exit codes.
+    let repo = init_repo();
+    write_file(repo.path(), "src/app.ts", "export const ok = 1;\n");
+    git(repo.path(), &["add", "-A"]);
+    git(repo.path(), &["commit", "-q", "-m", "init"]);
+
+    let exe = env!("CARGO_BIN_EXE_tovmek");
+    // Clean repo -> exit 0 + valid SARIF with results: [].
+    let clean_out = Command::new(exe)
+        .args(["check", "--format", "sarif", "--repo"])
+        .arg(repo.path())
+        .output()
+        .expect("run clean sarif");
+    assert_eq!(clean_out.status.code(), Some(0));
+    let clean_json: serde_json::Value =
+        serde_json::from_slice(&clean_out.stdout).expect("clean sarif json");
+    assert_eq!(
+        clean_json["runs"][0]["results"].as_array().unwrap().len(),
+        0
+    );
+
+    // Add redacted secret + DB password -> `check` exits 1, bare exits 0, raw secrets never appear.
+    let raw_tok = concat!("npm_", "AbCdEfGhIjKlMnOpQrStUvWxYz1234567890");
+    let raw_pw = concat!("S3cr", "3tDbP@ss99!");
+    write_file(
+        repo.path(),
+        "src/auth/creds.ts",
+        &format!(
+            "export const t = \"{raw_tok}\";\nexport const db = \"postgres://svc:{raw_pw}@prod-db.acme.io:5432/app\";\n"
+        ),
+    );
+
+    let check_out = Command::new(exe)
+        .args(["check", "--format", "sarif", "--repo"])
+        .arg(repo.path())
+        .output()
+        .expect("run check sarif");
+    assert_eq!(check_out.status.code(), Some(1));
+    let sarif_stdout = String::from_utf8_lossy(&check_out.stdout);
+    assert!(
+        !sarif_stdout.contains(raw_tok),
+        "raw token leaked in SARIF: {sarif_stdout}"
+    );
+    assert!(
+        !sarif_stdout.contains(raw_pw),
+        "raw DB password leaked in SARIF: {sarif_stdout}"
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&sarif_stdout).expect("valid sarif");
+    let findings = parsed["runs"][0]["results"].as_array().unwrap();
+    assert!(
+        findings
+            .iter()
+            .any(|r| r["ruleId"] == "verified-secret" && r["level"] == "error"),
+        "{parsed:#}"
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|r| r["ruleId"] == "sensitive-surface-touched" && r["level"] == "warning"),
+        "{parsed:#}"
+    );
+    for r in findings {
+        let sl = r["locations"][0]["physicalLocation"]["region"]["startLine"]
+            .as_u64()
+            .unwrap();
+        assert!(sl >= 1, "startLine must be >= 1: {r}");
+        let uri = r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+            .as_str()
+            .unwrap();
+        assert!(!uri.contains('\\'), "URI must use forward slashes: {uri}");
+    }
+
+    // Bare `tovmek --format sarif` defaults to `--fail-on none` -> exit 0.
+    let bare_out = Command::new(exe)
+        .args(["--format", "sarif", "--repo"])
+        .arg(repo.path())
+        .output()
+        .expect("run bare sarif");
+    assert_eq!(bare_out.status.code(), Some(0));
 }
