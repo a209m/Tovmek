@@ -9,6 +9,8 @@ use crate::ir::{
 
 pub const SYNTAX_ERROR_PAD_LINES: usize = 3;
 pub const INTRA_FILE_JACCARD_THRESHOLD: f64 = 0.70;
+pub const INTRA_FILE_CONTAINMENT_THRESHOLD: f64 = 0.80;
+pub const INTRA_FILE_CONTAINMENT_MIN_TOKENS: usize = 12;
 pub const CROSS_FILE_JACCARD_THRESHOLD: f64 = 0.85;
 pub const CROSS_FILE_MIN_TOKENS: usize = 8;
 
@@ -141,6 +143,36 @@ pub fn token_jaccard(a: &[String], b: &[String]) -> f64 {
     } else {
         inter as f64 / union as f64
     }
+}
+
+/// Multiset containment of `needle` inside `haystack`: sum(min(c1, c2)) / sum(c1).
+/// Used to match renamed/expanded tests whose symmetric Jaccard drops when new assertions are added.
+pub fn token_containment(needle: &[String], haystack: &[String]) -> f64 {
+    if needle.is_empty() {
+        return 0.0;
+    }
+    let mut counts_h: HashMap<&str, usize> = HashMap::with_capacity(haystack.len());
+    for t in haystack {
+        *counts_h.entry(t.as_str()).or_insert(0) += 1;
+    }
+    let mut inter = 0usize;
+    for t in needle {
+        if let Some(c) = counts_h.get_mut(t.as_str())
+            && *c > 0
+        {
+            *c -= 1;
+            inter += 1;
+        }
+    }
+    inter as f64 / needle.len() as f64
+}
+
+fn ident_tokens(tokens: &[String]) -> Vec<String> {
+    tokens
+        .iter()
+        .filter(|t| t.len() >= 2 && t.bytes().any(|b| b.is_ascii_alphanumeric()))
+        .cloned()
+        .collect()
 }
 
 /// Compute Stage A intra-file deltas for every file, then Stage B cross-file move
@@ -356,28 +388,50 @@ fn stage_a_file<'a>(
         }
     }
 
-    // Pass 2: Jaccard >= 0.70 greedy best-pair fallback for compatible kinds.
-    let mut jaccard_cands: Vec<(f64, usize, usize)> = Vec::new();
+    // Pass 2: Jaccard >= 0.70 greedy best-pair fallback for compatible kinds,
+    // plus containment >= 0.80 (all tokens + identifier/literal tokens) when an
+    // existing symbol was renamed and expanded rather than deleted.
+    let mut jaccard_cands: Vec<(u8, f64, usize, usize)> = Vec::new();
     for (oi, os) in old_syms.iter().enumerate() {
         if old_matched[oi] {
             continue;
         }
+        let old_idents = if os.normalized_tokens.len() >= INTRA_FILE_CONTAINMENT_MIN_TOKENS {
+            Some(ident_tokens(&os.normalized_tokens))
+        } else {
+            None
+        };
         for (ni, ns) in new_syms.iter().enumerate() {
             if new_matched[ni] || !kinds_compatible(os.kind, ns.kind) {
                 continue;
             }
             let sim = token_jaccard(&os.normalized_tokens, &ns.normalized_tokens);
             if sim >= INTRA_FILE_JACCARD_THRESHOLD {
-                jaccard_cands.push((sim, oi, ni));
+                jaccard_cands.push((2, sim, oi, ni));
+                continue;
+            }
+            if let Some(ref oid) = old_idents
+                && oid.len() >= 6
+                && ns.normalized_tokens.len() >= os.normalized_tokens.len()
+            {
+                let tc = token_containment(&os.normalized_tokens, &ns.normalized_tokens);
+                if tc >= INTRA_FILE_CONTAINMENT_THRESHOLD {
+                    let new_idents = ident_tokens(&ns.normalized_tokens);
+                    let ic = token_containment(oid, &new_idents);
+                    if ic >= INTRA_FILE_CONTAINMENT_THRESHOLD {
+                        jaccard_cands.push((1, tc.min(ic), oi, ni));
+                    }
+                }
             }
         }
     }
     jaccard_cands.sort_by(|a, b| {
-        b.0.total_cmp(&a.0)
-            .then_with(|| a.1.cmp(&b.1))
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.total_cmp(&a.1))
             .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
     });
-    for (_, oi, ni) in jaccard_cands {
+    for (_, _, oi, ni) in jaccard_cands {
         if old_matched[oi] || new_matched[ni] {
             continue;
         }

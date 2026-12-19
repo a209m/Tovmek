@@ -170,6 +170,7 @@ fn parse_metric(line: &str, key: &str) -> f64 {
 }
 
 fn main() {
+    let check_budgets = std::env::args().any(|a| a == "--check-budgets");
     let exe_name = if cfg!(windows) {
         "tovmek.exe"
     } else {
@@ -214,6 +215,7 @@ fn main() {
     let mut ingest_ms = Vec::new();
     let mut diff_ms = Vec::new();
     let mut parse_ms = Vec::new();
+    let mut analyze_ms = Vec::new();
     let mut internal_total_ms = Vec::new();
     let mut peak_rss_mb = Vec::new();
     let mut last_summary = String::new();
@@ -227,6 +229,7 @@ fn main() {
                 ingest_ms.push(parse_metric(line, "ingest_ms"));
                 diff_ms.push(parse_metric(line, "diff_ms"));
                 parse_ms.push(parse_metric(line, "parse_ms"));
+                analyze_ms.push(parse_metric(line, "analyze_ms"));
                 internal_total_ms.push(parse_metric(line, "total_ms"));
             } else if !line.trim().is_empty() {
                 last_summary = line.trim().to_string();
@@ -234,28 +237,50 @@ fn main() {
         }
     }
 
+    let help_med = median(&mut help_ms);
+    let wall_med = median(&mut wall_ms);
+    let internal_med = median(&mut internal_total_ms);
+    let ingest_med = median(&mut ingest_ms);
+    let diff_med = median(&mut diff_ms);
+    let parse_med = median(&mut parse_ms);
+    let analyze_med = median(&mut analyze_ms);
+    let rss_med = median(&mut peak_rss_mb);
+
     println!("summary: {last_summary}");
     println!("binary_size_mb: {size_mb:.2} ({size_bytes} bytes)");
-    println!(
-        "cold_help_median_ms: {:.2} (runs: {:?})",
-        median(&mut help_ms),
-        help_ms
-    );
-    println!(
-        "full_wall_median_ms: {:.2} (runs: {:?})",
-        median(&mut wall_ms),
-        wall_ms
-    );
-    println!(
-        "internal_total_median_ms: {:.2}",
-        median(&mut internal_total_ms)
-    );
-    println!("ingest_median_ms: {:.2}", median(&mut ingest_ms));
-    println!("diff_median_ms: {:.2}", median(&mut diff_ms));
-    println!("parse_median_ms: {:.2}", median(&mut parse_ms));
-    println!(
-        "peak_rss_median_mb: {:.2} (runs: {:?})",
-        median(&mut peak_rss_mb),
-        peak_rss_mb
-    );
+    println!("cold_help_median_ms: {help_med:.2} (runs: {help_ms:?})");
+    println!("full_wall_median_ms: {wall_med:.2} (runs: {wall_ms:?})");
+    println!("internal_total_median_ms: {internal_med:.2}");
+    println!("ingest_median_ms: {ingest_med:.2}");
+    println!("diff_median_ms: {diff_med:.2}");
+    println!("parse_median_ms: {parse_med:.2}");
+    println!("analyze_median_ms: {analyze_med:.2}");
+    println!("peak_rss_median_mb: {rss_med:.2} (runs: {peak_rss_mb:?})");
+
+    if check_budgets {
+        let wall_limit = if cfg!(windows) { 400.0 } else { 250.0 };
+        let mut breaches = Vec::new();
+        if size_mb > 25.0 {
+            breaches.push(format!("binary_size_mb {size_mb:.2} > 25.00"));
+        }
+        if rss_med > 80.0 {
+            breaches.push(format!("peak_rss_median_mb {rss_med:.2} > 80.00"));
+        }
+        if wall_med > wall_limit {
+            breaches.push(format!(
+                "full_wall_median_ms {wall_med:.2} > {wall_limit:.2}"
+            ));
+        }
+        if help_med > 25.0 {
+            breaches.push(format!("cold_help_median_ms {help_med:.2} > 25.00"));
+        }
+        if !breaches.is_empty() {
+            eprintln!("budget breach(es):");
+            for b in breaches {
+                eprintln!("  - {b}");
+            }
+            std::process::exit(1);
+        }
+        println!("budgets: PASS");
+    }
 }

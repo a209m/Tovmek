@@ -93,15 +93,26 @@ pub fn to_long_path(path: &Path) -> PathBuf {
         if s.len() <= 240 || s.starts_with(r"\\?\") {
             return path.to_path_buf();
         }
-        let abs = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let abs = path.canonicalize().unwrap_or_else(|_| {
+            let base = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                std::env::current_dir()
+                    .map(|cwd| cwd.join(path))
+                    .unwrap_or_else(|_| path.to_path_buf())
+            };
+            // Extended-length `\\?\` paths reject `/` separators on Windows.
+            PathBuf::from(base.to_string_lossy().replace('/', r"\"))
+        });
         let abs_s = abs.to_string_lossy();
         if abs_s.starts_with(r"\\?\") {
             return abs;
         }
-        if let Some(rest) = abs_s.strip_prefix(r"\\") {
+        let win_s = abs_s.replace('/', r"\");
+        if let Some(rest) = win_s.strip_prefix(r"\\") {
             return PathBuf::from(format!(r"\\?\UNC\{rest}"));
         }
-        PathBuf::from(format!(r"\\?\{abs_s}"))
+        PathBuf::from(format!(r"\\?\{win_s}"))
     }
     #[cfg(not(windows))]
     {
@@ -109,15 +120,19 @@ pub fn to_long_path(path: &Path) -> PathBuf {
     }
 }
 
-pub fn ingest(repo_root: &Path, target: &DiffTarget) -> Result<Vec<ChangedFile>, IngestError> {
+fn build_diff_cmd(
+    repo_root: &Path,
+    target: &DiffTarget,
+    head_ref: &str,
+) -> Result<Command, IngestError> {
     let mut cmd = git_cmd(repo_root);
     cmd.args(["diff", "--raw", "--no-abbrev", "-z", "-M"]);
     match target {
         DiffTarget::WorkingTree => {
-            cmd.arg("HEAD");
+            cmd.arg(head_ref);
         }
         DiffTarget::Staged => {
-            cmd.args(["--cached", "HEAD"]);
+            cmd.args(["--cached", head_ref]);
         }
         DiffTarget::Range(range) => {
             if range.starts_with('-') {
@@ -126,8 +141,37 @@ pub fn ingest(repo_root: &Path, target: &DiffTarget) -> Result<Vec<ChangedFile>,
             cmd.arg(range);
         }
     }
+    Ok(cmd)
+}
 
-    let (diff_out, untracked) = if matches!(target, DiffTarget::WorkingTree) {
+fn is_unborn_head_err(stderr: &[u8]) -> bool {
+    let msg = String::from_utf8_lossy(stderr);
+    msg.contains("ambiguous argument 'HEAD'") || msg.contains("unknown revision")
+}
+
+fn empty_tree_oid(repo_root: &Path) -> Result<String, IngestError> {
+    let child = git_cmd(repo_root)
+        .args(["hash-object", "-t", "tree", "--stdin"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| IngestError(format!("failed to run git hash-object: {e}")))?;
+    let out = child
+        .wait_with_output()
+        .map_err(|e| IngestError(format!("failed waiting for git hash-object: {e}")))?;
+    if !out.status.success() {
+        return Err(IngestError(
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+pub fn ingest(repo_root: &Path, target: &DiffTarget) -> Result<Vec<ChangedFile>, IngestError> {
+    let mut cmd = build_diff_cmd(repo_root, target, "HEAD")?;
+
+    let (mut diff_out, untracked) = if matches!(target, DiffTarget::WorkingTree) {
         thread::scope(|s| -> Result<_, IngestError> {
             let ls_handle = s.spawn(|| {
                 git_cmd(repo_root)
@@ -154,6 +198,16 @@ pub fn ingest(repo_root: &Path, target: &DiffTarget) -> Result<Vec<ChangedFile>,
             .map_err(|e| IngestError(format!("failed to run git diff: {e}")))?;
         (diff_out, Vec::new())
     };
+    // Retry against empty tree when HEAD is unborn (0 commits) — zero overhead on normal repos.
+    if !diff_out.status.success()
+        && matches!(target, DiffTarget::WorkingTree | DiffTarget::Staged)
+        && is_unborn_head_err(&diff_out.stderr)
+    {
+        let empty_tree = empty_tree_oid(repo_root)?;
+        diff_out = build_diff_cmd(repo_root, target, &empty_tree)?
+            .output()
+            .map_err(|e| IngestError(format!("failed to run git diff against empty tree: {e}")))?;
+    }
     if !diff_out.status.success() {
         return Err(IngestError(
             String::from_utf8_lossy(&diff_out.stderr).trim().to_string(),
@@ -176,7 +230,10 @@ pub fn ingest(repo_root: &Path, target: &DiffTarget) -> Result<Vec<ChangedFile>,
     };
 
     for entry in &raw_entries {
-        if classify_entry_kind(entry) == EntryKind::Blob {
+        if matches!(
+            classify_entry_kind(entry),
+            EntryKind::Blob | EntryKind::Unmerged
+        ) {
             queue_oid(&entry.old_oid);
             queue_oid(&entry.new_oid);
         }
@@ -212,7 +269,8 @@ pub fn ingest(repo_root: &Path, target: &DiffTarget) -> Result<Vec<ChangedFile>,
             _ => None,
         };
 
-        let (old_bytes, new_bytes) = if entry_kind != EntryKind::Blob {
+        let (old_bytes, new_bytes) = if !matches!(entry_kind, EntryKind::Blob | EntryKind::Unmerged)
+        {
             (None, None)
         } else {
             let old = if !is_zero_oid(&entry.old_oid) {
@@ -275,7 +333,10 @@ fn git_cmd(repo_root: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.arg("-C")
         .arg(repo_root)
-        .args(["-c", "core.quotepath=false"]);
+        .args(["-c", "core.quotepath=false"])
+        .env("LC_ALL", "C");
+    #[cfg(windows)]
+    cmd.args(["-c", "core.longpaths=true"]);
     cmd
 }
 

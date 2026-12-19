@@ -111,19 +111,19 @@ pub fn classify(
         };
     }
 
-    if Lang::from_path(path).is_none() {
-        return Classification {
-            tier,
-            ast_skipped: Some(SkipReason::UnsupportedLang),
-        };
-    }
-
     let any_oversized = old_bytes.is_some_and(|b| b.len() > MAX_AST_BYTES)
         || new_bytes.is_some_and(|b| b.len() > MAX_AST_BYTES);
     if any_oversized {
         return Classification {
             tier,
             ast_skipped: Some(SkipReason::Oversized),
+        };
+    }
+
+    if Lang::from_path(path).is_none() {
+        return Classification {
+            tier,
+            ast_skipped: Some(SkipReason::UnsupportedLang),
         };
     }
 

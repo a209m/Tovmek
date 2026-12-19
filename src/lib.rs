@@ -91,8 +91,18 @@ fn run_analysis(
             let lang = Lang::from_path(&file.path);
             let skip_diff = matches!(
                 cls.ast_skipped,
-                Some(SkipReason::Binary | SkipReason::NonBlob | SkipReason::DeletedOrUnmerged)
-            );
+                Some(
+                    SkipReason::Binary
+                        | SkipReason::NonBlob
+                        | SkipReason::Oversized
+                        | SkipReason::Minified
+                )
+            ) || (cls.ast_skipped == Some(SkipReason::DeletedOrUnmerged)
+                && !new_b.is_some_and(|b| {
+                    b.len() <= crate::classify::MAX_AST_BYTES
+                        && !crate::classify::is_binary(b)
+                        && !crate::classify::is_minified(b)
+                }));
             let line_diff = if skip_diff {
                 LineDiffSummary::default()
             } else {

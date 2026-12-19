@@ -231,8 +231,8 @@ pub fn evaluate_file_rules_with_sensitive(
             .map(|s| s.end_line)
             .or_else(|| sym.old_span.map(|s| s.end_line));
 
-        // Rule 3: deleted-test-assertions
-        if sym.is_test {
+        // Rule 3: deleted-test-assertions (actual test cases, not helper functions).
+        if sym.is_test && sym.kind == crate::ir::SymbolKind::Test {
             match &sym.change {
                 DeltaKind::SignatureChanged { .. } | DeltaKind::BodyChanged
                     if sym.new_assertions < sym.old_assertions =>
@@ -426,17 +426,32 @@ pub fn evaluate_file_rules_with_sensitive(
                 );
             }
             PrimitiveKind::LintSuppression => {
+                // Lint suppressions inside test files/cfg(test) modules are routine
+                // (e.g. #[allow(dead_code)], //nolint:staticcheck); keep High for prod.
+                let (sev, kind, msg) = if prim.in_test || file_is_test {
+                    (
+                        Severity::Medium,
+                        FindingKind::Signal,
+                        "Lint or type suppression added in test code",
+                    )
+                } else {
+                    (
+                        Severity::High,
+                        FindingKind::Alert,
+                        "Lint or type suppression added",
+                    )
+                };
                 push_if_allowed(
                     &mut findings,
                     make_finding(
                         "lint-suppression-added",
-                        Severity::High,
-                        FindingKind::Alert,
+                        sev,
+                        kind,
                         input.path,
                         line,
                         end_line,
                         None,
-                        "Lint or type suppression added".to_string(),
+                        msg.to_string(),
                         Some(prim.detail.clone()),
                     ),
                 );

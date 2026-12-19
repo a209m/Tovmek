@@ -35,6 +35,9 @@ fn collect_comments(root: Node<'_>, bytes: &[u8], file_is_test: bool, sem: &mut 
                 "eslint-disable",
                 "biome-ignore",
             ] {
+                if marker == "@ts-expect-error" && file_is_test {
+                    continue;
+                }
                 if text.contains(marker) {
                     sem.primitives.push(make_primitive(
                         PrimitiveKind::LintSuppression,
