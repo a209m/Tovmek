@@ -513,6 +513,21 @@ fn tui_state_machine_navigation_collapse_filter_jump_and_prompt() {
     let p = format_agent_prompt("src/billing.rs", &[f], Some(src), Some(3));
     assert!(p.contains("deleted-test-assertions"));
     assert!(p.contains(">    3 | l3"));
+
+    // Empty filtered view clears active_file_path so actions cannot target a hidden file.
+    let mut clean_state = AppState::new(make_multi_group_bundle(), DiffTarget::WorkingTree);
+    clean_state.report.findings.clear();
+    clean_state.apply_bundle(AnalysisBundle {
+        report: clean_state.report.clone(),
+        sources: clean_state.sources.clone(),
+    });
+    clean_state.handle_key(key(KeyCode::Char('f'))); // FindingsOnly -> 0 items
+    assert!(clean_state.items.is_empty());
+    assert!(clean_state.active_file_path.is_none());
+    assert_eq!(
+        clean_state.handle_key(key(KeyCode::Char('s'))),
+        ActionRequest::None
+    );
 }
 
 #[test]
@@ -589,6 +604,60 @@ fn real_git_repo_stage_and_discard_hunks() {
         )
         .is_err()
     );
+
+    // Paths with spaces / `" b/"`, missing trailing newline, pure addition, pure deletion,
+    // and deleted-file discard all apply cleanly.
+    let tricky_rel = "dir b/my file.txt";
+    fs::create_dir_all(root.join("dir b")).unwrap();
+    fs::write(root.join(tricky_rel), "one\ntwo").unwrap();
+    fs::write(root.join("empty.txt"), "").unwrap();
+    fs::write(root.join("full.txt"), "alpha\nbeta\n").unwrap();
+    fs::write(root.join("gone.txt"), "bye1\nbye2").unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "edge cases"]);
+
+    fs::write(root.join(tricky_rel), "one\ntwo\n").unwrap();
+    fs::write(root.join("empty.txt"), "added\n").unwrap();
+    fs::write(root.join("full.txt"), "").unwrap();
+    fs::remove_file(root.join("gone.txt")).unwrap();
+
+    let edge_bundle =
+        analyze_with_sources(root, &DiffTarget::WorkingTree, &Config::default()).unwrap();
+    for (p, expect_new, expect_del) in [
+        (tricky_rel, false, false),
+        ("empty.txt", false, false),
+        ("full.txt", false, false),
+        ("gone.txt", false, true),
+    ] {
+        let s = edge_bundle.sources.get(p).unwrap();
+        let dv = build_file_diff(s.old_bytes.as_deref(), s.new_bytes.as_deref(), &[], false);
+        assert_eq!(dv.is_new_file, expect_new);
+        assert_eq!(dv.is_deleted_file, expect_del);
+        assert_eq!(dv.hunks.len(), 1, "expected 1 hunk for {p}");
+        stage_hunk(root, p, &dv.hunks[0], dv.is_new_file, dv.is_deleted_file).unwrap();
+    }
+    let patch_quoted = diff.hunks[0].to_patch("foo\"bar\\baz\tb/x.txt", false, false);
+    assert!(
+        patch_quoted.contains("\"a/foo\\\"bar/baz\\tb/x.txt\""),
+        "patch={patch_quoted}"
+    );
+
+    // Reverse-apply deleted file hunk restores file to working tree.
+    let gone_src = edge_bundle.sources.get("gone.txt").unwrap();
+    let gone_dv = build_file_diff(gone_src.old_bytes.as_deref(), None, &[], false);
+    discard_hunk(
+        root,
+        &DiffTarget::WorkingTree,
+        "gone.txt",
+        &gone_dv.hunks[0],
+        false,
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join("gone.txt")).unwrap(),
+        "bye1\nbye2"
+    );
 }
 
 #[test]
@@ -614,6 +683,22 @@ fn editor_command_builder_detects_known_editors() {
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
     assert_eq!(fb_args, vec!["src/main.rs"]);
+
+    // Quoted executable path containing spaces preserves Windows backslashes.
+    let quoted_code = build_editor_command_from(
+        "\"C:\\Program Files\\Microsoft VS Code\\Code.exe\" --wait",
+        path,
+        7,
+    );
+    assert_eq!(
+        quoted_code.get_program().to_string_lossy(),
+        r"C:\Program Files\Microsoft VS Code\Code.exe"
+    );
+    let q_args: Vec<String> = quoted_code
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(q_args, vec!["--wait", "--goto", "src/main.rs:7"]);
 }
 
 #[test]

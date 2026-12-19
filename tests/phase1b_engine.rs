@@ -859,4 +859,65 @@ fn cli_exit_codes_0_1_2() {
         &["--repo", non_repo.path().to_str().unwrap()],
     );
     assert_eq!(code_non_repo, 2);
+
+    // Global flag before subcommand (`tovmek --repo <non-repo> check`) must not be ignored.
+    let (code_global_before_sub, _, _) = run_cli(
+        clean.path(),
+        &["--repo", non_repo.path().to_str().unwrap(), "check"],
+    );
+    assert_eq!(code_global_before_sub, 2);
+
+    // Flag-like range (argument injection) and empty range -> exit 2 without creating file.
+    let injected_out = clean.path().join("pwned.txt");
+    let flag_range = format!("--output={}", injected_out.display());
+    let (code_inj, _, stderr_inj) = run_cli(clean.path(), &["--", &flag_range]);
+    assert_eq!(code_inj, 2);
+    assert!(
+        stderr_inj.contains("invalid diff range"),
+        "stderr={stderr_inj}"
+    );
+    assert!(
+        !injected_out.exists(),
+        "flag-like range must not write file"
+    );
+
+    let (code_empty_range, _, stderr_empty) = run_cli(clean.path(), &[""]);
+    assert_eq!(code_empty_range, 2);
+    assert!(
+        stderr_empty.contains("invalid diff range"),
+        "stderr={stderr_empty}"
+    );
+
+    // Invalid .tovmek.toml -> exit 2 with clear parse error.
+    let bad_cfg = init_repo();
+    write_file(bad_cfg.path(), "src/a.rs", "pub fn a() -> i32 { 1 }\n");
+    commit_all(bad_cfg.path(), "base");
+    write_file(
+        bad_cfg.path(),
+        ".tovmek.toml",
+        "[rules\nfail_on = \"high\"\n",
+    );
+    let (code_bad_cfg, _, stderr_bad_cfg) = run_cli(bad_cfg.path(), &["check"]);
+    assert_eq!(code_bad_cfg, 2);
+    assert!(
+        stderr_bad_cfg.contains("failed to parse config"),
+        "stderr={stderr_bad_cfg}"
+    );
+
+    // CLI --fail-on overrides .tovmek.toml rules.fail_on; `tovmek check` uses config when unset.
+    write_file(
+        med.path(),
+        ".tovmek.toml",
+        "[rules]\nfail_on = \"medium\"\n",
+    );
+    let (code_cfg_med, _, _) = run_cli(med.path(), &["check", "--no-color"]);
+    assert_eq!(code_cfg_med, 1);
+    let (code_override_none, _, _) =
+        run_cli(med.path(), &["check", "--fail-on", "none", "--no-color"]);
+    assert_eq!(code_override_none, 0);
+    let (code_default_no_sub, _, _) = run_cli(med.path(), &["--no-color"]);
+    assert_eq!(code_default_no_sub, 0);
+    write_file(med.path(), ".tovmek.toml", "[rules]\nfail_on = \"none\"\n");
+    let (code_override_med, _, _) = run_cli(med.path(), &["--fail-on", "medium", "--no-color"]);
+    assert_eq!(code_override_med, 1);
 }

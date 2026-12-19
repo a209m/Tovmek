@@ -65,6 +65,15 @@ struct RawEntry {
     new_path: String,
 }
 
+fn git_err(label: &str, out: &std::process::Output) -> IngestError {
+    let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if msg.is_empty() {
+        IngestError(format!("{label} exited {}", out.status))
+    } else {
+        IngestError(msg)
+    }
+}
+
 /// Resolve the git repository root for `start` without spawning git when `.git` is visible.
 pub fn resolve_repo_root(start: &Path) -> Result<PathBuf, IngestError> {
     for dir in start.ancestors() {
@@ -77,9 +86,7 @@ pub fn resolve_repo_root(start: &Path) -> Result<PathBuf, IngestError> {
         .output()
         .map_err(|e| IngestError(format!("failed to run git rev-parse: {e}")))?;
     if !out.status.success() {
-        return Err(IngestError(
-            String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        ));
+        return Err(git_err("git rev-parse", &out));
     }
     let root = String::from_utf8_lossy(&out.stdout).trim().to_string();
     Ok(PathBuf::from(root))
@@ -129,16 +136,21 @@ fn build_diff_cmd(
     cmd.args(["diff", "--raw", "--no-abbrev", "-z", "-M"]);
     match target {
         DiffTarget::WorkingTree => {
-            cmd.arg(head_ref);
+            cmd.args([head_ref, "--"]);
         }
         DiffTarget::Staged => {
-            cmd.args(["--cached", head_ref]);
+            cmd.args(["--cached", head_ref, "--"]);
         }
         DiffTarget::Range(range) => {
+            if range.trim().is_empty() {
+                return Err(IngestError(
+                    "invalid diff range: range cannot be empty".to_string(),
+                ));
+            }
             if range.starts_with('-') {
                 return Err(IngestError(format!("invalid diff range: {range}")));
             }
-            cmd.arg(range);
+            cmd.arg(range).arg("--");
         }
     }
     Ok(cmd)
@@ -146,7 +158,9 @@ fn build_diff_cmd(
 
 fn is_unborn_head_err(stderr: &[u8]) -> bool {
     let msg = String::from_utf8_lossy(stderr);
-    msg.contains("ambiguous argument 'HEAD'") || msg.contains("unknown revision")
+    msg.contains("ambiguous argument 'HEAD'")
+        || msg.contains("bad revision 'HEAD'")
+        || msg.contains("unknown revision")
 }
 
 fn empty_tree_oid(repo_root: &Path) -> Result<String, IngestError> {
@@ -161,9 +175,7 @@ fn empty_tree_oid(repo_root: &Path) -> Result<String, IngestError> {
         .wait_with_output()
         .map_err(|e| IngestError(format!("failed waiting for git hash-object: {e}")))?;
     if !out.status.success() {
-        return Err(IngestError(
-            String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        ));
+        return Err(git_err("git hash-object", &out));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
@@ -186,9 +198,7 @@ pub fn ingest(repo_root: &Path, target: &DiffTarget) -> Result<Vec<ChangedFile>,
                 .map_err(|_| IngestError("ls-files thread panicked".to_string()))?
                 .map_err(|e| IngestError(format!("failed to run git ls-files: {e}")))?;
             if !ls_out.status.success() {
-                return Err(IngestError(
-                    String::from_utf8_lossy(&ls_out.stderr).trim().to_string(),
-                ));
+                return Err(git_err("git ls-files", &ls_out));
             }
             Ok((diff_out, parse_nul_paths(&ls_out.stdout)))
         })?
@@ -209,9 +219,7 @@ pub fn ingest(repo_root: &Path, target: &DiffTarget) -> Result<Vec<ChangedFile>,
             .map_err(|e| IngestError(format!("failed to run git diff against empty tree: {e}")))?;
     }
     if !diff_out.status.success() {
-        return Err(IngestError(
-            String::from_utf8_lossy(&diff_out.stderr).trim().to_string(),
-        ));
+        return Err(git_err("git diff", &diff_out));
     }
 
     let raw_entries = parse_raw_z(&diff_out.stdout)?;

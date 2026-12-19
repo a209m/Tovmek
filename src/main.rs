@@ -37,42 +37,45 @@ impl From<ConfigFailOn> for FailOn {
 }
 
 #[derive(Debug, Args)]
-struct CommonArgs {
-    /// Git revision range to diff (e.g. HEAD~1..HEAD or main..HEAD)
-    #[arg(value_name = "RANGE")]
-    range: Option<String>,
-
+struct GlobalArgs {
     /// Diff staged changes (index vs HEAD)
-    #[arg(long, conflicts_with = "range")]
+    #[arg(long, global = true)]
     staged: bool,
 
     /// Output format
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+    #[arg(long, value_enum, global = true, default_value_t = OutputFormat::Text)]
     format: OutputFormat,
 
     /// Exit with code 1 if findings meet or exceed severity threshold
-    #[arg(long, value_enum)]
+    #[arg(long, value_enum, global = true)]
     fail_on: Option<FailOn>,
 
     /// Print stage timing breakdown
-    #[arg(long)]
+    #[arg(long, global = true)]
     timings: bool,
 
     /// Disable ANSI color output
-    #[arg(long)]
+    #[arg(long, global = true)]
     no_color: bool,
 
     /// Path inside the target git repository (defaults to current directory)
-    #[arg(long, value_name = "PATH")]
+    #[arg(long, value_name = "PATH", global = true)]
     repo: Option<PathBuf>,
 
     /// Path to .tovmek.toml config file (defaults to <repo_root>/.tovmek.toml)
-    #[arg(long, value_name = "PATH")]
+    #[arg(long, value_name = "PATH", global = true)]
     config: Option<PathBuf>,
 
     /// Launch interactive TUI reviewer
-    #[arg(short = 'i', long)]
+    #[arg(short = 'i', long, global = true)]
     interactive: bool,
+}
+
+#[derive(Debug, Args)]
+struct RangeArg {
+    /// Git revision range to diff (e.g. HEAD~1..HEAD or main..HEAD)
+    #[arg(value_name = "RANGE")]
+    range: Option<String>,
 }
 
 #[derive(Debug, Parser)]
@@ -85,25 +88,35 @@ struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
 
+    /// Git revision range to diff (e.g. HEAD~1..HEAD or main..HEAD)
+    #[arg(value_name = "RANGE")]
+    range: Option<String>,
+
     #[command(flatten)]
-    args: CommonArgs,
+    args: GlobalArgs,
 }
 
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// CI gate alias defaulting to --fail-on high
-    Check(CommonArgs),
+    Check(RangeArg),
     /// Launch interactive TUI diff reviewer
-    Tui(CommonArgs),
+    Tui(RangeArg),
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let (args, is_check, force_tui) = match cli.command {
-        Some(Commands::Check(check_args)) => (check_args, true, false),
-        Some(Commands::Tui(tui_args)) => (tui_args, false, true),
-        None => (cli.args, false, false),
+    let (range, is_check, force_tui) = match cli.command {
+        Some(Commands::Check(check_arg)) => (check_arg.range, true, false),
+        Some(Commands::Tui(tui_arg)) => (tui_arg.range, false, true),
+        None => (cli.range, false, false),
     };
+    let args = cli.args;
+
+    if args.staged && range.is_some() {
+        eprintln!("error: the argument '--staged' cannot be used with '[RANGE]'");
+        return ExitCode::from(2);
+    }
 
     let start_dir = match args.repo {
         Some(dir) => dir,
@@ -145,7 +158,7 @@ fn main() -> ExitCode {
 
     let target = if args.staged {
         DiffTarget::Staged
-    } else if let Some(range) = args.range {
+    } else if let Some(range) = range {
         DiffTarget::Range(range)
     } else {
         DiffTarget::WorkingTree

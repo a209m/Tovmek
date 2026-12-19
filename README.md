@@ -9,7 +9,7 @@ Runs locally against `git`. No API keys, no network calls, no AST indexing daemo
 Captured from `target/release/tovmek.exe --repo <demo> --timings --no-color` on a 5-file TypeScript diff (Windows 11, warm cache):
 
 ```text
-tovmek [worktree] 5 files (+19 -14, meaningful 3 / mechanical 2) | 5 alerts, 5 medium, 0 info
+tovmek [worktree] 5 files (+18 -13, meaningful 3 / mechanical 2) | 5 alerts, 5 medium, 0 info
 
 High-Risk Alerts
   HIGH [lint-suppression-added] src/auth/session.ts:1 — Lint or type suppression added
@@ -40,10 +40,10 @@ Review Queue
   • src/auth/config.ts
       src/auth/config.ts
   · Mechanical Noise (2 collapsed) [docs, lockfile]
-timings: ingest_ms=72.20 diff_ms=0.46 parse_ms=1.21 analyze_ms=0.46 total_ms=74.33
+timings: ingest_ms=81.78 diff_ms=0.58 parse_ms=1.00 analyze_ms=0.14 total_ms=83.51
 ```
 
-`ingest_ms` is the `git` subprocess spawn on Windows; diff + tree-sitter parse + delta analysis finished in **2.13 ms**.
+`ingest_ms` is the `git` subprocess spawn on Windows; diff + tree-sitter parse + delta analysis finished in **1.72 ms**.
 
 ## Verified Benchmarks & Precision
 
@@ -134,9 +134,11 @@ Additional flags: `--repo <PATH>`, `--config <PATH>`, `--no-color`. Respects `NO
 | Key | Action |
 | --- | --- |
 | `j` / `k` (or arrows) | Move cursor / scroll diff |
+| `PageUp` / `PageDown` | Scroll 15 rows |
+| `g` / `G` (or `Home` / `End`) | Jump to top / bottom |
 | `Tab` (or `h` / `l`) | Switch Queue / Diff pane |
 | `n` / `N` | Next / previous finding across files |
-| `]` / `[` | Next / previous hunk |
+| `]` / `[` | Next / previous hunk in Diff pane (or finding otherwise) |
 | `Enter` / `c` | Expand or collapse group (`Enter` opens diff) |
 | `Space` | Toggle reviewed and advance |
 | `f` | Cycle filter: All / Findings / Unreviewed |

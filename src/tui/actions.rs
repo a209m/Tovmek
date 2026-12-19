@@ -19,8 +19,9 @@ pub fn build_editor_command(file_path: &Path, line: usize) -> Result<Command, St
 }
 
 pub fn build_editor_command_from(editor_spec: &str, file_path: &Path, line: usize) -> Command {
-    let mut parts = editor_spec.split_whitespace();
-    let bin = parts.next().unwrap_or(editor_spec);
+    let tokens = split_editor_spec(editor_spec);
+    let mut parts = tokens.iter();
+    let bin = parts.next().map(String::as_str).unwrap_or(editor_spec);
     let mut cmd = Command::new(bin);
     for arg in parts {
         cmd.arg(arg);
@@ -46,6 +47,31 @@ pub fn build_editor_command_from(editor_spec: &str, file_path: &Path, line: usiz
         }
     }
     cmd
+}
+
+/// Split `$VISUAL` / `$EDITOR` respecting single/double quotes while leaving `\` literal
+/// (so Windows paths like `"C:\Program Files\VS Code\Code.exe" --wait` stay intact).
+fn split_editor_spec(spec: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in spec.chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => cur.push(ch),
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch.is_whitespace() => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 /// Stage a single hunk into the git index using `git apply --cached --unidiff-zero`.

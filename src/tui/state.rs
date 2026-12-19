@@ -305,6 +305,9 @@ impl AppState {
             } else if self.active_diff.rows.is_empty() {
                 self.rebuild_active_diff();
             }
+        } else if self.items.is_empty() {
+            self.active_file_path = None;
+            self.active_diff = FileDiffView::default();
         } else if self.active_file_path.is_none() {
             self.active_diff = FileDiffView::default();
         }

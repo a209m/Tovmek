@@ -432,16 +432,19 @@ impl UnifiedHunk {
     pub fn to_patch(&self, path: &str, is_new_file: bool, is_deleted_file: bool) -> String {
         let mut out = String::new();
         let norm_path = path.replace('\\', "/");
-        out.push_str(&format!("diff --git a/{norm_path} b/{norm_path}\n"));
+        let a_path = format_patch_path('a', &norm_path);
+        let b_path = format_patch_path('b', &norm_path);
+        out.push_str(&format!("diff --git {a_path} {b_path}\n"));
         if is_new_file {
             out.push_str("--- /dev/null\n");
-            out.push_str(&format!("+++ b/{norm_path}\n"));
+            out.push_str(&format!("+++ {b_path}\n"));
         } else if is_deleted_file {
-            out.push_str(&format!("--- a/{norm_path}\n"));
+            out.push_str("deleted file mode 100644\n");
+            out.push_str(&format!("--- {a_path}\n"));
             out.push_str("+++ /dev/null\n");
         } else {
-            out.push_str(&format!("--- a/{norm_path}\n"));
-            out.push_str(&format!("+++ b/{norm_path}\n"));
+            out.push_str(&format!("--- {a_path}\n"));
+            out.push_str(&format!("+++ {b_path}\n"));
         }
         out.push_str(&format!("{}\n", self.header()));
         for line in &self.lines {
@@ -459,6 +462,29 @@ impl UnifiedHunk {
         }
         out
     }
+}
+
+fn format_patch_path(side: char, norm_path: &str) -> String {
+    let raw = format!("{side}/{norm_path}");
+    let needs_quote =
+        norm_path.contains(['"', '\\', '\t', '\n', '\r']) || norm_path.contains(" b/");
+    if !needs_quote {
+        return raw;
+    }
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
