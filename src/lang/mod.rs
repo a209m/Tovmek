@@ -1,0 +1,264 @@
+pub mod go;
+pub mod py;
+pub mod rs;
+pub mod ts;
+
+use tree_sitter::{Node, Tree};
+
+use crate::ir::{
+    ErrorSpan, FileSemantics, IgnoreDirective, PrimitiveKind, RiskPrimitive, Span,
+    primitive_fingerprint,
+};
+use crate::parse::Lang;
+
+pub fn extract(lang: Lang, bytes: &[u8], tree: &Tree, file_is_test: bool) -> FileSemantics {
+    let mut sem = FileSemantics {
+        syntax_errors: collect_error_spans(tree),
+        ignores: collect_ignores(tree, bytes),
+        ..FileSemantics::default()
+    };
+
+    match lang {
+        Lang::TypeScript | Lang::Tsx => ts::extract(bytes, tree, file_is_test, &mut sem),
+        Lang::Python => py::extract(bytes, tree, file_is_test, &mut sem),
+        Lang::Go => go::extract(bytes, tree, file_is_test, &mut sem),
+        Lang::Rust => rs::extract(bytes, tree, file_is_test, &mut sem),
+    }
+
+    sem
+}
+
+pub(crate) fn node_span(node: Node<'_>) -> Span {
+    let sp = node.start_position();
+    let ep = node.end_position();
+    Span {
+        start_line: sp.row + 1,
+        end_line: ep.row + 1,
+        start_byte: node.start_byte(),
+        end_byte: node.end_byte(),
+    }
+}
+
+pub(crate) fn node_text<'a>(node: Node<'_>, bytes: &'a [u8]) -> &'a str {
+    let slice = bytes.get(node.start_byte()..node.end_byte()).unwrap_or(&[]);
+    std::str::from_utf8(slice).unwrap_or("")
+}
+
+pub(crate) fn is_comment_kind(kind: &str) -> bool {
+    matches!(kind, "comment" | "line_comment" | "block_comment")
+}
+
+pub(crate) fn normalize_ws(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for part in s.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(part);
+    }
+    out
+}
+
+pub(crate) fn extract_signature(node: Node<'_>, body: Option<Node<'_>>, bytes: &[u8]) -> String {
+    let start = node.start_byte();
+    let end = body.map_or_else(|| node.end_byte(), |b| b.start_byte());
+    let slice = bytes.get(start..end).unwrap_or(&[]);
+    let raw = std::str::from_utf8(slice).unwrap_or("");
+    normalize_ws(raw)
+}
+
+pub(crate) fn has_comment_inside(node: Node<'_>) -> bool {
+    let mut cursor = node.walk();
+    let mut stack = vec![node];
+    while let Some(cur) = stack.pop() {
+        if is_comment_kind(cur.kind()) {
+            return true;
+        }
+        if cur.child_count() > 0 {
+            for child in cur.children(&mut cursor) {
+                stack.push(child);
+            }
+        }
+    }
+    false
+}
+
+/// Checks if any comment node exists strictly within the byte range `(start, end)`
+/// as a sibling/descendant of `parent` (handles tree-sitter attaching trailing block comments
+/// slightly differently across grammars).
+pub(crate) fn has_comment_in_range(parent: Node<'_>, start: usize, end: usize) -> bool {
+    let mut cursor = parent.walk();
+    let mut stack = vec![parent];
+    while let Some(cur) = stack.pop() {
+        if cur.end_byte() <= start || cur.start_byte() >= end {
+            continue;
+        }
+        if is_comment_kind(cur.kind()) && cur.start_byte() >= start && cur.end_byte() <= end {
+            return true;
+        }
+        if cur.child_count() > 0 {
+            for child in cur.children(&mut cursor) {
+                stack.push(child);
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn collect_error_spans(tree: &Tree) -> Vec<ErrorSpan> {
+    let mut out = Vec::new();
+    collect_error_spans_rec(tree.root_node(), &mut out);
+    out
+}
+
+fn collect_error_spans_rec(node: Node<'_>, out: &mut Vec<ErrorSpan>) {
+    if node.is_missing() {
+        let sp = node.start_position();
+        let ep = node.end_position();
+        out.push(ErrorSpan {
+            start_line: sp.row + 1,
+            end_line: ep.row + 1,
+            start_byte: node.start_byte(),
+            end_byte: node.end_byte(),
+        });
+        return;
+    }
+
+    if node.is_error() {
+        let before = out.len();
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            if child.has_error() {
+                collect_error_spans_rec(child, out);
+            }
+        }
+        // Record this ERROR node only if no deeper ERROR/MISSING child was recorded.
+        if out.len() == before {
+            let sp = node.start_position();
+            let ep = node.end_position();
+            out.push(ErrorSpan {
+                start_line: sp.row + 1,
+                end_line: ep.row + 1,
+                start_byte: node.start_byte(),
+                end_byte: node.end_byte(),
+            });
+        }
+        return;
+    }
+
+    if !node.has_error() {
+        return;
+    }
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if child.has_error() {
+            collect_error_spans_rec(child, out);
+        }
+    }
+}
+
+pub(crate) fn collect_ignores(tree: &Tree, bytes: &[u8]) -> Vec<IgnoreDirective> {
+    let mut out = Vec::new();
+    let mut cursor = tree.walk();
+    let mut stack = vec![tree.root_node()];
+    while let Some(cur) = stack.pop() {
+        if is_comment_kind(cur.kind()) {
+            let text = node_text(cur, bytes);
+            let start_line = cur.start_position().row + 1;
+            for (offset, line) in text.lines().enumerate() {
+                if let Some(rule_id) = parse_ignore_directive(line) {
+                    out.push(IgnoreDirective {
+                        line: start_line + offset,
+                        rule_id,
+                    });
+                }
+            }
+            continue;
+        }
+        if cur.child_count() > 0 {
+            let start_len = stack.len();
+            for child in cur.children(&mut cursor) {
+                stack.push(child);
+            }
+            stack[start_len..].reverse();
+        }
+    }
+    out
+}
+
+fn parse_ignore_directive(line: &str) -> Option<String> {
+    const MARKER: &str = "tovmek-ignore:";
+    let idx = line.find(MARKER)?;
+    let rest = line[idx + MARKER.len()..].trim_start();
+    let end = rest
+        .find(|c: char| {
+            !(c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '*'))
+        })
+        .unwrap_or(rest.len());
+    if end == 0 {
+        return None;
+    }
+    Some(rest[..end].to_string())
+}
+
+pub(crate) fn collect_normalized_tokens(node: Node<'_>, bytes: &[u8]) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cursor = node.walk();
+    let mut stack = vec![node];
+    while let Some(cur) = stack.pop() {
+        if is_comment_kind(cur.kind()) {
+            continue;
+        }
+        if cur.child_count() == 0 {
+            let tok = node_text(cur, bytes).trim();
+            if !tok.is_empty() && !matches!(tok, ";" | ",") {
+                tokens.push(tok.to_string());
+            }
+        } else {
+            let start_len = stack.len();
+            for child in cur.children(&mut cursor) {
+                stack.push(child);
+            }
+            stack[start_len..].reverse();
+        }
+    }
+    tokens
+}
+
+pub(crate) fn make_primitive(
+    kind: PrimitiveKind,
+    span: Span,
+    in_test: bool,
+    detail: impl Into<String>,
+) -> RiskPrimitive {
+    let detail = detail.into();
+    let fingerprint = primitive_fingerprint(kind, &detail);
+    RiskPrimitive {
+        kind,
+        fingerprint,
+        span,
+        in_test,
+        detail,
+    }
+}
+
+pub(crate) fn is_stub_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("not implemented") || lower.contains("todo")
+}
+
+/// Counts direct child nodes of `body` that are non-comment named statements.
+/// Useful for checking empty catch/except/if blocks.
+pub(crate) fn first_non_comment_named_child<'a>(node: Node<'a>) -> Option<Node<'a>> {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .find(|c| !is_comment_kind(c.kind()))
+}
+
+pub(crate) fn all_non_comment_named_children<'a>(node: Node<'a>) -> Vec<Node<'a>> {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .filter(|c| !is_comment_kind(c.kind()))
+        .collect()
+}

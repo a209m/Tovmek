@@ -1,0 +1,158 @@
+use serde::Serialize;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+pub enum Visibility {
+    Public,
+    Internal,
+    Private,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+pub enum SymbolKind {
+    Function,
+    Method,
+    Class,
+    Struct,
+    Enum,
+    Trait,
+    Interface,
+    TypeAlias,
+    Const,
+    Test,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+pub struct Span {
+    /// 1-indexed start line.
+    pub start_line: usize,
+    /// 1-indexed end line (inclusive).
+    pub end_line: usize,
+    /// 0-indexed start byte offset.
+    pub start_byte: usize,
+    /// 0-indexed end byte offset (exclusive).
+    pub end_byte: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Symbol {
+    pub name: String,
+    pub qualified_name: String,
+    pub kind: SymbolKind,
+    pub visibility: Visibility,
+    pub is_test: bool,
+    pub span: Span,
+    pub signature: String,
+    pub sig_hash: u64,
+    pub body_hash: u64,
+    pub normalized_tokens: Vec<String>,
+    pub assertion_count: u32,
+    pub guard_count: u32,
+    pub error_handler_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Import {
+    pub source: String,
+    pub names: Vec<String>,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Export {
+    pub name: String,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+pub enum PrimitiveKind {
+    EmptyErrorSwallow,
+    LintSuppression,
+    SkippedTest,
+    ProdStub,
+}
+
+impl PrimitiveKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::EmptyErrorSwallow => "empty_error_swallow",
+            Self::LintSuppression => "lint_suppression",
+            Self::SkippedTest => "skipped_test",
+            Self::ProdStub => "prod_stub",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RiskPrimitive {
+    pub kind: PrimitiveKind,
+    pub fingerprint: u64,
+    pub span: Span,
+    pub in_test: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+pub struct ErrorSpan {
+    pub start_line: usize,
+    pub end_line: usize,
+    pub start_byte: usize,
+    pub end_byte: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct IgnoreDirective {
+    pub line: usize,
+    pub rule_id: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct FileSemantics {
+    pub symbols: Vec<Symbol>,
+    pub imports: Vec<Import>,
+    pub exports: Vec<Export>,
+    pub primitives: Vec<RiskPrimitive>,
+    pub syntax_errors: Vec<ErrorSpan>,
+    pub ignores: Vec<IgnoreDirective>,
+}
+
+/// Deterministic FNV-1a 64-bit hash (stable across runs and platforms).
+pub fn fnv1a_64(bytes: &[u8]) -> u64 {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0100_0000_01b3;
+    let mut hash = OFFSET_BASIS;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
+}
+
+pub fn fnv1a_64_str(s: &str) -> u64 {
+    fnv1a_64(s.as_bytes())
+}
+
+pub fn fnv1a_64_tokens(tokens: &[String]) -> u64 {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0100_0000_01b3;
+    let mut hash = OFFSET_BASIS;
+    for tok in tokens {
+        for &b in tok.as_bytes() {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(PRIME);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
+}
+
+pub fn primitive_fingerprint(kind: PrimitiveKind, snippet: &str) -> u64 {
+    let mut buf = Vec::with_capacity(kind.as_str().len() + 1 + snippet.len());
+    buf.extend_from_slice(kind.as_str().as_bytes());
+    buf.push(0);
+    for tok in snippet.split_whitespace() {
+        buf.extend_from_slice(tok.as_bytes());
+        buf.push(b' ');
+    }
+    fnv1a_64(&buf)
+}

@@ -1,5 +1,7 @@
 pub mod classify;
 pub mod ingest;
+pub mod ir;
+pub mod lang;
 pub mod line_diff;
 pub mod parse;
 
