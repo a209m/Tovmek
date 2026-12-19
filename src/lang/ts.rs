@@ -24,6 +24,7 @@ struct BodyStats {
 #[derive(Clone, Default)]
 struct TsCtx {
     imports_child_process: bool,
+    cp_exec_aliases: std::collections::HashSet<String>,
     in_async: bool,
     class_auth_guards: u16,
     vars: HashMap<String, LocalVarKind>,
@@ -32,8 +33,10 @@ struct TsCtx {
 pub fn extract(bytes: &[u8], tree: &Tree, file_is_test: bool, sem: &mut FileSemantics) {
     let root = tree.root_node();
     collect_comments(root, bytes, file_is_test, sem);
+    let (imports_child_process, cp_exec_aliases) = detect_child_process_import(root, bytes);
     let mut ctx = TsCtx {
-        imports_child_process: detect_child_process_import(root, bytes),
+        imports_child_process,
+        cp_exec_aliases,
         in_async: false,
         class_auth_guards: 0,
         vars: HashMap::new(),
@@ -1147,7 +1150,12 @@ fn unwrap_ts_parens<'a>(mut node: Node<'a>) -> Node<'a> {
     node
 }
 
-fn detect_child_process_import(root: Node<'_>, bytes: &[u8]) -> bool {
+fn detect_child_process_import(
+    root: Node<'_>,
+    bytes: &[u8],
+) -> (bool, std::collections::HashSet<String>) {
+    let mut imported = false;
+    let mut aliases = std::collections::HashSet::new();
     let mut cursor = root.walk();
     let mut stack = vec![root];
     while let Some(cur) = stack.pop() {
@@ -1156,7 +1164,8 @@ fn detect_child_process_import(root: Node<'_>, bytes: &[u8]) -> bool {
                 if let Some(src) = cur.child_by_field_name("source") {
                     let s = unquote(node_text(src, bytes));
                     if matches!(s, "child_process" | "node:child_process") {
-                        return true;
+                        imported = true;
+                        collect_ts_exec_aliases(cur, bytes, &mut aliases);
                     }
                 }
                 continue;
@@ -1169,7 +1178,13 @@ fn detect_child_process_import(root: Node<'_>, bytes: &[u8]) -> bool {
                 {
                     let s = unquote(node_text(first, bytes));
                     if matches!(s, "child_process" | "node:child_process") {
-                        return true;
+                        imported = true;
+                        if let Some(decl) = cur.parent()
+                            && decl.kind() == "variable_declarator"
+                            && let Some(lhs) = decl.child_by_field_name("name")
+                        {
+                            collect_ts_exec_aliases(lhs, bytes, &mut aliases);
+                        }
                     }
                 }
             }
@@ -1181,7 +1196,50 @@ fn detect_child_process_import(root: Node<'_>, bytes: &[u8]) -> bool {
             }
         }
     }
-    false
+    (imported, aliases)
+}
+
+fn collect_ts_exec_aliases(
+    node: Node<'_>,
+    bytes: &[u8],
+    aliases: &mut std::collections::HashSet<String>,
+) {
+    let mut cursor = node.walk();
+    let mut stack = vec![node];
+    while let Some(cur) = stack.pop() {
+        match cur.kind() {
+            "import_specifier" => {
+                let orig = cur
+                    .child_by_field_name("name")
+                    .map(|n| node_text(n, bytes))
+                    .unwrap_or("");
+                if matches!(orig, "exec" | "execSync")
+                    && let Some(alias) = cur.child_by_field_name("alias")
+                {
+                    aliases.insert(node_text(alias, bytes).to_string());
+                }
+            }
+            "pair_pattern" => {
+                let orig = cur
+                    .child_by_field_name("key")
+                    .map(|n| node_text(n, bytes))
+                    .unwrap_or("");
+                if matches!(orig, "exec" | "execSync")
+                    && let Some(val) = cur.child_by_field_name("value")
+                    && val.kind() == "identifier"
+                {
+                    aliases.insert(node_text(val, bytes).to_string());
+                }
+            }
+            _ => {
+                if cur.child_count() > 0 {
+                    for child in cur.named_children(&mut cursor) {
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn seed_scope_vars(container: Node<'_>, bytes: &[u8], vars: &mut HashMap<String, LocalVarKind>) {
@@ -1306,6 +1364,28 @@ fn classify_ts_expr(
                     LocalVarKind::StaticLiteral
                 } else {
                     LocalVarKind::DynamicString
+                }
+            } else if let (Some(op), Some(left), Some(right)) = (
+                n.child_by_field_name("operator"),
+                n.child_by_field_name("left"),
+                n.child_by_field_name("right"),
+            ) && matches!(node_text(op, bytes).trim(), "??" | "||")
+            {
+                let lk = classify_ts_expr(left, bytes, vars);
+                let rk = classify_ts_expr(right, bytes, vars);
+                match (lk, rk) {
+                    (LocalVarKind::StaticLiteral, LocalVarKind::StaticLiteral) => {
+                        LocalVarKind::StaticLiteral
+                    }
+                    (
+                        LocalVarKind::SanitizedHtml | LocalVarKind::StaticLiteral,
+                        LocalVarKind::SanitizedHtml | LocalVarKind::StaticLiteral,
+                    ) => LocalVarKind::SanitizedHtml,
+                    (
+                        LocalVarKind::JsonLd | LocalVarKind::StaticLiteral,
+                        LocalVarKind::JsonLd | LocalVarKind::StaticLiteral,
+                    ) => LocalVarKind::JsonLd,
+                    _ => LocalVarKind::DynamicString,
                 }
             } else {
                 LocalVarKind::DynamicString
@@ -1776,8 +1856,9 @@ fn check_ts_security_call(
         recv.as_deref(),
         Some("child_process" | "cp" | "childProcess")
     );
-    let is_exec_cmd = matches!(method.as_str(), "exec" | "execSync")
-        && (is_cp_recv || (recv.is_none() && ctx.imports_child_process));
+    let is_exec_cmd = (matches!(method.as_str(), "exec" | "execSync")
+        && (is_cp_recv || (recv.is_none() && ctx.imports_child_process)))
+        || (recv.is_none() && ctx.cp_exec_aliases.contains(method.as_str()));
     let is_spawn_shell = matches!(
         method.as_str(),
         "spawn" | "spawnSync" | "execFile" | "execFileSync"

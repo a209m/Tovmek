@@ -184,13 +184,20 @@ fn split_sql_statements(text: &str) -> Vec<Statement> {
             continue;
         }
 
-        // Single-quoted string literal (handles `''`)
+        // Single-quoted string literal (handles `''` and `\'` escapes)
         if b == b'\'' {
             let tok_line = line;
             i += 1;
             while i < len {
                 if bytes[i] == b'\n' {
                     line += 1;
+                }
+                if bytes[i] == b'\\' && i + 1 < len {
+                    if bytes[i + 1] == b'\n' {
+                        line += 1;
+                    }
+                    i += 2;
+                    continue;
                 }
                 if bytes[i] == b'\'' {
                     if i + 1 < len && bytes[i + 1] == b'\'' {
@@ -550,45 +557,64 @@ fn analyze_statement(
         return;
     };
 
-    // DROP TABLE [IF EXISTS] <t>
+    // DROP TABLE [IF EXISTS] <t1> [, <t2> ...]
     if is_word(first, "drop") && tokens.get(start + 1).is_some_and(|t| is_word(t, "table")) {
         let mut i = start + 2;
         i = skip_optional_words(tokens, i, &["if", "exists"]);
-        if let Some((table, _)) = parse_qualified_name(tokens, i)
-            && !created_tables.contains(&table)
-        {
-            out.push(SqlFinding {
-                line: stmt.start_line,
-                end_line: stmt.end_line,
-                severity: Severity::High,
-                kind: FindingKind::Alert,
-                message: format!("Destructive SQL migration: DROP TABLE `{table}`"),
-                evidence: format!("DROP TABLE {table}"),
-            });
+        while let Some((table, next)) = parse_qualified_name(tokens, i) {
+            if !created_tables.contains(&table) {
+                out.push(SqlFinding {
+                    line: stmt.start_line,
+                    end_line: stmt.end_line,
+                    severity: Severity::High,
+                    kind: FindingKind::Alert,
+                    message: format!("Destructive SQL migration: DROP TABLE `{table}`"),
+                    evidence: format!("DROP TABLE {table}"),
+                });
+            }
+            if tokens
+                .get(next)
+                .is_some_and(|t| t.depth == 0 && t.kind == TokKind::Punct(','))
+            {
+                i = next + 1;
+            } else {
+                break;
+            }
         }
         return;
     }
 
-    // TRUNCATE [TABLE] [ONLY] <t>
+    // TRUNCATE [TABLE] [ONLY] <t1> [, <t2> ...]
     if is_word(first, "truncate") {
         let mut i = start + 1;
         if tokens.get(i).is_some_and(|t| is_word(t, "table")) {
             i += 1;
         }
-        if tokens.get(i).is_some_and(|t| is_word(t, "only")) {
-            i += 1;
-        }
-        if let Some((table, _)) = parse_qualified_name(tokens, i)
-            && !created_tables.contains(&table)
-        {
-            out.push(SqlFinding {
-                line: stmt.start_line,
-                end_line: stmt.end_line,
-                severity: Severity::High,
-                kind: FindingKind::Alert,
-                message: format!("Destructive SQL migration: TRUNCATE `{table}`"),
-                evidence: format!("TRUNCATE TABLE {table}"),
-            });
+        loop {
+            if tokens.get(i).is_some_and(|t| is_word(t, "only")) {
+                i += 1;
+            }
+            let Some((table, next)) = parse_qualified_name(tokens, i) else {
+                break;
+            };
+            if !created_tables.contains(&table) {
+                out.push(SqlFinding {
+                    line: stmt.start_line,
+                    end_line: stmt.end_line,
+                    severity: Severity::High,
+                    kind: FindingKind::Alert,
+                    message: format!("Destructive SQL migration: TRUNCATE `{table}`"),
+                    evidence: format!("TRUNCATE TABLE {table}"),
+                });
+            }
+            if tokens
+                .get(next)
+                .is_some_and(|t| t.depth == 0 && t.kind == TokKind::Punct(','))
+            {
+                i = next + 1;
+            } else {
+                break;
+            }
         }
         return;
     }
@@ -789,7 +815,7 @@ pub fn scan_orm_migration(
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(pat) = find_orm_drop_call(trimmed) {
+        if let Some(pat) = find_orm_drop_call(trimmed, is_rb) {
             findings.push(SqlFinding {
                 line: line_no,
                 end_line: line_no,
@@ -804,11 +830,12 @@ pub fn scan_orm_migration(
     findings
 }
 
-fn find_orm_drop_call(line: &str) -> Option<&'static str> {
-    let bytes = line.as_bytes();
+fn find_orm_drop_call(line: &str, is_rb: bool) -> Option<&'static str> {
+    let masked = mask_string_literals(line);
+    let bytes = masked.as_bytes();
     for &pat in ORM_DROP_PATTERNS {
         let mut from = 0;
-        while let Some(rel) = line[from..].find(pat) {
+        while let Some(rel) = masked[from..].find(pat) {
             let start = from + rel;
             from = start + pat.len();
             if start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
@@ -817,7 +844,67 @@ fn find_orm_drop_call(line: &str) -> Option<&'static str> {
             return Some(pat.trim_end_matches('('));
         }
     }
+    if is_rb {
+        for &kw in &["drop_table", "remove_column", "drop_column"] {
+            let mut from = 0;
+            while let Some(rel) = masked[from..].find(kw) {
+                let start = from + rel;
+                let after = start + kw.len();
+                from = after;
+                if start > 0
+                    && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_')
+                {
+                    continue;
+                }
+                let rest = masked[after..].trim_start();
+                if masked[after..].starts_with(|c: char| c.is_ascii_whitespace())
+                    && rest.starts_with([':', '\'', '"'])
+                {
+                    return Some(kw);
+                }
+            }
+        }
+    }
     None
+}
+
+fn mask_string_literals(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                out.push(' ');
+                out.push(' ');
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+                out.push(b as char);
+            } else {
+                out.push(' ');
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'\'' | b'"' | b'`') {
+            quote = Some(b);
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        if let Some(ch) = line[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
 }
 
 fn compute_down_mask(lines: &[&str], is_py: bool, is_rb: bool) -> Vec<bool> {
@@ -958,6 +1045,10 @@ fn is_brace_down_header(trimmed: &str) -> bool {
         "down(",
         "Down(",
         "down:",
+        "down =",
+        "Down =",
+        "down=",
+        "Down=",
         "exports.down",
         "module.exports.down",
     ] {
@@ -971,10 +1062,17 @@ fn is_brace_down_header(trimmed: &str) -> bool {
             if !before_ok {
                 continue;
             }
-            // Avoid matching plain calls like `obj.down()` inside an `up()` body.
-            if (needle == "down(" || needle == "Down(")
+            // Avoid matching plain calls like `obj.down()` or `obj.down = ...` inside `up()`.
+            if !needle.starts_with("exports.")
+                && !needle.starts_with("module.")
                 && start > 0
                 && trimmed.as_bytes()[start - 1] == b'.'
+            {
+                continue;
+            }
+            // Avoid matching `down == ...` comparison.
+            if (needle.ends_with('='))
+                && trimmed.as_bytes().get(start + needle.len()) == Some(&b'=')
             {
                 continue;
             }

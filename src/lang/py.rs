@@ -23,6 +23,8 @@ struct BodyStats {
 #[derive(Clone, Default)]
 struct PyCtx {
     vars: HashMap<String, LocalVarKind>,
+    import_aliases: HashMap<String, String>,
+    http_client_vars: HashSet<String>,
     in_async: bool,
     class_auth_guards: u16,
     django_cors_all: bool,
@@ -464,10 +466,22 @@ fn scan_node_for_stats(
 ) {
     match node.kind() {
         "assignment" => {
-            record_py_var(node, bytes, &mut ctx.vars);
+            record_py_var(node, bytes, ctx);
+        }
+        "as_pattern" => {
+            // Handle `with requests.Session() as s:` / `async with httpx.AsyncClient() as c:`.
+            if let Some(expr) = node.named_child(0)
+                && let Some(alias) = node.child_by_field_name("alias")
+                && let Some(target) = alias.named_child(0)
+                && target.kind() == "identifier"
+                && is_py_http_client_ctor(expr, bytes, &ctx.import_aliases)
+            {
+                ctx.http_client_vars
+                    .insert(node_text(target, bytes).to_string());
+            }
         }
         "attribute" => {
-            let text = normalize_ws(node_text(node, bytes));
+            let text = resolve_py_alias(&normalize_ws(node_text(node, bytes)), &ctx.import_aliases);
             if text == "ssl._create_unverified_context"
                 || (text == "ssl.CERT_NONE" && !is_inside_py_comparison(node))
             {
@@ -493,8 +507,11 @@ fn scan_node_for_stats(
                     .filter(|p| p.kind() == "call")
                     .and_then(|c| c.child_by_field_name("function"))
                     .is_some_and(|f| {
-                        let callee = normalize_ws(node_text(f, bytes));
-                        is_py_http_verify_callee(&callee)
+                        let callee = resolve_py_alias(
+                            &normalize_ws(node_text(f, bytes)),
+                            &ctx.import_aliases,
+                        );
+                        is_py_http_verify_callee(&callee, &ctx.http_client_vars)
                     });
                 if is_http_call {
                     sem.primitives.push(make_primitive(
@@ -707,29 +724,108 @@ fn unwrap_py_parens<'a>(mut node: Node<'a>) -> Node<'a> {
 fn seed_py_top_vars(root: Node<'_>, bytes: &[u8], ctx: &mut PyCtx) {
     let mut cursor = root.walk();
     for child in root.named_children(&mut cursor) {
-        if child.kind() == "expression_statement"
-            && let Some(assign) = child.named_child(0)
-            && assign.kind() == "assignment"
-        {
-            record_py_var(assign, bytes, &mut ctx.vars);
-            if let (Some(left), Some(right)) = (
-                assign.child_by_field_name("left"),
-                assign.child_by_field_name("right"),
-            ) {
-                let name = node_text(left, bytes).trim();
-                let is_true = unwrap_py_parens(right).kind() == "true";
-                if is_true && name == "CORS_ALLOW_ALL_ORIGINS" {
-                    ctx.django_cors_all = true;
-                    ctx.django_cors_all_span = Some(node_span(assign));
-                } else if is_true && name == "CORS_ALLOW_CREDENTIALS" {
-                    ctx.django_cors_creds_span = Some(node_span(assign));
+        match child.kind() {
+            "import_statement" => {
+                let mut ic = child.walk();
+                for item in child.named_children(&mut ic) {
+                    if item.kind() == "aliased_import"
+                        && let (Some(name), Some(alias)) = (
+                            item.child_by_field_name("name"),
+                            item.child_by_field_name("alias"),
+                        )
+                    {
+                        ctx.import_aliases.insert(
+                            node_text(alias, bytes).to_string(),
+                            node_text(name, bytes).to_string(),
+                        );
+                    }
                 }
             }
+            "import_from_statement" => {
+                if let Some(mod_node) = child.child_by_field_name("module_name") {
+                    let module = node_text(mod_node, bytes);
+                    let mut ic = child.walk();
+                    for item in child.children_by_field_name("name", &mut ic) {
+                        match item.kind() {
+                            "dotted_name" | "identifier" => {
+                                let name = node_text(item, bytes);
+                                ctx.import_aliases
+                                    .insert(name.to_string(), format!("{module}.{name}"));
+                            }
+                            "aliased_import" => {
+                                if let Some(orig) = item.child_by_field_name("name") {
+                                    let orig_s = node_text(orig, bytes);
+                                    let local = item
+                                        .child_by_field_name("alias")
+                                        .map(|a| node_text(a, bytes))
+                                        .unwrap_or(orig_s);
+                                    ctx.import_aliases
+                                        .insert(local.to_string(), format!("{module}.{orig_s}"));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            "expression_statement" => {
+                if let Some(assign) = child.named_child(0)
+                    && assign.kind() == "assignment"
+                {
+                    record_py_var(assign, bytes, ctx);
+                    if let (Some(left), Some(right)) = (
+                        assign.child_by_field_name("left"),
+                        assign.child_by_field_name("right"),
+                    ) {
+                        let name = node_text(left, bytes).trim();
+                        let is_true = unwrap_py_parens(right).kind() == "true";
+                        if is_true && name == "CORS_ALLOW_ALL_ORIGINS" {
+                            ctx.django_cors_all = true;
+                            ctx.django_cors_all_span = Some(node_span(assign));
+                        } else if is_true && name == "CORS_ALLOW_CREDENTIALS" {
+                            ctx.django_cors_creds_span = Some(node_span(assign));
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }
 
-fn record_py_var(assign: Node<'_>, bytes: &[u8], vars: &mut HashMap<String, LocalVarKind>) {
+fn resolve_py_alias(callee: &str, aliases: &HashMap<String, String>) -> String {
+    if let Some(target) = aliases.get(callee) {
+        return target.clone();
+    }
+    if let Some((head, tail)) = callee.split_once('.')
+        && let Some(target) = aliases.get(head)
+    {
+        return format!("{target}.{tail}");
+    }
+    callee.to_string()
+}
+
+fn is_py_http_client_ctor(expr: Node<'_>, bytes: &[u8], aliases: &HashMap<String, String>) -> bool {
+    let n = unwrap_py_parens(expr);
+    if n.kind() != "call" {
+        return false;
+    }
+    let Some(func) = n.child_by_field_name("function") else {
+        return false;
+    };
+    let callee = resolve_py_alias(&normalize_ws(node_text(func, bytes)), aliases);
+    matches!(
+        callee.as_str(),
+        "requests.Session"
+            | "requests.sessions.Session"
+            | "httpx.Client"
+            | "httpx.AsyncClient"
+            | "aiohttp.ClientSession"
+            | "urllib3.PoolManager"
+    )
+}
+
+fn record_py_var(assign: Node<'_>, bytes: &[u8], ctx: &mut PyCtx) {
     let (Some(left), Some(right)) = (
         assign.child_by_field_name("left"),
         assign.child_by_field_name("right"),
@@ -740,8 +836,13 @@ fn record_py_var(assign: Node<'_>, bytes: &[u8], vars: &mut HashMap<String, Loca
         return;
     }
     let name = node_text(left, bytes).to_string();
-    let kind = classify_py_expr(right, bytes, vars);
-    vars.insert(name, kind);
+    if is_py_http_client_ctor(right, bytes, &ctx.import_aliases) {
+        ctx.http_client_vars.insert(name.clone());
+    } else {
+        ctx.http_client_vars.remove(&name);
+    }
+    let kind = classify_py_expr(right, bytes, &ctx.vars);
+    ctx.vars.insert(name, kind);
 }
 
 fn split_py_fstring<'a>(node: Node<'a>, bytes: &'a [u8]) -> (String, Vec<Node<'a>>) {
@@ -1051,7 +1152,7 @@ fn is_inside_py_comparison(node: Node<'_>) -> bool {
     false
 }
 
-fn is_py_http_verify_callee(callee: &str) -> bool {
+fn is_py_http_verify_callee(callee: &str, http_client_vars: &HashSet<String>) -> bool {
     let short = callee.rsplit('.').next().unwrap_or(callee);
     if matches!(short, "Client" | "AsyncClient" | "Session" | "PoolManager") {
         return true;
@@ -1069,11 +1170,16 @@ fn is_py_http_verify_callee(callee: &str) -> bool {
     let Some((recv, _method)) = callee.rsplit_once('.') else {
         return false;
     };
+    if http_client_vars.contains(recv) {
+        return true;
+    }
     let recv_short = recv.rsplit('.').next().unwrap_or(recv);
-    matches!(
-        recv_short,
-        "requests" | "httpx" | "aiohttp" | "urllib3" | "session" | "client" | "http"
-    ) || recv_short.ends_with("_session")
+    http_client_vars.contains(recv_short)
+        || matches!(
+            recv_short,
+            "requests" | "httpx" | "aiohttp" | "urllib3" | "session" | "client" | "http"
+        )
+        || recv_short.ends_with("_session")
         || recv_short.ends_with("_client")
         || recv_short.ends_with("_http")
         || recv_short.ends_with("Session")
@@ -1148,7 +1254,7 @@ fn check_py_security_call(
     let Some(func) = call.child_by_field_name("function") else {
         return;
     };
-    let callee = normalize_ws(node_text(func, bytes));
+    let callee = resolve_py_alias(&normalize_ws(node_text(func, bytes)), &ctx.import_aliases);
     let Some(args) = call.child_by_field_name("arguments") else {
         return;
     };

@@ -475,6 +475,7 @@ fn count_auth_attributes(node: Node<'_>, bytes: &[u8]) -> u16 {
                 let txt = normalize_ws(node_text(attr, bytes));
                 let name = attr
                     .child_by_field_name("name")
+                    .or_else(|| attr.named_child(0))
                     .map(|n| node_text(n, bytes))
                     .unwrap_or("");
                 let short = name.rsplit('\\').next().unwrap_or(name);
@@ -1228,11 +1229,12 @@ fn check_php_fn_call(
         }
     }
 
-    // CommandInjection
+    // CommandInjection (PHP 7.4+ `proc_open([...])` with an argv array bypasses the shell).
     if matches!(
         bare,
         "shell_exec" | "exec" | "system" | "passthru" | "proc_open"
     ) && let Some(&cmd) = args.first()
+        && !(bare == "proc_open" && unwrap_php_parens(cmd).kind() == "array_creation_expression")
         && !matches!(
             classify_php_expr(cmd, bytes, &ctx.vars),
             LocalVarKind::StaticLiteral

@@ -1529,7 +1529,7 @@ fn scan_ci_gate_weakened(line: &str) -> Option<(&'static str, String)> {
     {
         strip_matching_quotes(val.trim())
     } else {
-        code
+        kv_candidate
     };
     let unquoted = strip_quoted_strings(cmd_line);
     let lower = unquoted.to_ascii_lowercase();
@@ -1747,8 +1747,14 @@ fn segment_invokes_runner(seg: &str) -> bool {
         "npm run lint",
         "npm run typecheck",
         "pnpm test",
+        "pnpm run test",
         "pnpm lint",
+        "pnpm run lint",
         "yarn test",
+        "yarn run test",
+        "yarn lint",
+        "yarn run lint",
+        "bun test",
         "tsc",
         "eslint",
         "biome",
@@ -1770,6 +1776,23 @@ fn segment_invokes_runner(seg: &str) -> bool {
     let head = strip_cmd_prefix(seg);
     let bytes = head.as_bytes();
     let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    // Handle `cargo +<toolchain> test|clippy|check`
+    if let Some(after_cargo) = head.strip_prefix("cargo ") {
+        let rest = after_cargo.trim_start();
+        if let Some(after_plus) = rest.strip_prefix('+')
+            && let Some(ws) = after_plus.find(|c: char| c.is_ascii_whitespace())
+        {
+            let sub = after_plus[ws..].trim_start();
+            for subcmd in ["test", "clippy", "check"] {
+                if sub.starts_with(subcmd) {
+                    let end = subcmd.len();
+                    if end == sub.len() || !is_word(sub.as_bytes()[end]) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
     for &runner in RUNNERS {
         if head.starts_with(runner) {
             let end = runner.len();

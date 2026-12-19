@@ -2712,3 +2712,262 @@ URL4 = \"mysql+aiomysql://admin:r3alP@ss99w0rd@db.acme.io/app\"
         "{secret_hits:#?}"
     );
 }
+
+#[test]
+fn qa_round1_gitlab_ci_py_aliases_php_attr_sql_and_ts_nullish() {
+    // 1. GitLab CI script list items + `cargo +toolchain test` + `pnpm run test` / `bun test`.
+    let gitlab = "\
+test:
+  script:
+    - pytest || true
+    - cargo +nightly test || true
+    - pnpm run test || true
+    - bun test || exit 0
+    - rm -rf tmp || true
+";
+    let ci_hits = eval_raw(".gitlab-ci.yml", FileTier::Ci, Some(""), Some(gitlab));
+    assert_eq!(
+        ci_hits
+            .iter()
+            .filter(|f| f.rule_id == "ci-gate-weakened")
+            .count(),
+        4,
+        "{ci_hits:#?}"
+    );
+
+    // 2. Multi-table DROP TABLE / TRUNCATE (temp table + real table) + SQL backslash escape `\'`.
+    let sql = "\
+CREATE TEMP TABLE tmp_stage (id INT);
+DROP TABLE tmp_stage, users;
+TRUNCATE TABLE tmp_stage, orders;
+SET @note = 'it\\'s; DROP TABLE should_not_fire;';
+";
+    let sql_hits = eval_raw(
+        "migrations/010.sql",
+        FileTier::Migration,
+        Some(""),
+        Some(sql),
+    );
+    let sql_msgs: Vec<&str> = sql_hits
+        .iter()
+        .filter(|f| f.rule_id == "destructive-sql-migration")
+        .map(|f| f.message.as_str())
+        .collect();
+    assert_eq!(sql_msgs.len(), 2, "{sql_msgs:#?}");
+    assert!(
+        sql_msgs.iter().any(|m| m.contains("`users`")),
+        "{sql_msgs:#?}"
+    );
+    assert!(
+        sql_msgs.iter().any(|m| m.contains("`orders`")),
+        "{sql_msgs:#?}"
+    );
+
+    // 3. ESM `export const down = async () => {}` masked + string literal `dropTable()` ignored.
+    let esm_mig = "\
+export const up = async (knex: any) => {
+  console.log('do not call dropTable(users) in up');
+  await knex.schema.createTable('items', () => {});
+};
+export const down = async (knex: any) => {
+  await knex.schema.dropTable('items');
+};
+";
+    let esm_hits = eval_raw(
+        "migrations/011_esm.ts",
+        FileTier::Migration,
+        Some(""),
+        Some(esm_mig),
+    );
+    assert!(
+        !esm_hits
+            .iter()
+            .any(|f| f.rule_id == "destructive-sql-migration"),
+        "{esm_hits:#?}"
+    );
+
+    // 4. Python aliased imports (`import subprocess as sp`, `from os import system`, `from time import sleep`),
+    //    PHP 8 `#[Authorize]` removal, and TS `clean ?? ''` nullish coalescing.
+    let repo = init_repo();
+    write_file(
+        repo.path(),
+        "src/UserController.php",
+        "<?php\nclass UserController {\n  #[Authorize]\n  public function destroy($id) { return $id; }\n}\n",
+    );
+    git(repo.path(), &["add", "-A"]);
+    git(repo.path(), &["commit", "-q", "-m", "base"]);
+
+    write_file(
+        repo.path(),
+        "src/UserController.php",
+        "<?php\nclass UserController {\n  public function destroy($id) { return $id; }\n}\n",
+    );
+    write_file(
+        repo.path(),
+        "src/aliases.py",
+        "\
+import subprocess as sp
+from os import system
+from time import sleep
+import requests as req
+
+async def bad(user_input):
+    sp.run(f'echo {user_input}', shell=True)
+    system(user_input)
+    sleep(1)
+    req.get('https://api.example.org', verify=False)
+",
+    );
+    write_file(
+        repo.path(),
+        "src/nullish.tsx",
+        "\
+export function SafeView({ raw }: { raw?: string }) {
+  const clean = raw ? DOMPurify.sanitize(raw).replace(/x/g, 'y') : null;
+  return <div dangerouslySetInnerHTML={{ __html: clean ?? '' }} />;
+}
+",
+    );
+
+    let rep = analyze(repo.path(), &DiffTarget::WorkingTree).expect("analyze");
+    assert!(
+        rep.findings
+            .iter()
+            .any(|f| f.path == "src/UserController.php" && f.rule_id == "auth-guard-removed"),
+        "{:#?}",
+        rep.findings
+    );
+    assert_eq!(
+        rep.findings
+            .iter()
+            .filter(|f| f.path == "src/aliases.py" && f.rule_id == "command-injection-added")
+            .count(),
+        2,
+        "{:#?}",
+        rep.findings
+    );
+    assert!(
+        rep.findings
+            .iter()
+            .any(|f| f.path == "src/aliases.py" && f.rule_id == "blocking-call-in-async"),
+        "{:#?}",
+        rep.findings
+    );
+    assert!(
+        rep.findings
+            .iter()
+            .any(|f| f.path == "src/aliases.py" && f.rule_id == "tls-verification-disabled"),
+        "{:#?}",
+        rep.findings
+    );
+    assert!(
+        !rep.findings
+            .iter()
+            .any(|f| f.path == "src/nullish.tsx" && f.rule_id == "unsafe-html-sink-added"),
+        "{:#?}",
+        rep.findings
+    );
+}
+
+#[test]
+fn qa_round2_php_array_proc_open_rails_drop_ts_exec_alias_and_py_session_var() {
+    // 1. Rails paren-free `drop_table :users` caught in `up`, masked in `down`.
+    let rails_mig = "\
+class DropLegacy < ActiveRecord::Migration[7.0]
+  def up
+    drop_table :legacy_users
+    remove_column :orders, :old_col
+  end
+  def down
+    drop_table :rollback_only
+  end
+end
+";
+    let rb_hits = eval_raw(
+        "migrations/012_rails.rb",
+        FileTier::Migration,
+        Some(""),
+        Some(rails_mig),
+    );
+    assert_eq!(
+        rb_hits
+            .iter()
+            .filter(|f| f.rule_id == "destructive-sql-migration")
+            .count(),
+        2,
+        "{rb_hits:#?}"
+    );
+
+    // 2. PHP 7.4+ `proc_open(['php', $arg], ...)` array argv is safe (bypasses shell); string `proc_open($cmd)` still caught.
+    // 3. TS aliased `import { execSync as runShell } from 'node:child_process'` and CJS `{ exec: runExec }` caught.
+    // 4. Python 1-hop `s = requests.Session(); s.get(url, verify=False)` and `with requests.Session() as s:` caught.
+    let repo = init_repo();
+    write_file(
+        repo.path(),
+        "src/supervisor.php",
+        "\
+<?php
+function safe_spawn($role, $slot) {
+    proc_open(['php', __DIR__ . '/child.php', $role, (string) $slot], [], $pipes);
+}
+function bad_spawn($arg) {
+    proc_open('sh -c ' . $arg, [], $pipes);
+}
+",
+    );
+    write_file(
+        repo.path(),
+        "src/ts_aliases.ts",
+        "\
+import { execSync as runShell } from 'node:child_process';
+const { exec: runExec } = require('child_process');
+export function bad(arg: string) {
+    runShell(`rm -rf ${arg}`);
+    runExec('ls ' + arg);
+    runShell('git status');
+}
+",
+    );
+    write_file(
+        repo.path(),
+        "src/py_session.py",
+        "\
+import requests
+
+def bad(url):
+    s = requests.Session()
+    s.get(url, verify=False)
+    with requests.Session() as sess:
+        sess.post(url, verify=False)
+",
+    );
+
+    let rep = analyze(repo.path(), &DiffTarget::WorkingTree).expect("analyze");
+    assert_eq!(
+        rep.findings
+            .iter()
+            .filter(|f| f.path == "src/supervisor.php" && f.rule_id == "command-injection-added")
+            .count(),
+        1,
+        "{:#?}",
+        rep.findings
+    );
+    assert_eq!(
+        rep.findings
+            .iter()
+            .filter(|f| f.path == "src/ts_aliases.ts" && f.rule_id == "command-injection-added")
+            .count(),
+        2,
+        "{:#?}",
+        rep.findings
+    );
+    assert_eq!(
+        rep.findings
+            .iter()
+            .filter(|f| f.path == "src/py_session.py" && f.rule_id == "tls-verification-disabled")
+            .count(),
+        2,
+        "{:#?}",
+        rep.findings
+    );
+}
