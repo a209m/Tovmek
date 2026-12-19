@@ -93,8 +93,8 @@ jobs:
         run: |
           mkdir -p dist/pkg
           cp "target/${TARGET}/release/tovmek" dist/pkg/
-          cp LICENSE-MIT LICENSE-APACHE README.md dist/pkg/
-          tar -C dist/pkg -czf "dist/tovmek-${TAG}-${TARGET}.tar.gz" tovmek LICENSE-MIT LICENSE-APACHE README.md
+          cp LICENSE README.md dist/pkg/
+          tar -C dist/pkg -czf "dist/tovmek-${TAG}-${TARGET}.tar.gz" tovmek LICENSE README.md
           rm -rf dist/pkg
 
       - name: Package archive (Windows)
@@ -106,7 +106,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path dist/pkg | Out-Null
           Copy-Item "target/$env:TARGET/release/tovmek.exe" dist/pkg/
-          Copy-Item LICENSE-MIT, LICENSE-APACHE, README.md dist/pkg/
+          Copy-Item LICENSE, README.md dist/pkg/
           Compress-Archive -Path dist/pkg/* -DestinationPath "dist/tovmek-$env:TAG-$env:TARGET.zip" -Force
           Remove-Item -Recurse -Force dist/pkg
 

@@ -57,7 +57,7 @@ Verify the release attaches:
 > Outputs plain text, JSON, Markdown, or `--format prompt` (a compact fix list you can paste back into a coding agent), plus an interactive TUI with hunk staging/discarding and clipboard copy.
 >
 > Repo: https://github.com/a209m/tovmek
-> MIT OR Apache-2.0. Feedback on false positives or missing language rules is welcome.
+> AGPL-3.0. Feedback on false positives or missing language rules is welcome.
 
 ### r/rust
 
@@ -73,7 +73,7 @@ Verify the release attaches:
 >
 > Tested across 96 real commits from `ripgrep`, `zod`, `fastapi`, and `cobra` — 7 TP / 0 FP on high alerts. CI gates perf and binary size via `examples/bench_spike.rs --check-budgets`.
 >
-> Repo: https://github.com/a209m/tovmek (MIT OR Apache-2.0).
+> Repo: https://github.com/a209m/tovmek (AGPL-3.0).
 
 ### r/programming
 
@@ -89,7 +89,7 @@ Verify the release attaches:
 >
 > Includes a `ratatui` TUI with hunk staging/discarding and a `--format prompt` mode for piping verified findings back to coding agents.
 >
-> https://github.com/a209m/tovmek (MIT OR Apache-2.0)
+> https://github.com/a209m/tovmek (AGPL-3.0)
 
 ### r/ClaudeAI
 
@@ -105,4 +105,4 @@ Verify the release attaches:
 >
 > Supports TS/TSX/JS, Python, Go, and Rust, plus universal secret/conflict/sensitive-path checks.
 >
-> https://github.com/a209m/tovmek (MIT OR Apache-2.0)
+> https://github.com/a209m/tovmek (AGPL-3.0)
