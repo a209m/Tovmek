@@ -40,6 +40,179 @@ impl FindingKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RuleMeta {
+    pub id: &'static str,
+    pub default_severity: Severity,
+    pub default_kind: FindingKind,
+    pub summary: &'static str,
+}
+
+pub const RULE_CATALOG: &[RuleMeta] = &[
+    RuleMeta {
+        id: "merge-conflict-marker",
+        default_severity: Severity::High,
+        default_kind: FindingKind::Alert,
+        summary: "Added git merge conflict marker",
+    },
+    RuleMeta {
+        id: "verified-secret",
+        default_severity: Severity::High,
+        default_kind: FindingKind::Alert,
+        summary: "Added verified secret token, private key, or remote database password",
+    },
+    RuleMeta {
+        id: "ci-gate-weakened",
+        default_severity: Severity::High,
+        default_kind: FindingKind::Alert,
+        summary: "CI workflow gate weakened via continue-on-error or ignored test/lint failure",
+    },
+    RuleMeta {
+        id: "destructive-sql-migration",
+        default_severity: Severity::High,
+        default_kind: FindingKind::Alert,
+        summary: "Destructive SQL or ORM migration operation added",
+    },
+    RuleMeta {
+        id: "deleted-test-assertions",
+        default_severity: Severity::High,
+        default_kind: FindingKind::Alert,
+        summary: "Test case lost assertions or was removed with assertions present",
+    },
+    RuleMeta {
+        id: "skipped-test-added",
+        default_severity: Severity::High,
+        default_kind: FindingKind::Alert,
+        summary: "Test skip or ignore directive added",
+    },
+    RuleMeta {
+        id: "empty-error-swallow",
+        default_severity: Severity::High,
+        default_kind: FindingKind::Alert,
+        summary: "Uncommented empty error handler added in production code",
+    },
+    RuleMeta {
+        id: "lint-suppression-added",
+        default_severity: Severity::High,
+        default_kind: FindingKind::Alert,
+        summary: "Lint or type suppression directive added",
+    },
+    RuleMeta {
+        id: "prod-stub-added",
+        default_severity: Severity::High,
+        default_kind: FindingKind::Alert,
+        summary: "Unimplemented stub or placeholder added in production code",
+    },
+    RuleMeta {
+        id: "tls-verification-disabled",
+        default_severity: Severity::High,
+        default_kind: FindingKind::Alert,
+        summary: "TLS certificate or hostname verification disabled in production code",
+    },
+    RuleMeta {
+        id: "command-injection-added",
+        default_severity: Severity::High,
+        default_kind: FindingKind::Alert,
+        summary: "Potential command injection via dynamic shell execution",
+    },
+    RuleMeta {
+        id: "sql-interpolation-added",
+        default_severity: Severity::High,
+        default_kind: FindingKind::Alert,
+        summary: "Potential SQL injection via dynamic string interpolation",
+    },
+    RuleMeta {
+        id: "debug-artifact-added",
+        default_severity: Severity::High,
+        default_kind: FindingKind::Alert,
+        summary: "Debugger artifact added in production code",
+    },
+    RuleMeta {
+        id: "auth-bypass-added",
+        default_severity: Severity::High,
+        default_kind: FindingKind::Alert,
+        summary: "Explicit authentication or JWT signature verification bypass added",
+    },
+    RuleMeta {
+        id: "cors-wildcard-credentials",
+        default_severity: Severity::High,
+        default_kind: FindingKind::Alert,
+        summary: "CORS wildcard or reflected origin combined with credentials enabled",
+    },
+    RuleMeta {
+        id: "import-boundary-violated",
+        default_severity: Severity::High,
+        default_kind: FindingKind::Alert,
+        summary: "Newly added import violates configured architectural boundary",
+    },
+    RuleMeta {
+        id: "public-api-changed",
+        default_severity: Severity::Medium,
+        default_kind: FindingKind::Signal,
+        summary: "Public symbol signature changed or removed",
+    },
+    RuleMeta {
+        id: "error-handling-weakened",
+        default_severity: Severity::Medium,
+        default_kind: FindingKind::Signal,
+        summary: "Error handler count decreased in modified production symbol",
+    },
+    RuleMeta {
+        id: "guard-clause-removed",
+        default_severity: Severity::Medium,
+        default_kind: FindingKind::Signal,
+        summary: "Early-return or throw guard clause removed in modified production symbol",
+    },
+    RuleMeta {
+        id: "auth-guard-removed",
+        default_severity: Severity::Medium,
+        default_kind: FindingKind::Signal,
+        summary: "Auth guard decorator or parameter removed in modified production symbol",
+    },
+    RuleMeta {
+        id: "test-assertion-weakened",
+        default_severity: Severity::Medium,
+        default_kind: FindingKind::Signal,
+        summary: "Test assertion replaced with a weaker or tautological matcher",
+    },
+    RuleMeta {
+        id: "unsafe-html-sink-added",
+        default_severity: Severity::Medium,
+        default_kind: FindingKind::Signal,
+        summary: "Unsafe HTML sink added with dynamic input",
+    },
+    RuleMeta {
+        id: "blocking-call-in-async",
+        default_severity: Severity::Medium,
+        default_kind: FindingKind::Signal,
+        summary: "Blocking synchronous I/O or sleep call added inside async function",
+    },
+    RuleMeta {
+        id: "sensitive-surface-touched",
+        default_severity: Severity::Medium,
+        default_kind: FindingKind::Signal,
+        summary: "Migration, CI workflow, manifest, env, or sensitive path modified",
+    },
+    RuleMeta {
+        id: "scope-outlier",
+        default_severity: Severity::Info,
+        default_kind: FindingKind::Signal,
+        summary: "Isolated production file changed outside the main scope directory",
+    },
+    RuleMeta {
+        id: "syntax-error",
+        default_severity: Severity::Info,
+        default_kind: FindingKind::Signal,
+        summary: "Tree-sitter syntax error detected in modified file",
+    },
+];
+
+#[must_use]
+pub fn rule_meta(id: &str) -> Option<&'static RuleMeta> {
+    RULE_CATALOG.iter().find(|r| r.id == id)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Finding {
     pub rule_id: &'static str,
@@ -987,6 +1160,10 @@ fn make_finding(
     message: String,
     evidence: Option<String>,
 ) -> Finding {
+    debug_assert!(
+        rule_meta(rule_id).is_some(),
+        "unregistered rule_id `{rule_id}` — add it to RULE_CATALOG"
+    );
     Finding {
         rule_id,
         severity,
@@ -1818,4 +1995,53 @@ fn redact_secret(prefix: &str, token: &str) -> String {
     let suffix_len = 4.min(token.len().saturating_sub(prefix.len()));
     let suffix = &token[token.len() - suffix_len..];
     format!("{prefix}...{suffix}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rule_catalog_invariants() {
+        assert_eq!(RULE_CATALOG.len(), 26);
+
+        let mut seen = HashSet::new();
+        let mut high = 0usize;
+        let mut medium = 0usize;
+        let mut info = 0usize;
+
+        for meta in RULE_CATALOG {
+            assert!(!meta.id.is_empty(), "empty rule id");
+            assert!(
+                meta.id.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'),
+                "rule id must be ASCII lowercase kebab-case: {}",
+                meta.id
+            );
+            assert!(seen.insert(meta.id), "duplicate rule id: {}", meta.id);
+            assert!(
+                !meta.summary.is_empty() && meta.summary == meta.summary.trim(),
+                "summary must be non-empty and trimmed for {}",
+                meta.id
+            );
+            assert_eq!(rule_meta(meta.id), Some(meta));
+
+            match meta.default_severity {
+                Severity::High => {
+                    assert_eq!(meta.default_kind, FindingKind::Alert, "{}", meta.id);
+                    high += 1;
+                }
+                Severity::Medium => {
+                    assert_eq!(meta.default_kind, FindingKind::Signal, "{}", meta.id);
+                    medium += 1;
+                }
+                Severity::Info => {
+                    assert_eq!(meta.default_kind, FindingKind::Signal, "{}", meta.id);
+                    info += 1;
+                }
+            }
+        }
+
+        assert_eq!(rule_meta("nonexistent-rule"), None);
+        assert_eq!((high, medium, info), (16, 8, 2));
+    }
 }

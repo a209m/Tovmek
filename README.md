@@ -232,7 +232,7 @@ Oversized (>512 KB), minified, binary, generated, and lockfile inputs skip AST p
 
 ## Benchmarks & precision
 
-Measured on Windows 11 Home / Intel Core Ultra 9 285H using the stripped release binary (`opt-level = "z"`, fat LTO; 93 integration tests passing):
+Measured on Windows 11 Home / Intel Core Ultra 9 285H using the stripped release binary (`opt-level = "z"`, fat LTO; 96 integration + 2 unit tests passing):
 
 | Metric | Measured |
 | --- | --- |
@@ -268,7 +268,7 @@ On Windows, `ingest_ms` is mostly `git.exe` spawn time. The actual work (`diff_m
 - Helper assertion resolution works within the same test file. Moving assertions into an imported helper in another file is not tracked across files.
 - Guard-clause checks only detect removed guards and statically falsy conditions (`if (false && …)`). Runtime-dependent inversions like `if (flag && !isAdmin)` require symbolic analysis and are intentionally left alone.
 - Heavy C/C++ macro usage (like `class API_EXPORT Foo`) can produce localized tree-sitter `syntax-error` spans; structural checks back off locally around those spans instead of guessing.
-- Real-repo validation for the 12 new v0.2 rules has so far been run on `doctology` (TypeScript/Next.js, Laravel PHP, SQL migrations, GitHub Actions); the remaining language rules (Python, Go, Rust, Java, C#, Ruby, C/C++) are verified against the 93-test recall and false-positive corpus and will be tuned further as real-world diffs turn up edge cases.
+- Real-repo validation for the 12 new v0.2 rules has so far been run on `doctology` (TypeScript/Next.js, Laravel PHP, SQL migrations, GitHub Actions) and spot-checked on live OSS repos for Python, Go, Rust, and Java (`spf13/cobra`, `encode/httpx`, `BurntSushi/ripgrep`, `pallets/flask`, `google/gson`); the remaining 3 language families (C#, Ruby, and C/C++) are verified against the 96-integration / 2-unit-test recall and false-positive corpus and will be tuned further as real-world diffs turn up edge cases.
 - Local-variable tracking for SQL interpolation, command injection, and HTML sanitizers is intentionally 1-hop within the same function to stay fast without whole-program dataflow analysis.
 
 ## License

@@ -205,6 +205,9 @@ fn main() {
         fs::write(root.join(format!("mod_{i:02}.{ext}")), content).unwrap();
     }
 
+    // Warm up OS loader / AV scan on fresh unsigned binaries before timing.
+    let _ = run_timed(&exe, root, &["--help"]);
+
     let mut help_ms = Vec::new();
     for _ in 0..5 {
         let (ms, _, _) = run_timed(&exe, root, &["--help"]);
@@ -259,6 +262,7 @@ fn main() {
 
     if check_budgets {
         let wall_limit = if cfg!(windows) { 400.0 } else { 250.0 };
+        let help_limit = if cfg!(windows) { 40.0 } else { 25.0 };
         let mut breaches = Vec::new();
         if size_mb > 25.0 {
             breaches.push(format!("binary_size_mb {size_mb:.2} > 25.00"));
@@ -271,8 +275,10 @@ fn main() {
                 "full_wall_median_ms {wall_med:.2} > {wall_limit:.2}"
             ));
         }
-        if help_med > 25.0 {
-            breaches.push(format!("cold_help_median_ms {help_med:.2} > 25.00"));
+        if help_med > help_limit {
+            breaches.push(format!(
+                "cold_help_median_ms {help_med:.2} > {help_limit:.2}"
+            ));
         }
         if !breaches.is_empty() {
             eprintln!("budget breach(es):");

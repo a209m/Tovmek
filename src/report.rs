@@ -7,7 +7,7 @@ use crate::delta::SymbolDelta;
 use crate::group::{ReviewBucket, ReviewGroup};
 use crate::line_diff::LineDiffSummary;
 use crate::parse::Lang;
-use crate::rules::{Finding, FindingKind, Severity};
+use crate::rules::{Finding, FindingKind, RULE_CATALOG, Severity};
 
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -271,147 +271,16 @@ fn sarif_level(sev: Severity) -> &'static str {
 }
 
 fn sarif_rule_catalog() -> Vec<SarifRuleDescriptor> {
-    const RULES: &[(&str, &str, &str)] = &[
-        (
-            "merge-conflict-marker",
-            "error",
-            "Added git merge conflict marker",
-        ),
-        (
-            "verified-secret",
-            "error",
-            "Added verified secret token, private key, or remote database password",
-        ),
-        (
-            "ci-gate-weakened",
-            "error",
-            "CI workflow gate weakened via continue-on-error or ignored test/lint failure",
-        ),
-        (
-            "destructive-sql-migration",
-            "error",
-            "Destructive SQL or ORM migration operation added",
-        ),
-        (
-            "deleted-test-assertions",
-            "error",
-            "Test case lost assertions or was removed with assertions present",
-        ),
-        (
-            "skipped-test-added",
-            "error",
-            "Test skip or ignore directive added",
-        ),
-        (
-            "empty-error-swallow",
-            "error",
-            "Uncommented empty error handler added in production code",
-        ),
-        (
-            "lint-suppression-added",
-            "error",
-            "Lint or type suppression directive added",
-        ),
-        (
-            "prod-stub-added",
-            "error",
-            "Unimplemented stub or placeholder added in production code",
-        ),
-        (
-            "tls-verification-disabled",
-            "error",
-            "TLS certificate or hostname verification disabled in production code",
-        ),
-        (
-            "command-injection-added",
-            "error",
-            "Potential command injection via dynamic shell execution",
-        ),
-        (
-            "sql-interpolation-added",
-            "error",
-            "Potential SQL injection via dynamic string interpolation",
-        ),
-        (
-            "debug-artifact-added",
-            "error",
-            "Debugger artifact added in production code",
-        ),
-        (
-            "auth-bypass-added",
-            "error",
-            "Explicit authentication or JWT signature verification bypass added",
-        ),
-        (
-            "cors-wildcard-credentials",
-            "error",
-            "CORS wildcard or reflected origin combined with credentials enabled",
-        ),
-        (
-            "import-boundary-violated",
-            "error",
-            "Newly added import violates configured architectural boundary",
-        ),
-        (
-            "public-api-changed",
-            "warning",
-            "Public symbol signature changed or removed",
-        ),
-        (
-            "error-handling-weakened",
-            "warning",
-            "Error handler count decreased in modified production symbol",
-        ),
-        (
-            "guard-clause-removed",
-            "warning",
-            "Early-return or throw guard clause removed in modified production symbol",
-        ),
-        (
-            "auth-guard-removed",
-            "warning",
-            "Auth guard decorator or parameter removed in modified production symbol",
-        ),
-        (
-            "test-assertion-weakened",
-            "warning",
-            "Test assertion replaced with a weaker or tautological matcher",
-        ),
-        (
-            "unsafe-html-sink-added",
-            "warning",
-            "Unsafe HTML sink added with dynamic input",
-        ),
-        (
-            "blocking-call-in-async",
-            "warning",
-            "Blocking synchronous I/O or sleep call added inside async function",
-        ),
-        (
-            "sensitive-surface-touched",
-            "warning",
-            "Migration, CI workflow, manifest, env, or sensitive path modified",
-        ),
-        (
-            "scope-outlier",
-            "note",
-            "Isolated production file changed outside the main scope directory",
-        ),
-        (
-            "syntax-error",
-            "note",
-            "Tree-sitter syntax error detected in modified file",
-        ),
-    ];
-
-    RULES
+    RULE_CATALOG
         .iter()
-        .map(|&(id, level, desc)| SarifRuleDescriptor {
-            id,
+        .map(|meta| SarifRuleDescriptor {
+            id: meta.id,
             short_description: SarifMessage {
-                text: desc.to_string(),
+                text: meta.summary.to_string(),
             },
-            default_configuration: SarifDefaultConfiguration { level },
+            default_configuration: SarifDefaultConfiguration {
+                level: sarif_level(meta.default_severity),
+            },
         })
         .collect()
 }
@@ -622,5 +491,55 @@ fn format_loc(path: &str, line: Option<usize>) -> String {
     match line {
         Some(l) => format!("{path}:{l}"),
         None => path.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sarif_catalog_matches_rule_catalog_and_schema() {
+        let empty_report = ReviewReport {
+            schema_version: SCHEMA_VERSION,
+            target: "worktree".to_string(),
+            summary: ReportSummary::default(),
+            groups: Vec::new(),
+            findings: Vec::new(),
+            files: Vec::new(),
+            timings: Timings::default(),
+        };
+
+        let val: serde_json::Value =
+            serde_json::from_str(&render_sarif(&empty_report)).expect("valid SARIF JSON");
+        let rules = val["runs"][0]["tool"]["driver"]["rules"]
+            .as_array()
+            .expect("driver.rules must be an array");
+
+        assert_eq!(rules.len(), RULE_CATALOG.len());
+
+        for (json_rule, meta) in rules.iter().zip(RULE_CATALOG.iter()) {
+            assert_eq!(json_rule["id"].as_str(), Some(meta.id));
+            let text = json_rule["shortDescription"]["text"]
+                .as_str()
+                .expect("shortDescription.text must be a string");
+            assert!(!text.is_empty(), "empty shortDescription for {}", meta.id);
+            assert_eq!(text, meta.summary);
+
+            let expected_level = match meta.default_severity {
+                Severity::High => "error",
+                Severity::Medium => "warning",
+                Severity::Info => "note",
+            };
+            let level = json_rule["defaultConfiguration"]["level"]
+                .as_str()
+                .expect("defaultConfiguration.level must be a string");
+            assert!(
+                matches!(level, "error" | "warning" | "note"),
+                "invalid SARIF level `{level}` for {}",
+                meta.id
+            );
+            assert_eq!(level, expected_level, "level mismatch for {}", meta.id);
+        }
     }
 }
