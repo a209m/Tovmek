@@ -699,6 +699,13 @@ fn editor_command_builder_detects_known_editors() {
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
     assert_eq!(q_args, vec!["--wait", "--goto", "src/main.rs:7"]);
+
+    let unix_code = build_editor_command_from("/usr/local/bin/code --wait", path, 7);
+    let u_args: Vec<String> = unix_code
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(u_args, vec!["--wait", "--goto", "src/main.rs:7"]);
 }
 
 #[test]

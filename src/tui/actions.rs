@@ -27,10 +27,14 @@ pub fn build_editor_command_from(editor_spec: &str, file_path: &Path, line: usiz
         cmd.arg(arg);
     }
 
-    let base = Path::new(bin)
+    let file_name = bin
+        .rsplit(['/', '\\'])
+        .find(|s| !s.is_empty())
+        .unwrap_or(bin);
+    let base = Path::new(file_name)
         .file_stem()
         .and_then(|s| s.to_str())
-        .unwrap_or(bin)
+        .unwrap_or(file_name)
         .to_ascii_lowercase();
     let line = line.max(1);
     let path_str = file_path.to_string_lossy();
