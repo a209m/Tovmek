@@ -853,9 +853,9 @@ fn tui_wraps_long_diff_lines_dedups_group_counts_and_keeps_filenames_visible() {
     assert!(display_width(&left_uni) <= 6);
     assert!(left_uni.ends_with("test"));
 
-    let p1 = "frontend/app/doctology_admin/components/AlphaModal.tsx";
-    let p2 = "frontend/app/doctology_admin/components/BetaTable.tsx";
-    let p3 = "frontend/app/doctology_admin/components/very/deeply/nested/GammaDrawer.tsx";
+    let p1 = "frontend/app/workspace_admin/components/AlphaModal.tsx";
+    let p2 = "frontend/app/workspace_admin/components/BetaTable.tsx";
+    let p3 = "frontend/app/workspace_admin/components/very/deeply/nested/GammaDrawer.tsx";
     let long_start = "export const message = \"START_MARKER_";
     let long_end = "END_MARKER_TAIL\";";
     let long_line = format!("{long_start}{}{long_end}\n", "x".repeat(120));
@@ -923,7 +923,7 @@ fn tui_wraps_long_diff_lines_dedups_group_counts_and_keeps_filenames_visible() {
             },
             groups: vec![ReviewGroup {
                 id: "cluster-1".to_string(),
-                title: "frontend/app/doctology_admin (3 files)".to_string(),
+                title: "frontend/app/workspace_admin (3 files)".to_string(),
                 bucket: ReviewBucket::Behavioral,
                 collapsed_by_default: false,
                 reason_tags: vec!["same-dir".to_string()],
@@ -953,7 +953,7 @@ fn tui_wraps_long_diff_lines_dedups_group_counts_and_keeps_filenames_visible() {
     let txt110 = buffer_text(&term110);
 
     assert!(
-        txt110.contains("frontend/app/doctology_admin [3]"),
+        txt110.contains("frontend/app/workspace_admin [3]"),
         "{txt110}"
     );
     assert!(!txt110.contains("(3 files) [3]"), "{txt110}");
