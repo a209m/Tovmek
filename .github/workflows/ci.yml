@@ -30,3 +30,41 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: Get-Item target/release/tovmek.exe | Select-Object Name, @{N='SizeMB';E={[math]::Round($_.Length/1MB,2)}}
+
+  action-smoke:
+    name: Smoke test action (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Run action (latest + SARIF + markdown)
+        uses: ./
+        with:
+          fail-on: none
+          format: md
+          sarif-file: tovmek-smoke.sarif
+
+      - name: Verify SARIF output
+        shell: bash
+        run: |
+          node -e '
+            const fs = require("fs");
+            const s = JSON.parse(fs.readFileSync("tovmek-smoke.sarif", "utf8"));
+            if (s.version !== "2.1.0" || !Array.isArray(s.runs) || s.runs[0]?.tool?.driver?.name !== "tovmek") {
+              throw new Error("Invalid SARIF output");
+            }
+            console.log(`SARIF OK: rules=${s.runs[0].tool.driver.rules.length}, results=${s.runs[0].results.length}`);
+          '
+
+      - name: Run action (pinned v0.1.0 + text)
+        uses: ./
+        with:
+          version: v0.1.0
+          fail-on: none
+          format: text

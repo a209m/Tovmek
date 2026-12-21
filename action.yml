@@ -136,15 +136,15 @@ runs:
         if [[ -n "$TOVMEK_SARIF_FILE" ]]; then
           mkdir -p "$(dirname "$TOVMEK_SARIF_FILE")"
           set +e
-          "$BIN" check --format sarif --fail-on "$TOVMEK_FAIL_ON" "${COMMON_ARGS[@]}" "${RANGE_ARGS[@]}" > "$TOVMEK_SARIF_FILE"
+          "$BIN" check --format sarif --fail-on "$TOVMEK_FAIL_ON" ${COMMON_ARGS[@]+"${COMMON_ARGS[@]}"} ${RANGE_ARGS[@]+"${RANGE_ARGS[@]}"} > "$TOVMEK_SARIF_FILE"
           EXIT_CODE=$?
           set -e
           if [[ "$TOVMEK_FORMAT" != "sarif" ]]; then
-            "$BIN" --format "$TOVMEK_FORMAT" --fail-on none "${COMMON_ARGS[@]}" "${RANGE_ARGS[@]}" || true
+            "$BIN" --format "$TOVMEK_FORMAT" --fail-on none ${COMMON_ARGS[@]+"${COMMON_ARGS[@]}"} ${RANGE_ARGS[@]+"${RANGE_ARGS[@]}"} || true
           fi
           exit "$EXIT_CODE"
         else
-          exec "$BIN" check --format "$TOVMEK_FORMAT" --fail-on "$TOVMEK_FAIL_ON" "${COMMON_ARGS[@]}" "${RANGE_ARGS[@]}"
+          "$BIN" check --format "$TOVMEK_FORMAT" --fail-on "$TOVMEK_FAIL_ON" ${COMMON_ARGS[@]+"${COMMON_ARGS[@]}"} ${RANGE_ARGS[@]+"${RANGE_ARGS[@]}"}
         fi
 
     - name: Run tovmek (Windows)
@@ -170,7 +170,7 @@ runs:
           Write-Error "Invalid format value '$env:TOVMEK_FORMAT' (expected: text, json, md, prompt, sarif)"
           exit 2
         }
-        if ($env:TOVMEK_RANGE.StartsWith('-')) {
+        if ($env:TOVMEK_RANGE -and $env:TOVMEK_RANGE.StartsWith('-')) {
           Write-Error "Invalid range '$env:TOVMEK_RANGE': git range must not start with '-'"
           exit 2
         }
@@ -185,10 +185,28 @@ runs:
 
         $tag = $env:TOVMEK_VERSION
         if ($tag -eq 'latest') {
-          $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/a209m/Tovmek/releases/latest" -Headers @{ "User-Agent" = "tovmek-action" }
-          $tag = $rel.tag_name
-          if (-not $tag -or $tag -notmatch '^v[0-9A-Za-z._-]+$') {
+          $req = [System.Net.HttpWebRequest]::Create("https://github.com/a209m/Tovmek/releases/latest")
+          $req.Method = "HEAD"
+          $req.AllowAutoRedirect = $false
+          $req.UserAgent = "tovmek-action"
+          $resp = $null
+          try {
+            $resp = $req.GetResponse()
+          } catch [System.Net.WebException] {
+            if ($_.Exception.Response) { $resp = $_.Exception.Response } else { throw }
+          }
+          try {
+            $loc = $resp.Headers["Location"]
+          } finally {
+            if ($resp) { $resp.Close() }
+          }
+          if (-not $loc -or $loc -notmatch '/tag/([^/?#]+)') {
             Write-Error "Could not resolve latest release tag from GitHub Releases"
+            exit 2
+          }
+          $tag = $Matches[1]
+          if ($tag -notmatch '^v[0-9A-Za-z._-]+$') {
+            Write-Error "Invalid resolved release tag '$tag'"
             exit 2
           }
         }
@@ -231,7 +249,7 @@ runs:
               if ($LASTEXITCODE -eq 0) { $range = "HEAD~1..HEAD" }
             }
           }
-          if ($range.StartsWith('-')) {
+          if ($range -and $range.StartsWith('-')) {
             Write-Error "Resolved range '$range' must not start with '-'"
             exit 2
           }
@@ -242,11 +260,12 @@ runs:
           if ($range) { $rangeArgs += $range }
 
           if ($env:TOVMEK_SARIF_FILE) {
-            $parent = Split-Path -Parent $env:TOVMEK_SARIF_FILE
+            $sarifPath = [System.IO.Path]::GetFullPath($env:TOVMEK_SARIF_FILE, $PWD.ProviderPath)
+            $parent = Split-Path -Parent $sarifPath
             if ($parent) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
             $sarifOut = & $bin check --format sarif --fail-on $env:TOVMEK_FAIL_ON @commonArgs @rangeArgs
             $exitCode = $LASTEXITCODE
-            [System.IO.File]::WriteAllText($env:TOVMEK_SARIF_FILE, (($sarifOut -join "`n") + "`n"), [System.Text.UTF8Encoding]::new($false))
+            [System.IO.File]::WriteAllText($sarifPath, (($sarifOut -join "`n") + "`n"), [System.Text.UTF8Encoding]::new($false))
             if ($env:TOVMEK_FORMAT -ne 'sarif') {
               & $bin --format $env:TOVMEK_FORMAT --fail-on none @commonArgs @rangeArgs
             }
