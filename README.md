@@ -291,7 +291,7 @@ Measured on Windows 11 Home / Intel Core Ultra 9 285H using the stripped release
 | Cold `--help` startup | `22.44 ms` (median of 5 runs via `bench_spike`) |
 | 50-file / 5,000-LOC mixed diff (`bench_spike`) | `211.06 ms` wall (`193.00 ms` internal: `129.92 ms` ingest, `2.19 ms` diff, `34.57 ms` parse, `20.48 ms` analysis, `21.69 MB` peak RSS) |
 | v0.1 audit corpus (96 real commits across `ripgrep`, `zod`, `fastapi`, `cobra`) | `7 TP / 0 FP` on high alerts |
-| v0.2 real-repo audit (`doctology`, 1,279-file / +167k-LOC TS/PHP/SQL/CI diff) | `0` false positives across the 12 new v0.2 rules |
+| v0.2 real-repo audit (private monorepo, 1,279-file / +167k-LOC TS/PHP/SQL/CI diff) | `0` false positives across the 12 new v0.2 rules |
 
 Per-language timings on 50 files / ~5,000 LOC each (40 prod + 10 test files with imports, guards, error handlers, and assertions; median of 5 warm runs after 1 warmup):
 
@@ -319,7 +319,7 @@ On Windows, `ingest_ms` is mostly `git.exe` spawn time. The actual work (`diff_m
 - Helper assertion resolution works within the same test file. Moving assertions into an imported helper in another file is not tracked across files.
 - Guard-clause checks only detect removed guards and statically falsy conditions (`if (false && …)`). Runtime-dependent inversions like `if (flag && !isAdmin)` require symbolic analysis and are intentionally left alone.
 - Heavy C/C++ macro usage (like `class API_EXPORT Foo`) can produce localized tree-sitter `syntax-error` spans; structural checks back off locally around those spans instead of guessing.
-- Real-repo validation for the 12 new v0.2 rules has so far been run on `doctology` (TypeScript/Next.js, Laravel PHP, SQL migrations, GitHub Actions) and spot-checked on live OSS repos for Python, Go, Rust, and Java (`spf13/cobra`, `encode/httpx`, `BurntSushi/ripgrep`, `pallets/flask`, `google/gson`); the remaining 3 language families (C#, Ruby, and C/C++) are verified against the 96-integration / 2-unit-test recall and false-positive corpus and will be tuned further as real-world diffs turn up edge cases.
+- Real-repo validation for the 12 new v0.2 rules has so far been run on a private production monorepo (TypeScript/Next.js, Laravel PHP, SQL migrations, GitHub Actions) and spot-checked on live OSS repos for Python, Go, Rust, and Java (`spf13/cobra`, `encode/httpx`, `BurntSushi/ripgrep`, `pallets/flask`, `google/gson`); the remaining 3 language families (C#, Ruby, and C/C++) are verified against the 96-integration / 2-unit-test recall and false-positive corpus and will be tuned further as real-world diffs turn up edge cases.
 - Local-variable tracking for SQL interpolation, command injection, and HTML sanitizers is intentionally 1-hop within the same function to stay fast without whole-program dataflow analysis.
 
 ## License
