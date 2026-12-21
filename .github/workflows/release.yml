@@ -189,3 +189,71 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: node packaging/npm/stage.mjs --version "${GITHUB_REF_NAME#v}" --dist dist --publish
+
+  update-taps:
+    name: Update Homebrew tap and Scoop bucket (optional)
+    needs: release
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check tap token
+        id: token
+        env:
+          TAP_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}
+        run: |
+          if [[ -n "$TAP_TOKEN" ]]; then
+            echo "tap=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Skipping tap updates (TAP_GITHUB_TOKEN secret not set)"
+            echo "tap=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.token.outputs.tap == 'true'
+        with:
+          path: repo
+
+      - uses: actions/download-artifact@v4
+        if: steps.token.outputs.tap == 'true'
+        with:
+          name: sha256sums
+          path: dist
+
+      - uses: actions/checkout@v4
+        if: steps.token.outputs.tap == 'true'
+        with:
+          repository: a209m/homebrew-tap
+          token: ${{ secrets.TAP_GITHUB_TOKEN }}
+          path: tap-homebrew
+
+      - uses: actions/checkout@v4
+        if: steps.token.outputs.tap == 'true'
+        with:
+          repository: a209m/scoop-tovmek
+          token: ${{ secrets.TAP_GITHUB_TOKEN }}
+          path: tap-scoop
+
+      - name: Render tap manifests
+        if: steps.token.outputs.tap == 'true'
+        run: |
+          node repo/packaging/render_taps.mjs \
+            --version "${GITHUB_REF_NAME#v}" \
+            --checksums dist/SHA256SUMS.txt \
+            --homebrew tap-homebrew/Formula/tovmek.rb \
+            --scoop tap-scoop/bucket/tovmek.json
+
+      - name: Commit and push updated taps
+        if: steps.token.outputs.tap == 'true'
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          for dir in tap-homebrew tap-scoop; do
+            git -C "$dir" config user.name "github-actions[bot]"
+            git -C "$dir" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            if [[ -n "$(git -C "$dir" status --porcelain)" ]]; then
+              git -C "$dir" add -A
+              git -C "$dir" commit -m "Update tovmek to v${VERSION}"
+              git -C "$dir" push origin HEAD:main
+            else
+              echo "${dir}: already up to date"
+            fi
+          done
