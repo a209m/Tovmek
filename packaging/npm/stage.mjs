@@ -155,6 +155,13 @@ function extractArchive(archivePath, outDir, ext, bin) {
   run("tar", ["-xf", archivePath, "-C", outDir, bin]);
 }
 
+async function isPublishedOnNpm(pkgName, version) {
+  const res = await fetch(
+    `https://registry.npmjs.org/${encodeURIComponent(pkgName)}/${encodeURIComponent(version)}`
+  );
+  return res.status === 200;
+}
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const version = opts.version || readCargoVersion();
@@ -275,7 +282,12 @@ async function main() {
     const publishArgs = ["publish", "--access", "public"];
     if (opts.dryRun) publishArgs.push("--dry-run");
     for (const dir of [...pkgDirs, wrapperDir]) {
-      console.log(`Publishing ${path.basename(dir)}...`);
+      const name = path.basename(dir);
+      if (!opts.dryRun && (await isPublishedOnNpm(name, version))) {
+        console.log(`Skipping ${name}@${version} (already published on npm)`);
+        continue;
+      }
+      console.log(`Publishing ${name}...`);
       run("npm", publishArgs, dir);
     }
   }
