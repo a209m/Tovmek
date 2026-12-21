@@ -2,6 +2,17 @@
 
 All notable changes to `tovmek` are documented in this file.
 
+## [0.1.1] - 2026-12-21
+
+Packaging, GitHub Action reliability, and automated multi-channel release pipeline update.
+
+### Fixed
+- **GitHub Action (`action.yml`):** guarded `$env:TOVMEK_RANGE` and resolved `$range` against `$null` on Windows runners when `range` is omitted, replaced rate-limited unauthenticated `api.github.com` release lookup with `/releases/latest` redirect resolution, resolved relative `sarif-file` paths against `$PWD`, and fixed Bash 3.2 `set -u` empty-array expansion plus `$TMP_DIR` cleanup on macOS/Linux.
+
+### Added
+- **Multi-channel distribution:** npm wrapper (`npx tovmek` + 5 platform packages), Homebrew tap (`brew install a209m/tap/tovmek`), Scoop bucket (`scoop install tovmek/tovmek`), crates.io / `cargo-binstall`, and SHA-256-verified one-line installers (`install.sh` / `install.ps1`).
+- **Release & CI automation:** npm OIDC Trusted Publishing (`publish-npm` with Node 24 + `id-token: write`), automated `crates.io` publish, automated Homebrew/Scoop tap updates (`packaging/render_taps.mjs`), and 3-OS `action-smoke` CI verification.
+
 ## [0.1.0] - 2026-12-19
 
 First public release of `tovmek` — a fast, zero-LLM, deterministic local CLI and TUI for structural git diff review.

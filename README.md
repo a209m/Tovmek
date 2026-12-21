@@ -6,7 +6,7 @@
   </picture>
 </p>
 
-> **Public Beta (`v0.1.0`):** Early trial release — rules, CLI flags, and output formats may change before `v1.0`. False positives or rough edges? [Open an issue](https://github.com/a209m/Tovmek/issues).
+> **Public Beta (`0.x`):** Early trial release — rules, CLI flags, and output formats may change before `v1.0`. False positives or rough edges? [Open an issue](https://github.com/a209m/Tovmek/issues).
 
 `tovmek` is a fast, zero-LLM local diff checker for catching regressions in large git diffs — especially multi-file branches from coding agents — before they get committed or merged. Run it as a `pre-commit` gate (`tovmek check --staged`), pipe compact findings back into an agent (`tovmek --format prompt`), or browse hunks interactively with the optional `tovmek tui`.
 
@@ -105,7 +105,7 @@ If `tovmek` is on your `PATH`, add this to `.pre-commit-config.yaml` to run `tov
 ```yaml
 repos:
   - repo: https://github.com/a209m/Tovmek
-    rev: v0.1.0
+    rev: v0.1.1
     hooks:
       - id: tovmek-check
 ```
@@ -138,9 +138,9 @@ Minimal GitHub Actions PR gate (using the root [action.yml](action.yml)):
 - uses: actions/checkout@v4
   with:
     fetch-depth: 0
-- uses: a209m/Tovmek@v0.1.0
+- uses: a209m/Tovmek@v0.1.1
   with:
-    version: v0.1.0
+    version: v0.1.1
     range: origin/${{ github.base_ref }}..HEAD
     fail-on: high
     sarif-file: tovmek.sarif
