@@ -11,6 +11,8 @@
 [![crates.io](https://img.shields.io/crates/v/tovmek)](https://crates.io/crates/tovmek)
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
 
+![tovmek terminal demo](assets/demo.gif)
+
 > **Public Beta (`0.x`):** Early trial release — rules, CLI flags, and output formats may change before `v1.0`. False positives or rough edges? [Open an issue](https://github.com/a209m/Tovmek/issues).
 
 `tovmek` is a fast, zero-LLM local diff checker for catching regressions in large git diffs — especially multi-file branches from coding agents — before they get committed or merged. Run it as a `pre-commit` gate (`tovmek check --staged`), pipe compact findings back into an agent (`tovmek --format prompt`), or browse hunks interactively with the optional `tovmek tui`.
