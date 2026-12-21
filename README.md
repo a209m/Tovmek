@@ -55,19 +55,21 @@ Almost all of that time (`81.78 ms`) is spawning `git` on Windows. Diffing, tree
 
 ## Install
 
-Install from GitHub with Cargo (requires Rust 1.90+ and a C compiler for the tree-sitter grammars):
+Download a pre-built binary from [GitHub Releases](https://github.com/a209m/Tovmek/releases/latest) (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc` + `SHA256SUMS.txt`).
+
+Or build from source with Cargo (requires Rust 1.90+ and a C compiler for the tree-sitter grammars):
 
 ```sh
-cargo install --git https://github.com/a209m/tovmek --locked
+cargo install --git https://github.com/a209m/Tovmek --tag v0.1.0 --locked
 ```
 
 Or from a local clone:
 
 ```sh
-git clone https://github.com/a209m/tovmek && cd tovmek && cargo install --path . --locked
+git clone https://github.com/a209m/Tovmek && cd Tovmek && cargo install --path . --locked
 ```
 
-Pre-built GitHub Release binaries (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc` + `SHA256SUMS.txt`), `cargo binstall tovmek`, Homebrew (`packaging/homebrew/tovmek.rb.tmpl`), and Scoop (`packaging/scoop/tovmek.json.tmpl`) are not live yet. They will be enabled once tagged releases and the tap repos (`a209m/homebrew-tap`, `a209m/scoop-tovmek`) are published.
+`crates.io` (`cargo install tovmek` / `cargo binstall tovmek`), Homebrew (`packaging/homebrew/tovmek.rb.tmpl`), and Scoop (`packaging/scoop/tovmek.json.tmpl`) are coming soon once crates.io and the tap repos (`a209m/homebrew-tap`, `a209m/scoop-tovmek`) are published.
 
 ### pre-commit hook
 
@@ -75,8 +77,8 @@ If `tovmek` is on your `PATH`, add this to `.pre-commit-config.yaml` to run `tov
 
 ```yaml
 repos:
-  - repo: https://github.com/a209m/tovmek
-    rev: main
+  - repo: https://github.com/a209m/Tovmek
+    rev: v0.1.0
     hooks:
       - id: tovmek-check
 ```
@@ -103,7 +105,7 @@ Other flags: `--repo <PATH>`, `--config <PATH>`, `--no-color` (also respects `NO
 
 See [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md) for copy-paste setups covering a Claude Code `Stop` hook, Cursor `.cursor/rules/tovmek.mdc`, `AGENTS.md` / `CLAUDE.md`, and GitHub Code Scanning SARIF uploads.
 
-Minimal GitHub Actions PR gate (using the root [action.yml](action.yml); pre-built binary download goes live once the first tagged release publishes):
+Minimal GitHub Actions PR gate (using the root [action.yml](action.yml)):
 
 ```yaml
 - uses: actions/checkout@v4

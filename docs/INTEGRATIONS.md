@@ -81,8 +81,6 @@ Fix every reported finding and re-run until exit code is `0`. Never silence a fi
 
 ## GitHub Actions
 
-> **Note:** Pre-built release downloads in `action.yml` become live once the first tagged release (e.g. `v0.1.0`) is published on GitHub Releases.
-
 ### PR diff gate
 
 Create `.github/workflows/tovmek.yml`:
