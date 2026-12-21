@@ -4,8 +4,19 @@ version = "0.1.0"
 edition = "2024"
 license = "AGPL-3.0-only"
 description = "Fast, zero-LLM, deterministic structural diff analyzer"
-repository = "https://github.com/a209m/tovmek"
+repository = "https://github.com/a209m/Tovmek"
 readme = "README.md"
+exclude = [
+    ".github/",
+    ".gitattributes",
+    ".pre-commit-hooks.yaml",
+    "action.yml",
+    "assets/",
+    "docs/",
+    "install.sh",
+    "install.ps1",
+    "packaging/",
+]
 keywords = ["git", "diff", "code-review", "tree-sitter", "tui"]
 categories = ["command-line-utilities", "development-tools"]
 rust-version = "1.90"

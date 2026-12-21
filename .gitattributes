@@ -1,0 +1,2 @@
+*.sh text eol=lf
+packaging/npm/tovmek/bin/tovmek.js text eol=lf

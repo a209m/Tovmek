@@ -1,0 +1,41 @@
+{
+  "name": "tovmek",
+  "version": "0.1.0",
+  "description": "Fast, zero-LLM, deterministic structural diff analyzer",
+  "license": "AGPL-3.0-only",
+  "bin": {
+    "tovmek": "bin/tovmek.js"
+  },
+  "files": [
+    "bin/tovmek.js",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/a209m/Tovmek.git"
+  },
+  "homepage": "https://github.com/a209m/Tovmek#readme",
+  "bugs": {
+    "url": "https://github.com/a209m/Tovmek/issues"
+  },
+  "keywords": [
+    "git",
+    "diff",
+    "code-review",
+    "tree-sitter",
+    "cli",
+    "tui",
+    "sarif"
+  ],
+  "optionalDependencies": {
+    "tovmek-darwin-arm64": "0.1.0",
+    "tovmek-darwin-x64": "0.1.0",
+    "tovmek-linux-x64": "0.1.0",
+    "tovmek-linux-arm64": "0.1.0",
+    "tovmek-win32-x64": "0.1.0"
+  }
+}

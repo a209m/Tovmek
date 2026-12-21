@@ -55,21 +55,39 @@ Almost all of that time (`81.78 ms`) is spawning `git` on Windows. Diffing, tree
 
 ## Install
 
-Download a pre-built binary from [GitHub Releases](https://github.com/a209m/Tovmek/releases/latest) (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc` + `SHA256SUMS.txt`).
+**Homebrew (macOS / Linux):**
 
-Or build from source with Cargo (requires Rust 1.90+ and a C compiler for the tree-sitter grammars):
+```sh
+brew install a209m/tap/tovmek
+```
+
+**Scoop (Windows):**
+
+```powershell
+scoop bucket add tovmek https://github.com/a209m/scoop-tovmek
+scoop install tovmek/tovmek
+```
+
+**One-line installer (no package manager required; verifies SHA-256):**
+
+- macOS / Linux:
+  ```sh
+  curl -fsSL https://raw.githubusercontent.com/a209m/Tovmek/main/install.sh | sh
+  ```
+- Windows (PowerShell):
+  ```powershell
+  irm https://raw.githubusercontent.com/a209m/Tovmek/main/install.ps1 | iex
+  ```
+
+**Pre-built binaries:** download directly from [GitHub Releases](https://github.com/a209m/Tovmek/releases/latest) (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc` + `SHA256SUMS.txt`).
+
+**From source with Cargo** (requires Rust 1.90+ and a C compiler for the tree-sitter grammars):
 
 ```sh
 cargo install --git https://github.com/a209m/Tovmek --tag v0.1.0 --locked
 ```
 
-Or from a local clone:
-
-```sh
-git clone https://github.com/a209m/Tovmek && cd Tovmek && cargo install --path . --locked
-```
-
-`crates.io` (`cargo install tovmek` / `cargo binstall tovmek`), Homebrew (`packaging/homebrew/tovmek.rb.tmpl`), and Scoop (`packaging/scoop/tovmek.json.tmpl`) are coming soon once crates.io and the tap repos (`a209m/homebrew-tap`, `a209m/scoop-tovmek`) are published.
+`npx tovmek` (`packaging/npm/`) and `crates.io` (`cargo install tovmek` / `cargo binstall tovmek`) are ready in-repo and will go live once published to npm and crates.io.
 
 ### pre-commit hook
 
