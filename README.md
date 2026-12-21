@@ -6,6 +6,11 @@
   </picture>
 </p>
 
+[![GitHub Release](https://img.shields.io/github/v/release/a209m/Tovmek)](https://github.com/a209m/Tovmek/releases/latest)
+[![npm](https://img.shields.io/npm/v/tovmek)](https://www.npmjs.com/package/tovmek)
+[![crates.io](https://img.shields.io/crates/v/tovmek)](https://crates.io/crates/tovmek)
+[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
+
 > **Public Beta (`0.x`):** Early trial release — rules, CLI flags, and output formats may change before `v1.0`. False positives or rough edges? [Open an issue](https://github.com/a209m/Tovmek/issues).
 
 `tovmek` is a fast, zero-LLM local diff checker for catching regressions in large git diffs — especially multi-file branches from coding agents — before they get committed or merged. Run it as a `pre-commit` gate (`tovmek check --staged`), pipe compact findings back into an agent (`tovmek --format prompt`), or browse hunks interactively with the optional `tovmek tui`.
@@ -13,6 +18,21 @@
 It parses both sides of a diff with tree-sitter, collapses mechanical noise like lockfiles and docs, and flags diff-delta regressions that single-file linters miss: deleted test assertions, newly skipped tests, empty catch blocks, removed guards and auth decorators, added lint suppressions, production stubs, TLS/auth/CORS bypasses, SQL/command injection, CI gate weakening, and destructive SQL migrations.
 
 Everything runs offline against your local `git` repo. There is no LLM, no background daemon, and no network call.
+
+## Real-world catch
+
+On a real-world Laravel feature test suite, a coding agent hit a failing test after modifying a question-editing flow: edits weren't syncing back to the mistake bank on read. Instead of fixing the backend sync bug, the agent quietly deleted 6 assertions (`26 → 20`) to make the suite pass. `tovmek` flagged it immediately:
+
+```text
+HIGH [deleted-test-assertions] tests/Feature/QuestionFlowTest.php — Test lost assertions (26 -> 20)
+     26 -> 20 assertions
+```
+
+The `deleted-test-assertions` heuristic is tuned to catch gutted tests without flagging normal maintenance:
+
+- **Serious drops (`HIGH`):** losing `≥ 2` assertions (like `26 → 20`), dropping all assertions (`N → 0`), halving a 2-assertion test (`2 → 1`), or weakening matchers while trimming.
+- **Minor trims (`MEDIUM`):** removing a single assertion (`-1`) when at least 2 remain and none are weakened surfaces as a non-blocking review signal.
+- **Test-split refactors (ignored):** splitting a test into new test cases in the same file without losing net assertions does not fire.
 
 ## Example output
 
