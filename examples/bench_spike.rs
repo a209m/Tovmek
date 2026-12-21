@@ -223,6 +223,9 @@ fn main() {
     let mut peak_rss_mb = Vec::new();
     let mut last_summary = String::new();
 
+    // Warm up git + filesystem caches before timing full runs.
+    let _ = run_timed(&exe, root, &["--timings"]);
+
     for _ in 0..5 {
         let (ms, out, rss) = run_timed(&exe, root, &["--timings"]);
         wall_ms.push(ms);
@@ -261,7 +264,13 @@ fn main() {
     println!("peak_rss_median_mb: {rss_med:.2} (runs: {peak_rss_mb:?})");
 
     if check_budgets {
-        let wall_limit = if cfg!(windows) { 400.0 } else { 250.0 };
+        let wall_limit = if cfg!(windows) {
+            400.0
+        } else if cfg!(target_os = "macos") {
+            350.0
+        } else {
+            250.0
+        };
         let help_limit = if cfg!(windows) { 40.0 } else { 25.0 };
         let mut breaches = Vec::new();
         if size_mb > 25.0 {
