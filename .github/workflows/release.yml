@@ -147,11 +147,41 @@ jobs:
             dist/tovmek-*
             dist/SHA256SUMS.txt
 
-  publish-registries:
-    name: Publish to crates.io and npm (optional)
+  publish-crates:
+    name: Publish to crates.io (optional)
     needs: release
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check crates.io token
+        id: token
+        env:
+          CARGO_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [[ -n "$CARGO_TOKEN" ]]; then echo "crates=true" >> "$GITHUB_OUTPUT"; else echo "crates=false" >> "$GITHUB_OUTPUT"; fi
+
+      - uses: actions/checkout@v4
+        if: steps.token.outputs.crates == 'true'
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.token.outputs.crates == 'true'
+
+      - name: Publish to crates.io
+        if: steps.token.outputs.crates == 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish --locked
+
+  publish-npm:
+    name: Publish to npm (OIDC)
+    needs: release
+    if: startsWith(github.ref, 'refs/tags/v') && github.repository == 'a209m/Tovmek'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v4
 
@@ -160,35 +190,14 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Check registry tokens
-        id: tokens
-        env:
-          CARGO_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          if [[ -n "$CARGO_TOKEN" ]]; then echo "crates=true" >> "$GITHUB_OUTPUT"; else echo "crates=false" >> "$GITHUB_OUTPUT"; fi
-          if [[ -n "$NPM_TOKEN" ]]; then echo "npm=true" >> "$GITHUB_OUTPUT"; else echo "npm=false" >> "$GITHUB_OUTPUT"; fi
-
-      - uses: dtolnay/rust-toolchain@stable
-        if: steps.tokens.outputs.crates == 'true'
-
-      - name: Publish to crates.io
-        if: steps.tokens.outputs.crates == 'true'
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo publish --locked
-
       - uses: actions/setup-node@v4
-        if: steps.tokens.outputs.npm == 'true'
         with:
-          node-version: "20"
-          registry-url: https://registry.npmjs.org
+          node-version: "24"
 
       - name: Publish to npm
-        if: steps.tokens.outputs.npm == 'true'
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: node packaging/npm/stage.mjs --version "${GITHUB_REF_NAME#v}" --dist dist --publish
+        run: |
+          npm --version
+          node packaging/npm/stage.mjs --version "${GITHUB_REF_NAME#v}" --dist dist --publish
 
   update-taps:
     name: Update Homebrew tap and Scoop bucket (optional)
