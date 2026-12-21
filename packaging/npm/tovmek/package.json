@@ -1,6 +1,6 @@
 {
   "name": "tovmek",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Fast, zero-LLM, deterministic structural diff analyzer",
   "license": "AGPL-3.0-only",
   "bin": {
@@ -32,10 +32,10 @@
     "sarif"
   ],
   "optionalDependencies": {
-    "tovmek-darwin-arm64": "0.1.1",
-    "tovmek-darwin-x64": "0.1.1",
-    "tovmek-linux-x64": "0.1.1",
-    "tovmek-linux-arm64": "0.1.1",
-    "tovmek-win32-x64": "0.1.1"
+    "tovmek-darwin-arm64": "0.1.2",
+    "tovmek-darwin-x64": "0.1.2",
+    "tovmek-linux-x64": "0.1.2",
+    "tovmek-linux-arm64": "0.1.2",
+    "tovmek-win32-x64": "0.1.2"
   }
 }

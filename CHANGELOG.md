@@ -2,6 +2,14 @@
 
 All notable changes to `tovmek` are documented in this file.
 
+## [0.1.2] - 2026-12-21
+
+Idempotent npm release staging and macOS CI benchmark stability update.
+
+### Fixed
+- **npm release staging (`packaging/npm/stage.mjs`):** skip versions already published on npm during `--publish` so release reruns are idempotent.
+- **CI benchmark stability (`examples/bench_spike.rs`):** add a `--timings` warmup run before timed iterations and raise the macOS wall-time budget to `350 ms` (keeping Linux at `250 ms` and Windows at `400 ms`).
+
 ## [0.1.1] - 2026-12-21
 
 Packaging, GitHub Action reliability, and automated multi-channel release pipeline update.

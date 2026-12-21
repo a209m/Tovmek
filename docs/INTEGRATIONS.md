@@ -99,9 +99,9 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: a209m/Tovmek@v0.1.1
+      - uses: a209m/Tovmek@v0.1.2
         with:
-          version: v0.1.1
+          version: v0.1.2
           range: origin/${{ github.base_ref }}..HEAD
           fail-on: high
           format: text
@@ -130,9 +130,9 @@ jobs:
           fetch-depth: 0
 
       - name: Run tovmek
-        uses: a209m/Tovmek@v0.1.1
+        uses: a209m/Tovmek@v0.1.2
         with:
-          version: v0.1.1
+          version: v0.1.2
           range: origin/${{ github.base_ref }}..HEAD
           fail-on: high
           format: text
