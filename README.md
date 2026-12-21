@@ -6,6 +6,8 @@
   </picture>
 </p>
 
+> **Public Beta (`v0.1.0`):** Early trial release — rules, CLI flags, and output formats may change before `v1.0`. False positives or rough edges? [Open an issue](https://github.com/a209m/Tovmek/issues).
+
 `tovmek` is a fast, zero-LLM local diff checker for catching regressions in large git diffs — especially multi-file branches from coding agents — before they get committed or merged. Run it as a `pre-commit` gate (`tovmek check --staged`), pipe compact findings back into an agent (`tovmek --format prompt`), or browse hunks interactively with the optional `tovmek tui`.
 
 It parses both sides of a diff with tree-sitter, collapses mechanical noise like lockfiles and docs, and flags diff-delta regressions that single-file linters miss: deleted test assertions, newly skipped tests, empty catch blocks, removed guards and auth decorators, added lint suppressions, production stubs, TLS/auth/CORS bypasses, SQL/command injection, CI gate weakening, and destructive SQL migrations.
