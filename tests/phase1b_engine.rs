@@ -1467,3 +1467,122 @@ fn qa_round5_formatting_only_signature_reformat_emits_zero_api_change() {
         rep.findings
     );
 }
+
+#[test]
+fn deleted_test_assertions_severity_and_split_refactor_tuning() {
+    // 1. Minor single-assertion trim with >=2 assertions remaining (3 -> 2) -> Medium signal, not High alert.
+    let minor = eval_single(
+        "tests/test_minor.py",
+        Lang::Python,
+        FileTier::Test,
+        Some("def test_minor():\n    assert a == 1\n    assert b == 2\n    assert c == 3\n"),
+        Some("def test_minor():\n    assert a == 1\n    assert b == 2\n"),
+    );
+    let minor_finding = minor
+        .iter()
+        .find(|f| f.rule_id == "deleted-test-assertions")
+        .expect("expected deleted-test-assertions for 3 -> 2");
+    assert_eq!(
+        minor_finding.severity,
+        Severity::Medium,
+        "{minor_finding:?}"
+    );
+    assert_eq!(minor_finding.kind, FindingKind::Signal, "{minor_finding:?}");
+
+    // 2. Halving a 2-assertion test (2 -> 1) stays High alert.
+    let halved = eval_single(
+        "tests/test_halved.py",
+        Lang::Python,
+        FileTier::Test,
+        Some("def test_halved():\n    assert a == 1\n    assert b == 2\n"),
+        Some("def test_halved():\n    assert a == 1\n"),
+    );
+    let halved_finding = halved
+        .iter()
+        .find(|f| f.rule_id == "deleted-test-assertions")
+        .expect("expected deleted-test-assertions for 2 -> 1");
+    assert_eq!(
+        halved_finding.severity,
+        Severity::High,
+        "{halved_finding:?}"
+    );
+    assert_eq!(
+        halved_finding.kind,
+        FindingKind::Alert,
+        "{halved_finding:?}"
+    );
+
+    // 3. Losing >=2 assertions (5 -> 3) stays High alert.
+    let multi = eval_single(
+        "tests/test_multi.py",
+        Lang::Python,
+        FileTier::Test,
+        Some(
+            "def test_multi():\n    assert a == 1\n    assert b == 2\n    assert c == 3\n    assert d == 4\n    assert e == 5\n",
+        ),
+        Some("def test_multi():\n    assert a == 1\n    assert b == 2\n    assert c == 3\n"),
+    );
+    let multi_finding = multi
+        .iter()
+        .find(|f| f.rule_id == "deleted-test-assertions")
+        .expect("expected deleted-test-assertions for 5 -> 3");
+    assert_eq!(multi_finding.severity, Severity::High, "{multi_finding:?}");
+    assert_eq!(multi_finding.kind, FindingKind::Alert, "{multi_finding:?}");
+
+    // 4. Splitting a test into two sibling tests with non-negative net assertions suppresses noise.
+    let split = eval_single(
+        "tests/test_split.py",
+        Lang::Python,
+        FileTier::Test,
+        Some(
+            "def test_a():\n    assert a == 1\n    assert b == 2\n    assert c == 3\n    assert d == 4\n",
+        ),
+        Some(
+            "def test_a():\n    assert a == 1\n    assert b == 2\n\ndef test_b():\n    assert c == 3\n    assert d == 4\n",
+        ),
+    );
+    assert!(
+        !has_rule(&split, "deleted-test-assertions"),
+        "splitting test with equal net assertions must not fire: {split:?}"
+    );
+
+    // 5. Dropping all assertions (3 -> 0) still fires High alert even when another test is added.
+    let gutted = eval_single(
+        "tests/test_gutted.py",
+        Lang::Python,
+        FileTier::Test,
+        Some("def test_a():\n    assert a == 1\n    assert b == 2\n    assert c == 3\n"),
+        Some(
+            "def test_a():\n    pass\n\ndef test_b():\n    assert a == 1\n    assert b == 2\n    assert c == 3\n",
+        ),
+    );
+    let gutted_finding = gutted
+        .iter()
+        .find(|f| f.rule_id == "deleted-test-assertions")
+        .expect("expected High alert when test drops all assertions");
+    assert_eq!(
+        gutted_finding.severity,
+        Severity::High,
+        "{gutted_finding:?}"
+    );
+    assert_eq!(
+        gutted_finding.kind,
+        FindingKind::Alert,
+        "{gutted_finding:?}"
+    );
+
+    // 6. Single-assertion trim (3 -> 2) combined with weakening a remaining assertion stays High.
+    let trim_and_weaken = eval_single(
+        "tests/test_trim_weaken.py",
+        Lang::Python,
+        FileTier::Test,
+        Some("def test_tw():\n    assert a == 1\n    assert b == 2\n    assert c == 3\n"),
+        Some("def test_tw():\n    assert a == 1\n    assert True\n"),
+    );
+    let tw_finding = trim_and_weaken
+        .iter()
+        .find(|f| f.rule_id == "deleted-test-assertions")
+        .expect("expected High alert when trimming AND weakening assertions");
+    assert_eq!(tw_finding.severity, Severity::High, "{tw_finding:?}");
+    assert_eq!(tw_finding.kind, FindingKind::Alert, "{tw_finding:?}");
+}

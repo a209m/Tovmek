@@ -504,8 +504,26 @@ pub fn evaluate_file_rules_with_config(
         if sym.is_test && sym.kind == crate::ir::SymbolKind::Test {
             match &sym.change {
                 DeltaKind::SignatureChanged { .. } | DeltaKind::BodyChanged
-                    if sym.new_assertions < sym.old_assertions =>
+                    if sym.new_assertions < sym.old_assertions
+                        && !(sym.new_assertions > 0
+                            && sym.new_weak_assertions <= sym.old_weak_assertions
+                            && has_added_test_with_assertions
+                            && net_test_assertion_delta >= 0) =>
                 {
+                    let lost = sym.old_assertions - sym.new_assertions;
+                    // Single-assertion trim when >=2 assertions remain and no assertion was
+                    // weakened (e.g. 3 -> 2, 17 -> 16) is usually setup/spec churn rather than
+                    // gutted coverage: surface as Medium signal instead of blocking High alert.
+                    // Dropping all assertions (N -> 0), losing >=2 assertions, halving a
+                    // 2-assertion test (2 -> 1), or weakening while trimming stays High.
+                    let (severity, kind) = if sym.new_assertions >= 2
+                        && lost == 1
+                        && sym.new_weak_assertions <= sym.old_weak_assertions
+                    {
+                        (Severity::Medium, FindingKind::Signal)
+                    } else {
+                        (Severity::High, FindingKind::Alert)
+                    };
                     let msg = if sym.new_assertions == 0 {
                         format!(
                             "Test `{}` dropped all assertions ({} -> 0)",
@@ -521,8 +539,8 @@ pub fn evaluate_file_rules_with_config(
                         &mut findings,
                         make_finding(
                             "deleted-test-assertions",
-                            Severity::High,
-                            FindingKind::Alert,
+                            severity,
+                            kind,
                             input.path,
                             target_line,
                             end_line,
