@@ -55,6 +55,14 @@ Almost all of that time (`81.78 ms`) is spawning `git` on Windows. Diffing, tree
 
 ## Install
 
+**npm (Node.js — zero-compile pre-built binary):**
+
+```sh
+npx tovmek
+# or install globally
+npm install -g tovmek
+```
+
 **Homebrew (macOS / Linux):**
 
 ```sh
@@ -66,6 +74,13 @@ brew install a209m/tap/tovmek
 ```powershell
 scoop bucket add tovmek https://github.com/a209m/scoop-tovmek
 scoop install tovmek/tovmek
+```
+
+**Cargo / `cargo-binstall` (crates.io):**
+
+```sh
+cargo binstall tovmek          # pre-built binary
+cargo install tovmek --locked  # build from source (Rust 1.90+ & C compiler)
 ```
 
 **One-line installer (no package manager required; verifies SHA-256):**
@@ -80,14 +95,6 @@ scoop install tovmek/tovmek
   ```
 
 **Pre-built binaries:** download directly from [GitHub Releases](https://github.com/a209m/Tovmek/releases/latest) (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc` + `SHA256SUMS.txt`).
-
-**From source with Cargo** (requires Rust 1.90+ and a C compiler for the tree-sitter grammars):
-
-```sh
-cargo install --git https://github.com/a209m/Tovmek --tag v0.1.0 --locked
-```
-
-`npx tovmek` (`packaging/npm/`) and `crates.io` (`cargo install tovmek` / `cargo binstall tovmek`) are ready in-repo and will go live once published to npm and crates.io.
 
 ### pre-commit hook
 
