@@ -26,14 +26,15 @@ jobs:
             target: aarch64-unknown-linux-gnu
             archive: tar.gz
             run_tests: true
-          - os: macos-latest
+          # Use macos-15-intel (active until Nov 2027) while GitHub's macOS arm64 pool has capacity errors.
+          - os: macos-15-intel
             target: aarch64-apple-darwin
             archive: tar.gz
-            run_tests: true
-          - os: macos-latest
+            run_tests: false
+          - os: macos-15-intel
             target: x86_64-apple-darwin
             archive: tar.gz
-            run_tests: false
+            run_tests: true
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             archive: zip
