@@ -2,6 +2,19 @@
 
 All notable changes to `tovmek` are documented in this file.
 
+## [0.2.0] - 2026-12-23
+
+JS/TS extraction coverage, condition/threshold diff-delta rules, richer finding context, extraction coverage reporting, and verify-intent prompt framing.
+
+### Added
+- **Expanded JS/TS function extraction (`src/lang/ts.rs`):** extracts non-exported `const`/`let`/`var` function expressions and arrow functions (unwrapping parens, `as`, `satisfies`, `<T>`, and `!`), `obj.prop` / `obj["prop"]` assignments, `exports.*` / `module.exports*`, class arrow fields, and `export default` functions/arrows (5/5 function forms).
+- **Condition & threshold diff-delta rules (`src/lang/cond.rs`, `src/delta.rs`, `src/rules.rs`):** added `condition-inverted`, `condition-replaced`, and `threshold-changed` backed by a shared AST/NNF condition engine (TS/JS, Python incl. `elif`, Rust, Go), expanding `RULE_CATALOG` from 26 to 29 rules with De Morgan, operand-swap, arm-swap, integer-boundary, and pure-rename false-positive suppressions.
+- **Finding confidence & structured context (`src/rules.rs`, `src/report.rs`):** added per-finding `confidence` (`high|medium|low`) and optional `context` (`before_snippet`, `after_snippet`, `old_line`, `new_line`, `guard_context`, `rationale`, `suggested_check`) in JSON (`schema_version = 1` additive) and SARIF 2.1.0 `properties`.
+- **Extraction coverage reporting (`src/lib.rs`, `src/report.rs`):** added `coverage` summary (`files_read`, `files_behavioral`, `files_with_function_changes`, `files_without_function_changes`, `unmapped_files`) and per-file `unmapped_reason` across text, markdown, prompt, JSON, and SARIF `runs[].properties.coverage`.
+
+### Changed
+- **Prompt output framing (`src/report.rs`):** rewrote `--format prompt` to instruct reviewers/agents to verify intent before modifying, separate `High-Risk Alerts` from `Structural Deltas`, include confidence and rich context per finding, and explicitly warn on zero-finding diffs with unmapped behavioral files.
+
 ## [0.1.2] - 2026-12-21
 
 Idempotent npm release staging and macOS CI benchmark stability update.
