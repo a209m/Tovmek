@@ -3,6 +3,7 @@ source: tests/phase1b_engine.rs
 expression: text
 ---
 tovmek [HEAD] 9 files (+11 -14, meaningful 7 / mechanical 2) | 1 alert, 8 medium, 1 info
+coverage: 9 read | 5 behavioral | 6 with fn changes | 3 without fn changes
 
 High-Risk Alerts
   HIGH [empty-error-swallow] src/auth/service.ts:4 — Empty error swallow introduced in production code
@@ -17,7 +18,9 @@ Review Signals
   MED  [error-handling-weakened] src/auth/service.ts:1 — Error handling weakened in `authenticate` (1 -> 0)
        1 -> 0 error handlers
   MED  [guard-clause-removed] src/auth/service.ts:1 — Guard clause removed in `authenticate` (1 -> 0)
-       1 -> 0 guard clauses
+       1 -> 0 guards; removed: if (!token) -> return false; (was line 2)
+       why: Removed early-exit guard may allow previously rejected inputs to continue down the main execution path.
+       check: Add or run a test for `authenticate` with input satisfying `!token` to confirm guard removal is intended.
   MED  [public-api-changed] src/auth/service.ts:1 — Public signature changed for `authenticate`
        function authenticate(token: string): boolean -> function authenticate(token: string, strict: boolean): boolean
   INFO [scope-outlier] scripts/oneoff.ts — Isolated prod file outside main cluster (`scripts` vs `src`)

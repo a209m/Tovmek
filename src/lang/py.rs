@@ -3,13 +3,14 @@ use std::collections::{HashMap, HashSet};
 use tree_sitter::{Node, Tree};
 
 use crate::ir::{
-    Export, FileSemantics, Import, PrimitiveKind, Span, Symbol, SymbolKind, Visibility,
-    fnv1a_64_str, fnv1a_64_tokens,
+    ConditionInfo, Export, FileSemantics, Import, PrimitiveKind, Span, Symbol, SymbolKind,
+    Visibility, fnv1a_64_str, fnv1a_64_tokens,
 };
 use crate::lang::{
-    LocalVarKind, all_non_comment_named_children, collect_normalized_tokens, extract_signature,
-    has_comment_in_range, has_comment_inside, is_comment_kind, is_placeholder_expr,
-    is_sql_sink_method, looks_like_sql_text, make_primitive, node_span, node_text, normalize_ws,
+    LocalVarKind, all_non_comment_named_children, collect_normalized_tokens,
+    cond::extract_condition_info, extract_signature, has_comment_in_range, has_comment_inside,
+    is_comment_kind, is_placeholder_expr, is_sql_sink_method, looks_like_sql_text, make_primitive,
+    node_span, node_text, normalize_ws,
 };
 
 #[derive(Default)]
@@ -18,6 +19,7 @@ struct BodyStats {
     weak_assertion_count: u32,
     guard_count: u32,
     error_handler_count: u32,
+    conditions: Vec<ConditionInfo>,
 }
 
 #[derive(Clone, Default)]
@@ -365,6 +367,7 @@ fn extract_function(
         guard_count: stats.guard_count,
         auth_guard_count: auth_guards,
         error_handler_count: stats.error_handler_count,
+        conditions: stats.conditions,
     });
 }
 
@@ -426,6 +429,7 @@ fn extract_class(
         guard_count: 0,
         auth_guard_count: auth_guards,
         error_handler_count: 0,
+        conditions: Vec::new(),
     });
     if let Some(b) = body {
         let mut class_ctx = ctx.clone();
@@ -593,21 +597,35 @@ fn scan_node_for_stats(
             let mut fn_ctx = ctx.clone();
             fn_ctx.in_async = has_py_async_modifier(node);
             if let Some(b) = node.child_by_field_name("body") {
+                let saved = stats.conditions.len();
                 scan_body_stats(b, bytes, in_test, stats, &mut fn_ctx, sem);
+                stats.conditions.truncate(saved);
             }
             return;
         }
-        "if_statement" => {
-            let falsy = node
-                .child_by_field_name("condition")
-                .is_some_and(|c| super::is_statically_falsy_condition(node_text(c, bytes)));
-            if !falsy
-                && let Some(cons) = node.child_by_field_name("consequence")
-                && all_non_comment_named_children(cons)
-                    .iter()
-                    .any(|c| matches!(c.kind(), "return_statement" | "raise_statement"))
-            {
+        "if_statement" | "elif_clause" => {
+            let cond = node.child_by_field_name("condition");
+            let cons = node.child_by_field_name("consequence");
+            let falsy =
+                cond.is_some_and(|c| super::is_statically_falsy_condition(node_text(c, bytes)));
+            let is_guard = !falsy
+                && cons.is_some_and(|c| {
+                    all_non_comment_named_children(c)
+                        .iter()
+                        .any(|n| matches!(n.kind(), "return_statement" | "raise_statement"))
+                });
+            if is_guard {
                 stats.guard_count += 1;
+            }
+            if let (Some(cd), Some(cs)) = (cond, cons) {
+                let alt = if node.kind() == "if_statement" {
+                    node.child_by_field_name("alternative")
+                } else {
+                    None
+                };
+                stats
+                    .conditions
+                    .push(extract_condition_info(node, cd, cs, alt, is_guard, bytes));
             }
         }
         "except_clause" => {

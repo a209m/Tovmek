@@ -34,6 +34,22 @@ pub struct ReportSummary {
     pub signals_info: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UnmappedFile {
+    pub path: String,
+    pub reason: String,
+    pub is_behavioral: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct CoverageSummary {
+    pub files_read: usize,
+    pub files_behavioral: usize,
+    pub files_with_function_changes: usize,
+    pub files_without_function_changes: usize,
+    pub unmapped_files: Vec<UnmappedFile>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct FileReport {
     pub path: String,
@@ -50,6 +66,8 @@ pub struct FileReport {
     pub bucket: ReviewBucket,
     pub reason_tags: Vec<String>,
     pub symbol_deltas: Vec<SymbolDelta>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unmapped_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -57,6 +75,7 @@ pub struct ReviewReport {
     pub schema_version: u32,
     pub target: String,
     pub summary: ReportSummary,
+    pub coverage: CoverageSummary,
     pub groups: Vec<ReviewGroup>,
     pub findings: Vec<Finding>,
     pub files: Vec<FileReport>,
@@ -71,9 +90,36 @@ fn paint(text: &str, code: &str, use_color: bool) -> String {
     }
 }
 
+fn write_text_finding_details(out: &mut String, f: &Finding, use_color: bool) {
+    if let Some(ev) = &f.evidence {
+        let compact = truncate_evidence(ev, MAX_TEXT_EVIDENCE_CHARS);
+        let _ = writeln!(out, "       {}", paint(&compact, "2", use_color));
+    }
+    if let Some(ctx) = &f.context {
+        let _ = writeln!(
+            out,
+            "       {}",
+            paint(&format!("why: {}", ctx.rationale), "2", use_color)
+        );
+        let _ = writeln!(
+            out,
+            "       {}",
+            paint(&format!("check: {}", ctx.suggested_check), "2", use_color)
+        );
+    }
+}
+
+fn behavioral_unmapped(cov: &CoverageSummary) -> Vec<&UnmappedFile> {
+    cov.unmapped_files
+        .iter()
+        .filter(|u| u.is_behavioral)
+        .collect()
+}
+
 pub fn render_text(report: &ReviewReport, use_color: bool, show_timings: bool) -> String {
     let mut out = String::new();
     let s = &report.summary;
+    let cov = &report.coverage;
 
     let header = format!(
         "tovmek [{}] {} file{} (+{} -{}, meaningful {} / mechanical {}) | {} alert{}, {} medium, {} info",
@@ -91,6 +137,35 @@ pub fn render_text(report: &ReviewReport, use_color: bool, show_timings: bool) -
     );
     let _ = writeln!(out, "{}", paint(&header, "1", use_color));
 
+    let beh_unmapped = behavioral_unmapped(cov);
+    let mut cov_line = format!(
+        "coverage: {} read | {} behavioral | {} with fn changes | {} without fn changes",
+        cov.files_read,
+        cov.files_behavioral,
+        cov.files_with_function_changes,
+        cov.files_without_function_changes,
+    );
+    if !beh_unmapped.is_empty() {
+        let preview: Vec<String> = beh_unmapped
+            .iter()
+            .take(5)
+            .map(|u| format!("{} ({})", u.path, u.reason))
+            .collect();
+        let rem = beh_unmapped.len().saturating_sub(5);
+        let more = if rem > 0 {
+            format!(", +{rem} more")
+        } else {
+            String::new()
+        };
+        let _ = write!(
+            cov_line,
+            " ({} behavioral unmapped: {}{more})",
+            beh_unmapped.len(),
+            preview.join(", ")
+        );
+    }
+    let _ = writeln!(out, "{}", paint(&cov_line, "2", use_color));
+
     let alerts: Vec<&Finding> = report
         .findings
         .iter()
@@ -107,10 +182,7 @@ pub fn render_text(report: &ReviewReport, use_color: bool, show_timings: bool) -
                 f.rule_id,
                 f.message
             );
-            if let Some(ev) = &f.evidence {
-                let compact = truncate_evidence(ev, MAX_TEXT_EVIDENCE_CHARS);
-                let _ = writeln!(out, "       {}", paint(&compact, "2", use_color));
-            }
+            write_text_finding_details(&mut out, f, use_color);
         }
     }
 
@@ -129,10 +201,7 @@ pub fn render_text(report: &ReviewReport, use_color: bool, show_timings: bool) -
                 Severity::High => paint("HIGH", "31", use_color),
             };
             let _ = writeln!(out, "  {badge} [{}] {loc} — {}", f.rule_id, f.message);
-            if let Some(ev) = &f.evidence {
-                let compact = truncate_evidence(ev, MAX_TEXT_EVIDENCE_CHARS);
-                let _ = writeln!(out, "       {}", paint(&compact, "2", use_color));
-            }
+            write_text_finding_details(&mut out, f, use_color);
         }
     }
 
@@ -182,17 +251,23 @@ pub const SARIF_VERSION: &str = "2.1.0";
 const TOOL_INFO_URI: &str = "https://github.com/a209m/Tovmek";
 
 #[derive(Serialize)]
-struct SarifLog {
+struct SarifLog<'a> {
     #[serde(rename = "$schema")]
     schema: &'static str,
     version: &'static str,
-    runs: Vec<SarifRun>,
+    runs: Vec<SarifRun<'a>>,
 }
 
 #[derive(Serialize)]
-struct SarifRun {
+struct SarifRunProperties<'a> {
+    coverage: &'a CoverageSummary,
+}
+
+#[derive(Serialize)]
+struct SarifRun<'a> {
     tool: SarifTool,
-    results: Vec<SarifResult>,
+    results: Vec<SarifResult<'a>>,
+    properties: SarifRunProperties<'a>,
 }
 
 #[derive(Serialize)]
@@ -224,11 +299,28 @@ struct SarifDefaultConfiguration {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct SarifResult {
+struct SarifResultProperties<'a> {
+    confidence: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    before_snippet: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    after_snippet: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    guard_context: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rationale: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    suggested_check: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SarifResult<'a> {
     rule_id: &'static str,
     level: &'static str,
     message: SarifMessage,
     locations: Vec<SarifLocation>,
+    properties: SarifResultProperties<'a>,
 }
 
 #[derive(Serialize)]
@@ -333,6 +425,14 @@ pub fn render_sarif(report: &ReviewReport) -> String {
                         },
                     },
                 }],
+                properties: SarifResultProperties {
+                    confidence: f.confidence.as_str(),
+                    before_snippet: f.context.as_ref().and_then(|c| c.before_snippet.as_deref()),
+                    after_snippet: f.context.as_ref().and_then(|c| c.after_snippet.as_deref()),
+                    guard_context: f.context.as_ref().and_then(|c| c.guard_context.as_deref()),
+                    rationale: f.context.as_ref().map(|c| c.rationale.as_str()),
+                    suggested_check: f.context.as_ref().map(|c| c.suggested_check.as_str()),
+                },
             }
         })
         .collect();
@@ -350,6 +450,9 @@ pub fn render_sarif(report: &ReviewReport) -> String {
                 },
             },
             results,
+            properties: SarifRunProperties {
+                coverage: &report.coverage,
+            },
         }],
     };
 
@@ -379,6 +482,23 @@ pub fn render_markdown(report: &ReviewReport) -> String {
         "| Review Signals (med / info) | {} / {} |",
         s.signals_medium, s.signals_info
     );
+    let cov = &report.coverage;
+    let _ = writeln!(
+        out,
+        "| Extraction Coverage | {} read / {} behavioral / {} with fn changes / {} without fn changes |",
+        cov.files_read,
+        cov.files_behavioral,
+        cov.files_with_function_changes,
+        cov.files_without_function_changes
+    );
+
+    let beh_unmapped = behavioral_unmapped(cov);
+    if !beh_unmapped.is_empty() {
+        let _ = writeln!(out, "\n### Extraction Coverage Gaps\n");
+        for u in beh_unmapped {
+            let _ = writeln!(out, "- `{}` ({})", u.path, u.reason);
+        }
+    }
 
     if !report.findings.is_empty() {
         let _ = writeln!(out, "\n### Findings\n");
@@ -393,6 +513,29 @@ pub fn render_markdown(report: &ReviewReport) -> String {
                 f.severity.as_str(),
                 f.rule_id
             );
+        }
+        let detailed: Vec<&Finding> = report
+            .findings
+            .iter()
+            .filter(|f| f.context.is_some())
+            .collect();
+        if !detailed.is_empty() {
+            let _ = writeln!(out, "\n#### Finding Details\n");
+            for f in detailed {
+                let ctx = f.context.as_ref().expect("filtered Some");
+                let loc = format_loc(&f.path, f.line);
+                let snippet = match (ctx.before_snippet.as_deref(), ctx.after_snippet.as_deref()) {
+                    (Some(b), Some(a)) => format!("`{b}` -> `{a}` — "),
+                    (Some(b), None) => format!("`{b}` — "),
+                    (None, Some(a)) => format!("`{a}` — "),
+                    (None, None) => String::new(),
+                };
+                let _ = writeln!(
+                    out,
+                    "- `{}` at `{loc}`: {snippet}{} *Check:* {}",
+                    f.rule_id, ctx.rationale, ctx.suggested_check
+                );
+            }
         }
     }
 
@@ -413,38 +556,124 @@ pub fn render_markdown(report: &ReviewReport) -> String {
     out
 }
 
+fn write_prompt_line(out: &mut String, idx: usize, f: &Finding) {
+    let loc = format_loc(&f.path, f.line);
+    let ev = f
+        .evidence
+        .as_deref()
+        .map(|e| format!(" ({})", truncate_evidence(e, MAX_TEXT_EVIDENCE_CHARS)))
+        .unwrap_or_default();
+    let _ = writeln!(
+        out,
+        "{idx}. [{} | confidence: {}] {loc} — {}{ev}",
+        f.rule_id,
+        f.confidence.as_str(),
+        f.message
+    );
+    if let Some(ctx) = &f.context {
+        if let Some(b) = &ctx.before_snippet {
+            match ctx.old_line {
+                Some(ol) => {
+                    let _ = writeln!(out, "   before (L{ol}): {b}");
+                }
+                None => {
+                    let _ = writeln!(out, "   before: {b}");
+                }
+            }
+        }
+        if let Some(a) = &ctx.after_snippet {
+            match ctx.new_line {
+                Some(nl) => {
+                    let _ = writeln!(out, "   after (L{nl}): {a}");
+                }
+                None => {
+                    let _ = writeln!(out, "   after: {a}");
+                }
+            }
+        }
+        if let Some(gc) = &ctx.guard_context {
+            let _ = writeln!(out, "   path: {gc}");
+        }
+        let _ = writeln!(out, "   why: {}", ctx.rationale);
+        let _ = writeln!(out, "   verify: {}", ctx.suggested_check);
+    }
+}
+
 pub fn render_prompt(report: &ReviewReport) -> String {
     let mut out = String::new();
-    let actionable: Vec<&Finding> = report
+    let cov = &report.coverage;
+    let cov_str = format!(
+        "{} read, {} behavioral, {} with fn changes, {} without fn changes",
+        cov.files_read,
+        cov.files_behavioral,
+        cov.files_with_function_changes,
+        cov.files_without_function_changes
+    );
+    let beh_unmapped = behavioral_unmapped(cov);
+    let alerts: Vec<&Finding> = report
         .findings
         .iter()
-        .filter(|f| f.severity != Severity::Info)
+        .filter(|f| f.severity == Severity::High && f.kind == FindingKind::Alert)
+        .collect();
+    let deltas: Vec<&Finding> = report
+        .findings
+        .iter()
+        .filter(|f| f.kind == FindingKind::Signal && f.severity != Severity::Info)
         .collect();
 
-    if actionable.is_empty() {
-        let _ = writeln!(
-            out,
-            "No actionable tovmek findings ({} files analyzed).",
-            report.summary.files_total
-        );
+    if alerts.is_empty() && deltas.is_empty() {
+        let _ = writeln!(out, "No actionable tovmek findings (coverage: {cov_str}).");
+        if !beh_unmapped.is_empty() {
+            let _ = writeln!(
+                out,
+                "Warning: 0 findings does not guarantee safety — behavioral files with 0 extracted function changes:"
+            );
+            for u in beh_unmapped {
+                let _ = writeln!(out, "- {} ({})", u.path, u.reason);
+            }
+        } else {
+            let _ = writeln!(
+                out,
+                "Note: static structural checks only; verify behavioral intent manually."
+            );
+        }
         return out;
     }
 
-    let _ = writeln!(out, "Fix these verified tovmek findings before commit:");
-    for (idx, f) in actionable.iter().enumerate() {
-        let loc = format_loc(&f.path, f.line);
-        let ev = f
-            .evidence
-            .as_deref()
-            .map(|e| format!(" ({})", truncate_evidence(e, MAX_TEXT_EVIDENCE_CHARS)))
-            .unwrap_or_default();
+    let _ = writeln!(
+        out,
+        "Review these tovmek findings and verify intent against task requirements before modifying code. Do not blindly revert intentional changes; fix only unintended regressions or confirmed defects."
+    );
+    let _ = writeln!(out, "Coverage: {cov_str}.");
+    if !beh_unmapped.is_empty() {
         let _ = writeln!(
             out,
-            "{}. [{}] {loc} — {}{ev}",
-            idx + 1,
-            f.rule_id,
-            f.message
+            "Warning: behavioral files with 0 extracted function changes:"
         );
+        for u in beh_unmapped {
+            let _ = writeln!(out, "- {} ({})", u.path, u.reason);
+        }
+    }
+    let mut idx = 0usize;
+    if !alerts.is_empty() {
+        let _ = writeln!(
+            out,
+            "\nHigh-Risk Alerts (likely defects/regressions — verify and fix unless explicitly intended):"
+        );
+        for f in alerts {
+            idx += 1;
+            write_prompt_line(&mut out, idx, f);
+        }
+    }
+    if !deltas.is_empty() {
+        let _ = writeln!(
+            out,
+            "\nStructural Deltas (behavioral/surface changes — verify intent, not confirmed bugs):"
+        );
+        for f in deltas {
+            idx += 1;
+            write_prompt_line(&mut out, idx, f);
+        }
     }
 
     out
@@ -504,6 +733,7 @@ mod tests {
             schema_version: SCHEMA_VERSION,
             target: "worktree".to_string(),
             summary: ReportSummary::default(),
+            coverage: CoverageSummary::default(),
             groups: Vec::new(),
             findings: Vec::new(),
             files: Vec::new(),

@@ -20,13 +20,15 @@ use rayon::prelude::*;
 
 use crate::classify::{Classification, FileTier, SkipReason, classify};
 use crate::config::Config;
-use crate::delta::compute_diff_deltas;
+use crate::delta::{DeltaKind, compute_diff_deltas};
 use crate::group::{GroupFileInput, ReviewBucket, cluster_files};
 use crate::ingest::{ChangeKind, DiffTarget, IngestError, ingest};
-use crate::ir::FileSemantics;
+use crate::ir::{FileSemantics, SymbolKind};
 use crate::line_diff::{LineDiffSummary, diff_lines};
 use crate::parse::{Lang, ParseExtractJob, parallel_parse_extract};
-use crate::report::{FileReport, ReportSummary, ReviewReport, SCHEMA_VERSION, Timings};
+use crate::report::{
+    CoverageSummary, FileReport, ReportSummary, ReviewReport, SCHEMA_VERSION, Timings, UnmappedFile,
+};
 use crate::rules::{
     Finding, FindingKind, RuleFileInput, Severity, evaluate_file_rules_with_config,
     is_file_finding_suppressed, make_scope_outlier_finding, sort_findings,
@@ -239,6 +241,10 @@ fn run_analysis(
         files_total: prepared.len(),
         ..ReportSummary::default()
     };
+    let mut coverage = CoverageSummary {
+        files_read: prepared.len(),
+        ..CoverageSummary::default()
+    };
     let mut files = Vec::with_capacity(prepared.len());
 
     for (((p, delta), bucket), reason_tags) in prepared
@@ -256,6 +262,58 @@ fn run_analysis(
             summary.meaningful_added += p.line_diff.added_lines;
             summary.meaningful_removed += p.line_diff.removed_lines;
         }
+
+        let has_function_change = delta.symbols.iter().any(|s| {
+            matches!(
+                s.kind,
+                SymbolKind::Function | SymbolKind::Method | SymbolKind::Test
+            ) && matches!(
+                s.change,
+                DeltaKind::Added
+                    | DeltaKind::Removed
+                    | DeltaKind::SignatureChanged { .. }
+                    | DeltaKind::BodyChanged
+            )
+        });
+        let is_behavioral = bucket == ReviewBucket::Behavioral
+            || (bucket == ReviewBucket::HighRisk && p.tier == FileTier::Prod);
+        if is_behavioral {
+            coverage.files_behavioral += 1;
+        }
+        let unmapped_reason = if has_function_change {
+            coverage.files_with_function_changes += 1;
+            None
+        } else {
+            let reason = if let Some(skip) = p.ast_skipped {
+                skip_reason_label(skip)
+            } else if p.old_has_errors || p.new_has_errors {
+                "syntax-errors"
+            } else if bucket == ReviewBucket::MechanicalNoise {
+                "mechanical-only"
+            } else if delta.symbols.iter().any(|s| {
+                !matches!(
+                    s.change,
+                    DeltaKind::FormattingOnly | DeltaKind::Moved { .. }
+                )
+            }) {
+                "non-function-symbols-only"
+            } else if p.line_diff.meaningful_lines > 0 {
+                if delta.symbols.is_empty() {
+                    "no-extracted-functions"
+                } else {
+                    "outside-extracted-functions"
+                }
+            } else {
+                "no-meaningful-diff"
+            };
+            coverage.unmapped_files.push(UnmappedFile {
+                path: p.path.clone(),
+                reason: reason.to_string(),
+                is_behavioral,
+            });
+            Some(reason.to_string())
+        };
+
         files.push(FileReport {
             path: p.path,
             old_path: p.old_path,
@@ -271,8 +329,14 @@ fn run_analysis(
             bucket,
             reason_tags,
             symbol_deltas: delta.symbols,
+            unmapped_reason,
         });
     }
+
+    coverage.files_without_function_changes = coverage
+        .files_read
+        .saturating_sub(coverage.files_with_function_changes);
+    coverage.unmapped_files.sort_by(|a, b| a.path.cmp(&b.path));
 
     for f in &findings {
         match (f.severity, f.kind) {
@@ -308,6 +372,7 @@ fn run_analysis(
             schema_version: SCHEMA_VERSION,
             target: target_label(target),
             summary,
+            coverage,
             groups: grouping.groups,
             findings,
             files,
@@ -344,6 +409,19 @@ fn target_label(target: &DiffTarget) -> String {
         DiffTarget::WorkingTree => "worktree".to_string(),
         DiffTarget::Staged => "staged".to_string(),
         DiffTarget::Range(r) => r.clone(),
+    }
+}
+
+fn skip_reason_label(reason: SkipReason) -> &'static str {
+    match reason {
+        SkipReason::Binary => "binary",
+        SkipReason::Lockfile => "lockfile",
+        SkipReason::Generated => "generated",
+        SkipReason::Oversized => "oversized",
+        SkipReason::Minified => "minified",
+        SkipReason::NonBlob => "non-blob",
+        SkipReason::UnsupportedLang => "unsupported-lang",
+        SkipReason::DeletedOrUnmerged => "deleted-or-unmerged",
     }
 }
 

@@ -10,7 +10,8 @@ use tovmek::group::ReviewBucket;
 use tovmek::ingest::DiffTarget;
 use tovmek::line_diff::diff_lines;
 use tovmek::report::{
-    ReportSummary, ReviewReport, SARIF_SCHEMA_URI, SARIF_VERSION, Timings, render_sarif,
+    CoverageSummary, ReportSummary, ReviewReport, SARIF_SCHEMA_URI, SARIF_VERSION, Timings,
+    render_sarif,
 };
 use tovmek::rules::{
     Finding, FindingKind, RuleFileInput, Severity, evaluate_file_rules, sort_findings,
@@ -2982,6 +2983,7 @@ fn sarif_format_schema_levels_redaction_paths_empty_and_exit_codes() {
         schema_version: 1,
         target: "worktree".to_string(),
         summary: ReportSummary::default(),
+        coverage: CoverageSummary::default(),
         groups: Vec::new(),
         findings: Vec::new(),
         files: Vec::new(),
@@ -3001,7 +3003,7 @@ fn sarif_format_schema_levels_redaction_paths_empty_and_exit_codes() {
             .as_array()
             .unwrap()
             .len(),
-        26
+        29
     );
     assert_eq!(empty_val["runs"][0]["results"].as_array().unwrap().len(), 0);
 
@@ -3010,12 +3012,14 @@ fn sarif_format_schema_levels_redaction_paths_empty_and_exit_codes() {
         schema_version: 1,
         target: "worktree".to_string(),
         summary: ReportSummary::default(),
+        coverage: CoverageSummary::default(),
         groups: Vec::new(),
         findings: vec![
             Finding {
                 rule_id: "debug-artifact-added",
                 severity: Severity::High,
                 kind: FindingKind::Alert,
+                confidence: tovmek::rules::Confidence::High,
                 path: r".\src\nested\app.ts".to_string(),
                 line: Some(0),
                 end_line: Some(0),
@@ -3023,11 +3027,13 @@ fn sarif_format_schema_levels_redaction_paths_empty_and_exit_codes() {
                 message: "Debugger artifact added".to_string(),
                 evidence: Some("debugger;".to_string()),
                 suppression_hint: "tovmek-ignore: debug-artifact-added".to_string(),
+                context: None,
             },
             Finding {
                 rule_id: "sensitive-surface-touched",
                 severity: Severity::Medium,
                 kind: FindingKind::Signal,
+                confidence: tovmek::rules::Confidence::Low,
                 path: r"src\auth\policy.ts".to_string(),
                 line: None,
                 end_line: None,
@@ -3035,11 +3041,13 @@ fn sarif_format_schema_levels_redaction_paths_empty_and_exit_codes() {
                 message: "Sensitive surface touched (auth)".to_string(),
                 evidence: None,
                 suppression_hint: "tovmek-ignore: sensitive-surface-touched".to_string(),
+                context: None,
             },
             Finding {
                 rule_id: "scope-outlier",
                 severity: Severity::Info,
                 kind: FindingKind::Signal,
+                confidence: tovmek::rules::Confidence::Low,
                 path: "other/util.ts".to_string(),
                 line: None,
                 end_line: None,
@@ -3047,6 +3055,7 @@ fn sarif_format_schema_levels_redaction_paths_empty_and_exit_codes() {
                 message: "Isolated prod file".to_string(),
                 evidence: None,
                 suppression_hint: "tovmek-ignore: scope-outlier".to_string(),
+                context: None,
             },
         ],
         files: Vec::new(),

@@ -2,13 +2,22 @@
 source: tests/phase1b_engine.rs
 expression: prompt
 ---
-Fix these verified tovmek findings before commit:
-1. [empty-error-swallow] src/auth/service.ts:4 — Empty error swallow introduced in production code (empty catch clause)
-2. [sensitive-surface-touched] Cargo.toml — Sensitive surface touched (dependency-manifest)
-3. [sensitive-surface-touched] src/auth/audit.ts — Sensitive surface touched (auth)
-4. [sensitive-surface-touched] src/auth/handler.ts — Sensitive surface touched (auth)
-5. [sensitive-surface-touched] src/auth/policy.ts — Sensitive surface touched (auth)
-6. [sensitive-surface-touched] src/auth/service.ts — Sensitive surface touched (auth)
-7. [error-handling-weakened] src/auth/service.ts:1 — Error handling weakened in `authenticate` (1 -> 0) (1 -> 0 error handlers)
-8. [guard-clause-removed] src/auth/service.ts:1 — Guard clause removed in `authenticate` (1 -> 0) (1 -> 0 guard clauses)
-9. [public-api-changed] src/auth/service.ts:1 — Public signature changed for `authenticate` (function authenticate(token: string): boolean -> function authenticate(token: string, strict: boolean): boolean)
+Review these tovmek findings and verify intent against task requirements before modifying code. Do not blindly revert intentional changes; fix only unintended regressions or confirmed defects.
+Coverage: 9 read, 5 behavioral, 6 with fn changes, 3 without fn changes.
+
+High-Risk Alerts (likely defects/regressions — verify and fix unless explicitly intended):
+1. [empty-error-swallow | confidence: high] src/auth/service.ts:4 — Empty error swallow introduced in production code (empty catch clause)
+
+Structural Deltas (behavioral/surface changes — verify intent, not confirmed bugs):
+2. [sensitive-surface-touched | confidence: low] Cargo.toml — Sensitive surface touched (dependency-manifest)
+3. [sensitive-surface-touched | confidence: low] src/auth/audit.ts — Sensitive surface touched (auth)
+4. [sensitive-surface-touched | confidence: low] src/auth/handler.ts — Sensitive surface touched (auth)
+5. [sensitive-surface-touched | confidence: low] src/auth/policy.ts — Sensitive surface touched (auth)
+6. [sensitive-surface-touched | confidence: low] src/auth/service.ts — Sensitive surface touched (auth)
+7. [error-handling-weakened | confidence: medium] src/auth/service.ts:1 — Error handling weakened in `authenticate` (1 -> 0) (1 -> 0 error handlers)
+8. [guard-clause-removed | confidence: high] src/auth/service.ts:1 — Guard clause removed in `authenticate` (1 -> 0) (1 -> 0 guards; removed: if (!token) -> return false; (was line 2))
+   before (L2): if (!token) -> return false;
+   path: early-exit guard (`return false;`) in `authenticate`
+   why: Removed early-exit guard may allow previously rejected inputs to continue down the main execution path.
+   verify: Add or run a test for `authenticate` with input satisfying `!token` to confirm guard removal is intended.
+9. [public-api-changed | confidence: high] src/auth/service.ts:1 — Public signature changed for `authenticate` (function authenticate(token: string): boolean -> function authenticate(token: string, strict: boolean): boolean)

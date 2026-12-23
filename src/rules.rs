@@ -4,8 +4,12 @@ use serde::Serialize;
 
 use crate::classify::FileTier;
 use crate::config::{BoundaryRule, glob_match};
-use crate::delta::{DeltaKind, FileDelta};
-use crate::ir::{IgnoreDirective, PrimitiveKind, Visibility};
+use crate::delta::{ConditionChangeKind, DeltaKind, FileDelta};
+use crate::ir::{
+    ConditionExpr, ConditionInfo, ConditionKind, IgnoreDirective, LogicalOp, PrimitiveKind,
+    Visibility,
+};
+use crate::lang::cond::{InversionKind, detect_literal_changing_range_inversion};
 use crate::line_diff::LineDiffSummary;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -36,6 +40,24 @@ impl FindingKind {
         match self {
             Self::Alert => "alert",
             Self::Signal => "signal",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Confidence {
+    High,
+    Medium,
+    Low,
+}
+
+impl Confidence {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::High => "high",
+            Self::Medium => "medium",
+            Self::Low => "low",
         }
     }
 }
@@ -147,6 +169,12 @@ pub const RULE_CATALOG: &[RuleMeta] = &[
         summary: "Newly added import violates configured architectural boundary",
     },
     RuleMeta {
+        id: "condition-inverted",
+        default_severity: Severity::High,
+        default_kind: FindingKind::Alert,
+        summary: "Condition logic inverted or logical operator flipped in modified production symbol",
+    },
+    RuleMeta {
         id: "public-api-changed",
         default_severity: Severity::Medium,
         default_kind: FindingKind::Signal,
@@ -189,6 +217,18 @@ pub const RULE_CATALOG: &[RuleMeta] = &[
         summary: "Blocking synchronous I/O or sleep call added inside async function",
     },
     RuleMeta {
+        id: "condition-replaced",
+        default_severity: Severity::Medium,
+        default_kind: FindingKind::Signal,
+        summary: "Guard or branch condition expression replaced with different identifiers",
+    },
+    RuleMeta {
+        id: "threshold-changed",
+        default_severity: Severity::Medium,
+        default_kind: FindingKind::Signal,
+        summary: "Numeric threshold or boundary literal changed in condition",
+    },
+    RuleMeta {
         id: "sensitive-surface-touched",
         default_severity: Severity::Medium,
         default_kind: FindingKind::Signal,
@@ -214,10 +254,27 @@ pub fn rule_meta(id: &str) -> Option<&'static RuleMeta> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FindingContext {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before_snippet: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after_snippet: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_line: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_line: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guard_context: Option<String>,
+    pub rationale: String,
+    pub suggested_check: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Finding {
     pub rule_id: &'static str,
     pub severity: Severity,
     pub kind: FindingKind,
+    pub confidence: Confidence,
     pub path: String,
     pub line: Option<usize>,
     pub end_line: Option<usize>,
@@ -225,6 +282,31 @@ pub struct Finding {
     pub message: String,
     pub evidence: Option<String>,
     pub suppression_hint: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<FindingContext>,
+}
+
+impl Finding {
+    pub fn with_context(mut self, ctx: FindingContext) -> Self {
+        self.context = Some(ctx);
+        self
+    }
+}
+
+fn format_condition_snippet(c: &ConditionInfo) -> String {
+    if c.kind == ConditionKind::Guard {
+        format!("if ({}) -> {}", c.raw, c.action)
+    } else {
+        format!("if ({})", c.raw)
+    }
+}
+
+fn format_guard_context(c: &ConditionInfo, sym_name: &str) -> String {
+    if c.kind == ConditionKind::Guard {
+        format!("early-exit guard (`{}`) in `{sym_name}`", c.action)
+    } else {
+        format!("conditional branch in `{sym_name}`")
+    }
 }
 
 pub struct RuleFileInput<'a> {
@@ -677,6 +759,65 @@ pub fn evaluate_file_rules_with_config(
 
                 // Rule 10: guard-clause-removed
                 if sym.new_guards < sym.old_guards {
+                    let rationale = "Removed early-exit guard may allow previously rejected inputs to continue down the main execution path.".to_string();
+                    let (evidence, context) = if let Some(first) = sym.removed_guards.first() {
+                        let extra = sym.removed_guards.len().saturating_sub(1);
+                        let snippet = format_condition_snippet(first);
+                        let (before_snippet, ev) = if extra == 0 {
+                            (
+                                Some(snippet.clone()),
+                                format!(
+                                    "{} -> {} guards; removed: {snippet} (was line {})",
+                                    sym.old_guards, sym.new_guards, first.line
+                                ),
+                            )
+                        } else {
+                            (
+                                Some(format!("{snippet} (+{extra} more)")),
+                                format!(
+                                    "{} -> {} guards; removed: {snippet} (+{extra} more, first was line {})",
+                                    sym.old_guards, sym.new_guards, first.line
+                                ),
+                            )
+                        };
+                        (
+                            ev,
+                            FindingContext {
+                                before_snippet,
+                                after_snippet: None,
+                                old_line: Some(first.line),
+                                new_line: sym.new_line,
+                                guard_context: Some(format_guard_context(
+                                    first,
+                                    &sym.qualified_name,
+                                )),
+                                rationale,
+                                suggested_check: format!(
+                                    "Add or run a test for `{}` with input satisfying `{}` to confirm guard removal is intended.",
+                                    sym.qualified_name, first.raw
+                                ),
+                            },
+                        )
+                    } else {
+                        (
+                            format!("{} -> {} guard clauses", sym.old_guards, sym.new_guards),
+                            FindingContext {
+                                before_snippet: None,
+                                after_snippet: None,
+                                old_line: sym.old_line,
+                                new_line: sym.new_line,
+                                guard_context: Some(format!(
+                                    "early-exit guard(s) in `{}`",
+                                    sym.qualified_name
+                                )),
+                                rationale,
+                                suggested_check: format!(
+                                    "Verify boundary/error inputs for `{}` after guard count dropped ({} -> {}).",
+                                    sym.qualified_name, sym.old_guards, sym.new_guards
+                                ),
+                            },
+                        )
+                    };
                     push_if_allowed(
                         &mut findings,
                         make_finding(
@@ -691,12 +832,229 @@ pub fn evaluate_file_rules_with_config(
                                 "Guard clause removed in `{}` ({} -> {})",
                                 sym.qualified_name, sym.old_guards, sym.new_guards
                             ),
-                            Some(format!(
-                                "{} -> {} guard clauses",
-                                sym.old_guards, sym.new_guards
-                            )),
-                        ),
+                            Some(evidence),
+                        )
+                        .with_context(context),
                     );
+                }
+
+                // Rules: condition-inverted, condition-replaced, threshold-changed
+                for cc in &sym.condition_changes {
+                    match &cc.kind {
+                        ConditionChangeKind::Inverted(inv) => {
+                            let is_guard = cc.old.kind == ConditionKind::Guard
+                                && cc.new.kind == ConditionKind::Guard;
+                            let (severity, kind) = if is_guard {
+                                (Severity::High, FindingKind::Alert)
+                            } else {
+                                (Severity::Medium, FindingKind::Signal)
+                            };
+                            let (msg, mut rationale) = match inv {
+                                InversionKind::LogicalOpFlipped => {
+                                    let effect = match (&cc.old.expr, &cc.new.expr) {
+                                        (
+                                            ConditionExpr::Logical {
+                                                op: LogicalOp::And, ..
+                                            },
+                                            ConditionExpr::Logical {
+                                                op: LogicalOp::Or, ..
+                                            },
+                                        ) => "broadens condition",
+                                        (
+                                            ConditionExpr::Logical {
+                                                op: LogicalOp::Or, ..
+                                            },
+                                            ConditionExpr::Logical {
+                                                op: LogicalOp::And, ..
+                                            },
+                                        ) => "narrows condition",
+                                        _ => "broadens/narrows condition",
+                                    };
+                                    let label = if is_guard { "Guard" } else { "Branch" };
+                                    (
+                                        format!(
+                                            "{label} logical operator flipped (`&&` <-> `||`, {effect}) in `{}`",
+                                            sym.qualified_name
+                                        ),
+                                        format!(
+                                            "Logical operator flipped (`&&` <-> `||`, {effect}) while preserving the same control path."
+                                        ),
+                                    )
+                                }
+                                _ => {
+                                    let label = if is_guard { "Guard" } else { "Branch" };
+                                    let rationale = match inv {
+                                        InversionKind::NegationToggled => {
+                                            "Negation was toggled while preserving the same control path, reversing which inputs take this branch."
+                                        }
+                                        InversionKind::ComparisonFlipped => {
+                                            "Comparison operator was flipped while preserving the same control path, inverting the branch outcome."
+                                        }
+                                        InversionKind::DirectionFlipped => {
+                                            "Comparison direction was flipped while preserving the same control path, inverting the branch outcome."
+                                        }
+                                        InversionKind::BoolLiteralFlipped => {
+                                            "Boolean literal was flipped while preserving the same control path, reversing branch execution."
+                                        }
+                                        InversionKind::LogicalOpFlipped => unreachable!(),
+                                    };
+                                    (
+                                        format!(
+                                            "{label} condition inverted ({inv}) in `{}`",
+                                            sym.qualified_name
+                                        ),
+                                        rationale.to_string(),
+                                    )
+                                }
+                            };
+                            if detect_literal_changing_range_inversion(&cc.old.expr, &cc.new.expr)
+                                .is_some()
+                            {
+                                rationale.push_str(" (threshold literal also changed)");
+                            }
+                            let context = FindingContext {
+                                before_snippet: Some(format_condition_snippet(&cc.old)),
+                                after_snippet: Some(format_condition_snippet(&cc.new)),
+                                old_line: Some(cc.old.line),
+                                new_line: Some(cc.new.line),
+                                guard_context: Some(format_guard_context(
+                                    &cc.new,
+                                    &sym.qualified_name,
+                                )),
+                                rationale,
+                                suggested_check: format!(
+                                    "Test `{}` with both truthy and falsy cases of `{}` to verify the inverted polarity.",
+                                    sym.qualified_name, cc.new.raw
+                                ),
+                            };
+                            push_if_allowed(
+                                &mut findings,
+                                make_finding(
+                                    "condition-inverted",
+                                    severity,
+                                    kind,
+                                    input.path,
+                                    Some(cc.new.line),
+                                    Some(cc.new.end_line),
+                                    Some(sym.qualified_name.clone()),
+                                    msg,
+                                    Some(format!("{} -> {}", cc.old.raw, cc.new.raw)),
+                                )
+                                .with_context(context),
+                            );
+                        }
+                        ConditionChangeKind::Replaced(rep) => {
+                            let label = if cc.old.kind == ConditionKind::Guard {
+                                "Guard"
+                            } else {
+                                "Branch"
+                            };
+                            let old_r = rep.old_refs.join(", ");
+                            let new_r = rep.new_refs.join(", ");
+                            let msg = if old_r.len() + new_r.len() <= 60 {
+                                format!(
+                                    "{label} condition replaced ({old_r} -> {new_r}) in `{}`",
+                                    sym.qualified_name
+                                )
+                            } else {
+                                format!("{label} condition replaced in `{}`", sym.qualified_name)
+                            };
+                            let context = FindingContext {
+                                before_snippet: Some(format_condition_snippet(&cc.old)),
+                                after_snippet: Some(format_condition_snippet(&cc.new)),
+                                old_line: Some(cc.old.line),
+                                new_line: Some(cc.new.line),
+                                guard_context: Some(format_guard_context(
+                                    &cc.new,
+                                    &sym.qualified_name,
+                                )),
+                                rationale: format!(
+                                    "Condition expression changed referenced identifiers ({old_r} -> {new_r}) on the same code path."
+                                ),
+                                suggested_check: format!(
+                                    "Test `{}` with inputs where `{}` and `{}` evaluate differently.",
+                                    sym.qualified_name, cc.old.raw, cc.new.raw
+                                ),
+                            };
+                            push_if_allowed(
+                                &mut findings,
+                                make_finding(
+                                    "condition-replaced",
+                                    Severity::Medium,
+                                    FindingKind::Signal,
+                                    input.path,
+                                    Some(cc.new.line),
+                                    Some(cc.new.end_line),
+                                    Some(sym.qualified_name.clone()),
+                                    msg,
+                                    Some(format!("{} -> {}", cc.old.raw, cc.new.raw)),
+                                )
+                                .with_context(context),
+                            );
+                        }
+                        ConditionChangeKind::ThresholdChanged(td) => {
+                            let severity = if cc.old.kind == ConditionKind::Guard
+                                || cc.new.kind == ConditionKind::Guard
+                                || td.is_limit_ident
+                                || td.is_large_shift
+                            {
+                                Severity::Medium
+                            } else {
+                                Severity::Info
+                            };
+                            let msg = if td.direction == "boundary-shifted" {
+                                format!(
+                                    "Boundary condition shifted ({}) in `{}`",
+                                    td.magnitude, sym.qualified_name
+                                )
+                            } else {
+                                format!(
+                                    "Numeric threshold {} ({}) in `{}`",
+                                    td.direction, td.magnitude, sym.qualified_name
+                                )
+                            };
+                            let context = FindingContext {
+                                before_snippet: Some(format_condition_snippet(&cc.old)),
+                                after_snippet: Some(format_condition_snippet(&cc.new)),
+                                old_line: Some(cc.old.line),
+                                new_line: Some(cc.new.line),
+                                guard_context: Some(format_guard_context(
+                                    &cc.new,
+                                    &sym.qualified_name,
+                                )),
+                                rationale: format!(
+                                    "Threshold/boundary {} ({}) on `{}` (`{}` -> `{}`).",
+                                    td.direction,
+                                    td.magnitude,
+                                    td.lhs_ident,
+                                    td.old_raw,
+                                    td.new_raw
+                                ),
+                                suggested_check: format!(
+                                    "Test `{}` at boundary values around `{}` and `{}`.",
+                                    sym.qualified_name, td.old_raw, td.new_raw
+                                ),
+                            };
+                            push_if_allowed(
+                                &mut findings,
+                                make_finding(
+                                    "threshold-changed",
+                                    severity,
+                                    FindingKind::Signal,
+                                    input.path,
+                                    Some(cc.new.line),
+                                    Some(cc.new.end_line),
+                                    Some(sym.qualified_name.clone()),
+                                    msg,
+                                    Some(format!(
+                                        "{} -> {} ({}, {})",
+                                        cc.old.raw, cc.new.raw, td.direction, td.magnitude
+                                    )),
+                                )
+                                .with_context(context),
+                            );
+                        }
+                    }
                 }
 
                 // Rule: auth-guard-removed
@@ -1166,6 +1524,52 @@ pub fn sort_findings(findings: &mut [Finding]) {
     });
 }
 
+pub fn default_confidence(rule_id: &str, severity: Severity, kind: FindingKind) -> Confidence {
+    match rule_id {
+        "merge-conflict-marker"
+        | "verified-secret"
+        | "ci-gate-weakened"
+        | "skipped-test-added"
+        | "empty-error-swallow"
+        | "lint-suppression-added"
+        | "prod-stub-added"
+        | "tls-verification-disabled"
+        | "debug-artifact-added"
+        | "auth-bypass-added"
+        | "cors-wildcard-credentials"
+        | "import-boundary-violated"
+        | "public-api-changed"
+        | "guard-clause-removed" => Confidence::High,
+        "destructive-sql-migration" | "deleted-test-assertions" | "condition-inverted" => {
+            if severity == Severity::High {
+                Confidence::High
+            } else {
+                Confidence::Medium
+            }
+        }
+        "command-injection-added"
+        | "sql-interpolation-added"
+        | "unsafe-html-sink-added"
+        | "blocking-call-in-async"
+        | "error-handling-weakened"
+        | "auth-guard-removed"
+        | "test-assertion-weakened"
+        | "condition-replaced" => Confidence::Medium,
+        "threshold-changed" => {
+            if severity == Severity::Info {
+                Confidence::Low
+            } else {
+                Confidence::Medium
+            }
+        }
+        "sensitive-surface-touched" | "scope-outlier" | "syntax-error" => Confidence::Low,
+        _ => match kind {
+            FindingKind::Alert => Confidence::High,
+            FindingKind::Signal => Confidence::Medium,
+        },
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn make_finding(
     rule_id: &'static str,
@@ -1186,6 +1590,7 @@ fn make_finding(
         rule_id,
         severity,
         kind,
+        confidence: default_confidence(rule_id, severity, kind),
         path: path.to_string(),
         line,
         end_line,
@@ -1193,6 +1598,7 @@ fn make_finding(
         message,
         evidence,
         suppression_hint: format!("tovmek-ignore: {rule_id}"),
+        context: None,
     }
 }
 
@@ -2021,7 +2427,7 @@ mod tests {
 
     #[test]
     fn rule_catalog_invariants() {
-        assert_eq!(RULE_CATALOG.len(), 26);
+        assert_eq!(RULE_CATALOG.len(), 29);
 
         let mut seen = HashSet::new();
         let mut high = 0usize;
@@ -2060,6 +2466,6 @@ mod tests {
         }
 
         assert_eq!(rule_meta("nonexistent-rule"), None);
-        assert_eq!((high, medium, info), (16, 8, 2));
+        assert_eq!((high, medium, info), (17, 10, 2));
     }
 }

@@ -3,14 +3,14 @@ use std::collections::HashMap;
 use tree_sitter::{Node, Tree};
 
 use crate::ir::{
-    Export, FileSemantics, Import, PrimitiveKind, Symbol, SymbolKind, Visibility, fnv1a_64_str,
-    fnv1a_64_tokens,
+    ConditionInfo, Export, FileSemantics, Import, PrimitiveKind, Symbol, SymbolKind, Visibility,
+    fnv1a_64_str, fnv1a_64_tokens,
 };
 use crate::lang::{
-    LocalVarKind, collect_normalized_tokens, extract_signature, first_non_comment_named_child,
-    has_comment_in_range, has_comment_inside, is_comment_kind, is_placeholder_expr,
-    is_sql_sink_method, is_stub_message, looks_like_sql_text, make_primitive, node_span, node_text,
-    normalize_ws,
+    LocalVarKind, collect_normalized_tokens, cond::extract_condition_info, extract_signature,
+    first_non_comment_named_child, has_comment_in_range, has_comment_inside, is_comment_kind,
+    is_placeholder_expr, is_sql_sink_method, is_stub_message, looks_like_sql_text, make_primitive,
+    node_span, node_text, normalize_ws,
 };
 
 #[derive(Default)]
@@ -19,6 +19,7 @@ struct BodyStats {
     weak_assertion_count: u32,
     guard_count: u32,
     error_handler_count: u32,
+    conditions: Vec<ConditionInfo>,
 }
 
 #[derive(Clone, Default)]
@@ -217,12 +218,33 @@ fn walk_statements(
                 }
             }
             "lexical_declaration" | "variable_declaration" => {
-                extract_lexical_decls(child, bytes, exported, in_test, ctx, sem);
+                extract_lexical_decls(
+                    child,
+                    bytes,
+                    DeclScope {
+                        exported,
+                        in_test,
+                        owner,
+                        extra_auth_guards: extra,
+                    },
+                    ctx,
+                    sem,
+                );
+            }
+            "public_field_definition" | "field_definition" => {
+                if let Some(cls) = owner {
+                    extract_class_field(child, bytes, in_test, cls, extra, ctx, sem);
+                } else {
+                    let mut dummy = BodyStats::default();
+                    scan_node_for_stats(child, bytes, in_test, &mut dummy, ctx, sem);
+                }
             }
             "expression_statement" => {
-                if let Some(expr) = child.named_child(0) {
+                if let Some(expr) = first_non_comment_named_child(child) {
                     if expr.kind() == "call_expression" {
                         handle_call_statement(expr, bytes, in_test, owner, ctx, sem);
+                    } else if expr.kind() == "assignment_expression" {
+                        handle_assignment_statement(expr, bytes, in_test, owner, extra, ctx, sem);
                     } else {
                         let mut dummy = BodyStats::default();
                         scan_node_for_stats(expr, bytes, in_test, &mut dummy, ctx, sem);
@@ -234,7 +256,7 @@ fn walk_statements(
                     if body.kind() == "statement_block" {
                         walk_statements(body, bytes, in_test, false, owner, ctx, sem);
                     } else if body.kind() == "expression_statement"
-                        && let Some(expr) = body.named_child(0)
+                        && let Some(expr) = first_non_comment_named_child(body)
                         && expr.kind() == "call_expression"
                     {
                         handle_call_statement(expr, bytes, in_test, owner, ctx, sem);
@@ -260,6 +282,10 @@ fn handle_export(
     sem: &mut FileSemantics,
 ) {
     let mut handled_decl = false;
+    let is_default = {
+        let mut dc = node.walk();
+        node.children(&mut dc).any(|c| c.kind() == "default")
+    };
     let mut export_auth_guards = extra_auth_guards;
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
@@ -270,9 +296,49 @@ fn handle_export(
                     export_auth_guards = export_auth_guards.saturating_add(1);
                 }
             }
-            "function_declaration"
-            | "generator_function_declaration"
-            | "class_declaration"
+            "function_declaration" | "generator_function_declaration" => {
+                handled_decl = true;
+                if is_default && child.child_by_field_name("name").is_none() {
+                    let name = "default".to_string();
+                    let qualified_name = match owner {
+                        Some(o) => format!("{o}::{name}"),
+                        None => name.clone(),
+                    };
+                    if let Some(sym) = extract_assigned_function(
+                        AssignedFn {
+                            name: name.clone(),
+                            qualified_name,
+                            span_node: child,
+                            fn_node: child,
+                            kind: SymbolKind::Function,
+                            vis: Visibility::Public,
+                            in_test,
+                            extra_auth_guards: export_auth_guards,
+                        },
+                        bytes,
+                        ctx,
+                        sem,
+                    ) {
+                        sem.exports.push(Export {
+                            name,
+                            line: sym.span.start_line,
+                        });
+                        sem.symbols.push(sym);
+                    }
+                } else {
+                    walk_single_exported(
+                        child,
+                        bytes,
+                        in_test,
+                        owner,
+                        export_auth_guards,
+                        ctx,
+                        sem,
+                    );
+                }
+                export_auth_guards = 0;
+            }
+            "class_declaration"
             | "interface_declaration"
             | "type_alias_declaration"
             | "enum_declaration"
@@ -301,6 +367,43 @@ fn handle_export(
                 }
             }
             _ => {
+                if is_default {
+                    let fn_node = unwrap_ts_fn_value(child);
+                    if is_ts_fn_value(fn_node) {
+                        handled_decl = true;
+                        let name = fn_node
+                            .child_by_field_name("name")
+                            .map(|n| node_text(n, bytes).to_string())
+                            .unwrap_or_else(|| "default".to_string());
+                        let qualified_name = match owner {
+                            Some(o) => format!("{o}::{name}"),
+                            None => name.clone(),
+                        };
+                        if let Some(sym) = extract_assigned_function(
+                            AssignedFn {
+                                name: name.clone(),
+                                qualified_name,
+                                span_node: child,
+                                fn_node,
+                                kind: SymbolKind::Function,
+                                vis: Visibility::Public,
+                                in_test,
+                                extra_auth_guards: export_auth_guards,
+                            },
+                            bytes,
+                            ctx,
+                            sem,
+                        ) {
+                            sem.exports.push(Export {
+                                name,
+                                line: sym.span.start_line,
+                            });
+                            sem.symbols.push(sym);
+                        }
+                        export_auth_guards = 0;
+                        continue;
+                    }
+                }
                 let mut dummy = BodyStats::default();
                 scan_node_for_stats(child, bytes, in_test, &mut dummy, ctx, sem);
             }
@@ -398,7 +501,18 @@ fn walk_single_exported(
             }
         }
         "lexical_declaration" | "variable_declaration" => {
-            extract_lexical_decls(child, bytes, true, in_test, ctx, sem);
+            extract_lexical_decls(
+                child,
+                bytes,
+                DeclScope {
+                    exported: true,
+                    in_test,
+                    owner,
+                    extra_auth_guards,
+                },
+                ctx,
+                sem,
+            );
         }
         _ => {}
     }
@@ -503,6 +617,7 @@ fn extract_function(
         guard_count: stats.guard_count,
         auth_guard_count: auth_guards,
         error_handler_count: stats.error_handler_count,
+        conditions: stats.conditions,
     })
 }
 
@@ -559,6 +674,7 @@ fn extract_method(
         guard_count: stats.guard_count,
         auth_guard_count: auth_guards,
         error_handler_count: stats.error_handler_count,
+        conditions: stats.conditions,
     })
 }
 
@@ -630,6 +746,7 @@ fn extract_class(
         guard_count: 0,
         auth_guard_count: auth_guards,
         error_handler_count: 0,
+        conditions: Vec::new(),
     });
     if let Some(b) = body {
         let mut class_ctx = ctx.clone();
@@ -673,18 +790,291 @@ fn extract_simple_decl(
         guard_count: 0,
         auth_guard_count: 0,
         error_handler_count: 0,
+        conditions: Vec::new(),
     })
+}
+
+fn is_ts_fn_value(node: Node<'_>) -> bool {
+    matches!(
+        node.kind(),
+        "arrow_function" | "function_expression" | "generator_function"
+    )
+}
+
+fn unwrap_ts_fn_value<'a>(mut node: Node<'a>) -> Node<'a> {
+    loop {
+        match node.kind() {
+            "parenthesized_expression"
+            | "as_expression"
+            | "satisfies_expression"
+            | "non_null_expression" => {
+                let Some(inner) = node
+                    .child_by_field_name("expression")
+                    .or_else(|| first_non_comment_named_child(node))
+                else {
+                    break;
+                };
+                node = inner;
+            }
+            "type_assertion" => {
+                let Some(inner) = node.child_by_field_name("expression").or_else(|| {
+                    let mut c = node.walk();
+                    node.named_children(&mut c)
+                        .filter(|ch| !is_comment_kind(ch.kind()))
+                        .last()
+                }) else {
+                    break;
+                };
+                node = inner;
+            }
+            _ => break,
+        }
+    }
+    node
+}
+
+struct AssignedFn<'a> {
+    name: String,
+    qualified_name: String,
+    span_node: Node<'a>,
+    fn_node: Node<'a>,
+    kind: SymbolKind,
+    vis: Visibility,
+    in_test: bool,
+    extra_auth_guards: u16,
+}
+
+struct DeclScope<'a> {
+    exported: bool,
+    in_test: bool,
+    owner: Option<&'a str>,
+    extra_auth_guards: u16,
+}
+
+fn extract_assigned_function(
+    spec: AssignedFn<'_>,
+    bytes: &[u8],
+    ctx: &TsCtx,
+    sem: &mut FileSemantics,
+) -> Option<Symbol> {
+    let auth_guards = if !spec.in_test {
+        ctx.class_auth_guards
+            .saturating_add(spec.extra_auth_guards)
+            .saturating_add(count_child_auth_decorators(spec.span_node, bytes))
+    } else {
+        0
+    };
+    let body = spec.fn_node.child_by_field_name("body");
+    let signature = extract_signature(spec.span_node, body, bytes);
+    let mut stats = BodyStats::default();
+    let (tokens, body_hash) = if let Some(b) = body {
+        let mut fn_ctx = ctx.clone();
+        fn_ctx.in_async = has_ts_async_modifier(spec.fn_node);
+        if b.kind() == "statement_block" {
+            scan_body_stats(b, bytes, spec.in_test, &mut stats, &mut fn_ctx, sem);
+        } else {
+            scan_node_for_stats(b, bytes, spec.in_test, &mut stats, &mut fn_ctx, sem);
+        }
+        let t = collect_normalized_tokens(b, bytes);
+        let h = fnv1a_64_tokens(&t);
+        (t, h)
+    } else {
+        (Vec::new(), fnv1a_64_str(""))
+    };
+    Some(Symbol {
+        name: spec.name,
+        qualified_name: spec.qualified_name,
+        kind: spec.kind,
+        visibility: spec.vis,
+        is_test: spec.in_test,
+        span: node_span(spec.span_node),
+        sig_hash: fnv1a_64_str(&signature),
+        signature,
+        body_hash,
+        normalized_tokens: tokens,
+        assertion_count: stats.assertion_count,
+        weak_assertion_count: stats.weak_assertion_count,
+        guard_count: stats.guard_count,
+        auth_guard_count: auth_guards,
+        error_handler_count: stats.error_handler_count,
+        conditions: stats.conditions,
+    })
+}
+
+fn parse_ts_assignment_lhs(node: Node<'_>, bytes: &[u8]) -> Option<(String, String)> {
+    let n = unwrap_ts_parens(node);
+    match n.kind() {
+        "identifier" => {
+            let s = node_text(n, bytes).trim().to_string();
+            if s.is_empty() {
+                None
+            } else {
+                Some((s.clone(), s))
+            }
+        }
+        "this" => Some(("this".to_string(), "this".to_string())),
+        "member_expression" => {
+            let obj = n.child_by_field_name("object")?;
+            let prop = n.child_by_field_name("property")?;
+            if !matches!(
+                prop.kind(),
+                "property_identifier" | "private_property_identifier" | "identifier"
+            ) {
+                return None;
+            }
+            let between = bytes
+                .get(obj.end_byte()..prop.start_byte())
+                .and_then(|s| std::str::from_utf8(s).ok())
+                .unwrap_or(".");
+            if between.contains('?') {
+                return None;
+            }
+            let (_, base_path) = parse_ts_assignment_lhs(obj, bytes)?;
+            let leaf = node_text(prop, bytes).trim().to_string();
+            if leaf.is_empty() {
+                return None;
+            }
+            Some((leaf.clone(), format!("{base_path}.{leaf}")))
+        }
+        "subscript_expression" => {
+            let obj = n.child_by_field_name("object")?;
+            let idx = unwrap_ts_parens(n.child_by_field_name("index")?);
+            if idx.kind() != "string" {
+                return None;
+            }
+            let leaf = unquote(node_text(idx, bytes)).to_string();
+            if leaf.is_empty() {
+                return None;
+            }
+            let (_, base_path) = parse_ts_assignment_lhs(obj, bytes)?;
+            Some((leaf.clone(), format!("{base_path}.{leaf}")))
+        }
+        _ => None,
+    }
+}
+
+fn handle_assignment_statement(
+    expr: Node<'_>,
+    bytes: &[u8],
+    in_test: bool,
+    owner: Option<&str>,
+    extra_auth_guards: u16,
+    ctx: &mut TsCtx,
+    sem: &mut FileSemantics,
+) {
+    if let (Some(left), Some(right)) = (
+        expr.child_by_field_name("left"),
+        expr.child_by_field_name("right"),
+    ) {
+        let fn_node = unwrap_ts_fn_value(right);
+        if is_ts_fn_value(fn_node)
+            && let Some((leaf, path)) = parse_ts_assignment_lhs(left, bytes)
+        {
+            let span = node_span(expr);
+            let (name, mut qualified_name, vis, export_name) = if path == "module.exports" {
+                let n = fn_node
+                    .child_by_field_name("name")
+                    .map(|id| node_text(id, bytes).to_string())
+                    .unwrap_or_else(|| "default".to_string());
+                (
+                    n.clone(),
+                    "module.exports".to_string(),
+                    Visibility::Public,
+                    Some(n),
+                )
+            } else if path.starts_with("exports.") || path.starts_with("module.exports.") {
+                (leaf.clone(), path, Visibility::Public, Some(leaf))
+            } else {
+                (leaf, path, Visibility::Private, None)
+            };
+            if let Some(o) = owner {
+                qualified_name = format!("{o}::{qualified_name}");
+            }
+            if let Some(sym) = extract_assigned_function(
+                AssignedFn {
+                    name,
+                    qualified_name,
+                    span_node: expr,
+                    fn_node,
+                    kind: SymbolKind::Function,
+                    vis,
+                    in_test,
+                    extra_auth_guards,
+                },
+                bytes,
+                ctx,
+                sem,
+            ) {
+                if let Some(exp_name) = export_name {
+                    sem.exports.push(Export {
+                        name: exp_name,
+                        line: span.start_line,
+                    });
+                }
+                sem.symbols.push(sym);
+            }
+            return;
+        }
+    }
+    let mut dummy = BodyStats::default();
+    scan_node_for_stats(expr, bytes, in_test, &mut dummy, ctx, sem);
+}
+
+fn extract_class_field(
+    node: Node<'_>,
+    bytes: &[u8],
+    in_test: bool,
+    cls: &str,
+    extra_auth_guards: u16,
+    ctx: &mut TsCtx,
+    sem: &mut FileSemantics,
+) {
+    check_child_decorators(node, bytes, in_test, sem);
+    let Some(val) = node.child_by_field_name("value") else {
+        return;
+    };
+    let name_node = node.child_by_field_name("name");
+    let fn_node = unwrap_ts_fn_value(val);
+    if is_ts_fn_value(fn_node)
+        && let Some(nn) = name_node
+        && nn.kind() != "computed_property_name"
+    {
+        let name = node_text(nn, bytes).trim().to_string();
+        if !name.is_empty() {
+            let qualified_name = format!("{cls}::{name}");
+            let vis = method_visibility(node, bytes);
+            if let Some(sym) = extract_assigned_function(
+                AssignedFn {
+                    name,
+                    qualified_name,
+                    span_node: node,
+                    fn_node,
+                    kind: SymbolKind::Method,
+                    vis,
+                    in_test,
+                    extra_auth_guards,
+                },
+                bytes,
+                ctx,
+                sem,
+            ) {
+                sem.symbols.push(sym);
+            }
+            return;
+        }
+    }
+    let mut dummy = BodyStats::default();
+    scan_node_for_stats(val, bytes, in_test, &mut dummy, ctx, sem);
 }
 
 fn extract_lexical_decls(
     node: Node<'_>,
     bytes: &[u8],
-    exported: bool,
-    in_test: bool,
+    scope: DeclScope<'_>,
     ctx: &mut TsCtx,
     sem: &mut FileSemantics,
 ) {
-    let vis = if exported {
+    let vis = if scope.exported {
         Visibility::Public
     } else {
         Visibility::Private
@@ -700,63 +1090,48 @@ fn extract_lexical_decls(
         let Some(val) = child.child_by_field_name("value") else {
             continue;
         };
-        if !matches!(val.kind(), "arrow_function" | "function_expression") {
+        let fn_node = unwrap_ts_fn_value(val);
+        if !is_ts_fn_value(fn_node) {
             record_ts_var(child, bytes, &mut ctx.vars);
             let mut dummy = BodyStats::default();
-            scan_node_for_stats(val, bytes, in_test, &mut dummy, ctx, sem);
+            scan_node_for_stats(val, bytes, scope.in_test, &mut dummy, ctx, sem);
             continue;
         }
-        if !exported && !in_test {
+        if name_node.kind() != "identifier" {
             let mut dummy = BodyStats::default();
             let mut fn_ctx = ctx.clone();
-            scan_node_for_stats(val, bytes, in_test, &mut dummy, &mut fn_ctx, sem);
+            fn_ctx.in_async = has_ts_async_modifier(fn_node);
+            scan_node_for_stats(fn_node, bytes, scope.in_test, &mut dummy, &mut fn_ctx, sem);
             continue;
         }
         let name = node_text(name_node, bytes).to_string();
-        let body = val.child_by_field_name("body");
-        let signature = extract_signature(child, body, bytes);
-        let mut stats = BodyStats::default();
-        let (tokens, body_hash) = if let Some(b) = body {
-            let mut fn_ctx = ctx.clone();
-            fn_ctx.in_async = has_ts_async_modifier(val);
-            if b.kind() == "statement_block" {
-                scan_body_stats(b, bytes, in_test, &mut stats, &mut fn_ctx, sem);
-            } else {
-                scan_node_for_stats(b, bytes, in_test, &mut stats, &mut fn_ctx, sem);
-            }
-            let t = collect_normalized_tokens(b, bytes);
-            let h = fnv1a_64_tokens(&t);
-            (t, h)
-        } else {
-            (Vec::new(), fnv1a_64_str(""))
+        let qualified_name = match scope.owner {
+            Some(o) => format!("{o}::{name}"),
+            None => name.clone(),
         };
-        if !exported && stats.assertion_count == 0 {
-            continue;
-        }
-        let span = node_span(child);
-        if exported {
-            sem.exports.push(Export {
+        if let Some(sym) = extract_assigned_function(
+            AssignedFn {
                 name: name.clone(),
-                line: span.start_line,
-            });
+                qualified_name,
+                span_node: child,
+                fn_node,
+                kind: SymbolKind::Function,
+                vis,
+                in_test: scope.in_test,
+                extra_auth_guards: scope.extra_auth_guards,
+            },
+            bytes,
+            ctx,
+            sem,
+        ) {
+            if scope.exported {
+                sem.exports.push(Export {
+                    name,
+                    line: sym.span.start_line,
+                });
+            }
+            sem.symbols.push(sym);
         }
-        sem.symbols.push(Symbol {
-            name: name.clone(),
-            qualified_name: name,
-            kind: SymbolKind::Function,
-            visibility: vis,
-            is_test: in_test,
-            span,
-            sig_hash: fnv1a_64_str(&signature),
-            signature,
-            body_hash,
-            normalized_tokens: tokens,
-            assertion_count: stats.assertion_count,
-            weak_assertion_count: stats.weak_assertion_count,
-            guard_count: stats.guard_count,
-            auth_guard_count: 0,
-            error_handler_count: stats.error_handler_count,
-        });
     }
 }
 
@@ -840,6 +1215,7 @@ fn handle_call_statement(
             guard_count: stats.guard_count,
             auth_guard_count: 0,
             error_handler_count: stats.error_handler_count,
+            conditions: stats.conditions,
         });
         return;
     }
@@ -947,25 +1323,29 @@ fn scan_node_for_stats(
                 }
             }
         }
-        "function_declaration" | "method_definition" => {
+        "function_declaration" | "generator_function_declaration" | "method_definition" => {
             let mut fn_ctx = ctx.clone();
             fn_ctx.in_async = has_ts_async_modifier(node);
             if let Some(b) = node.child_by_field_name("body") {
+                let saved = stats.conditions.len();
                 scan_body_stats(b, bytes, in_test, stats, &mut fn_ctx, sem);
+                stats.conditions.truncate(saved);
             }
             return;
         }
-        "arrow_function" | "function_expression" => {
+        "arrow_function" | "function_expression" | "generator_function" => {
             let mut fn_ctx = ctx.clone();
             if has_ts_async_modifier(node) {
                 fn_ctx.in_async = true;
             }
+            let saved = stats.conditions.len();
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
                 if !is_comment_kind(child.kind()) {
                     scan_node_for_stats(child, bytes, in_test, stats, &mut fn_ctx, sem);
                 }
             }
+            stats.conditions.truncate(saved);
             return;
         }
         "object" => {
@@ -998,14 +1378,19 @@ fn scan_node_for_stats(
             return;
         }
         "if_statement" => {
-            let falsy = node
-                .child_by_field_name("condition")
-                .is_some_and(|c| super::is_statically_falsy_condition(node_text(c, bytes)));
-            if !falsy
-                && let Some(cons) = node.child_by_field_name("consequence")
-                && block_directly_exits(cons)
-            {
+            let cond = node.child_by_field_name("condition");
+            let cons = node.child_by_field_name("consequence");
+            let falsy =
+                cond.is_some_and(|c| super::is_statically_falsy_condition(node_text(c, bytes)));
+            let is_guard = !falsy && cons.is_some_and(block_directly_exits);
+            if is_guard {
                 stats.guard_count += 1;
+            }
+            if let (Some(cd), Some(cs)) = (cond, cons) {
+                let alt = node.child_by_field_name("alternative");
+                stats
+                    .conditions
+                    .push(extract_condition_info(node, cd, cs, alt, is_guard, bytes));
             }
         }
         "throw_statement" => {
@@ -1142,7 +1527,7 @@ fn unquote(s: &str) -> &str {
 
 fn unwrap_ts_parens<'a>(mut node: Node<'a>) -> Node<'a> {
     while node.kind() == "parenthesized_expression" {
-        let Some(inner) = node.named_child(0) else {
+        let Some(inner) = first_non_comment_named_child(node) else {
             break;
         };
         node = inner;

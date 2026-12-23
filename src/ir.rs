@@ -33,6 +33,67 @@ pub struct Span {
     pub end_byte: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+pub enum ConditionKind {
+    Guard,
+    Branch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+pub enum LogicalOp {
+    And,
+    Or,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+pub enum CompareOp {
+    Eq,
+    NotEq,
+    StrictEq,
+    StrictNotEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub enum ConditionExpr {
+    Not(Box<ConditionExpr>),
+    Logical {
+        op: LogicalOp,
+        left: Box<ConditionExpr>,
+        right: Box<ConditionExpr>,
+    },
+    Compare {
+        op: CompareOp,
+        left: Box<ConditionExpr>,
+        right: Box<ConditionExpr>,
+    },
+    Number {
+        raw: String,
+        is_int: bool,
+    },
+    Bool(bool),
+    MemberOrIdent(String),
+    Other {
+        normalized: String,
+        refs: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ConditionInfo {
+    pub line: usize,
+    pub end_line: usize,
+    pub kind: ConditionKind,
+    pub raw: String,
+    pub action: String,
+    pub consequence_hash: u64,
+    pub alternative_hash: Option<u64>,
+    pub expr: ConditionExpr,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Symbol {
     pub name: String,
@@ -50,6 +111,8 @@ pub struct Symbol {
     pub guard_count: u32,
     pub auth_guard_count: u16,
     pub error_handler_count: u32,
+    #[serde(skip)]
+    pub conditions: Vec<ConditionInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

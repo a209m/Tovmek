@@ -10,6 +10,7 @@ expression: md
 | Lines (+ / -) | +11 / -14 |
 | High-Risk Alerts | 1 |
 | Review Signals (med / info) | 8 / 1 |
+| Extraction Coverage | 9 read / 5 behavioral / 6 with fn changes / 3 without fn changes |
 
 ### Findings
 
@@ -25,6 +26,10 @@ expression: md
 | `medium` | `guard-clause-removed` | `src/auth/service.ts:1` | Guard clause removed in `authenticate` (1 -> 0) |
 | `medium` | `public-api-changed` | `src/auth/service.ts:1` | Public signature changed for `authenticate` |
 | `info` | `scope-outlier` | `scripts/oneoff.ts` | Isolated prod file outside main cluster (`scripts` vs `src`) |
+
+#### Finding Details
+
+- `guard-clause-removed` at `src/auth/service.ts:1`: `if (!token) -> return false;` — Removed early-exit guard may allow previously rejected inputs to continue down the main execution path. *Check:* Add or run a test for `authenticate` with input satisfying `!token` to confirm guard removal is intended.
 
 ### Review Queue
 

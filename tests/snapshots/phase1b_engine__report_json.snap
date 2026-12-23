@@ -17,6 +17,29 @@ expression: json
     "signals_medium": 8,
     "signals_info": 1
   },
+  "coverage": {
+    "files_read": 9,
+    "files_behavioral": 5,
+    "files_with_function_changes": 6,
+    "files_without_function_changes": 3,
+    "unmapped_files": [
+      {
+        "path": "Cargo.lock",
+        "reason": "lockfile",
+        "is_behavioral": false
+      },
+      {
+        "path": "Cargo.toml",
+        "reason": "unsupported-lang",
+        "is_behavioral": false
+      },
+      {
+        "path": "README.md",
+        "reason": "unsupported-lang",
+        "is_behavioral": false
+      }
+    ]
+  },
   "groups": [
     {
       "id": "high-risk",
@@ -104,6 +127,7 @@ expression: json
       "rule_id": "empty-error-swallow",
       "severity": "High",
       "kind": "Alert",
+      "confidence": "high",
       "path": "src/auth/service.ts",
       "line": 4,
       "end_line": 4,
@@ -116,6 +140,7 @@ expression: json
       "rule_id": "sensitive-surface-touched",
       "severity": "Medium",
       "kind": "Signal",
+      "confidence": "low",
       "path": "Cargo.toml",
       "line": null,
       "end_line": null,
@@ -128,6 +153,7 @@ expression: json
       "rule_id": "sensitive-surface-touched",
       "severity": "Medium",
       "kind": "Signal",
+      "confidence": "low",
       "path": "src/auth/audit.ts",
       "line": null,
       "end_line": null,
@@ -140,6 +166,7 @@ expression: json
       "rule_id": "sensitive-surface-touched",
       "severity": "Medium",
       "kind": "Signal",
+      "confidence": "low",
       "path": "src/auth/handler.ts",
       "line": null,
       "end_line": null,
@@ -152,6 +179,7 @@ expression: json
       "rule_id": "sensitive-surface-touched",
       "severity": "Medium",
       "kind": "Signal",
+      "confidence": "low",
       "path": "src/auth/policy.ts",
       "line": null,
       "end_line": null,
@@ -164,6 +192,7 @@ expression: json
       "rule_id": "sensitive-surface-touched",
       "severity": "Medium",
       "kind": "Signal",
+      "confidence": "low",
       "path": "src/auth/service.ts",
       "line": null,
       "end_line": null,
@@ -176,6 +205,7 @@ expression: json
       "rule_id": "error-handling-weakened",
       "severity": "Medium",
       "kind": "Signal",
+      "confidence": "medium",
       "path": "src/auth/service.ts",
       "line": 1,
       "end_line": 6,
@@ -188,18 +218,28 @@ expression: json
       "rule_id": "guard-clause-removed",
       "severity": "Medium",
       "kind": "Signal",
+      "confidence": "high",
       "path": "src/auth/service.ts",
       "line": 1,
       "end_line": 6,
       "symbol": "authenticate",
       "message": "Guard clause removed in `authenticate` (1 -> 0)",
-      "evidence": "1 -> 0 guard clauses",
-      "suppression_hint": "tovmek-ignore: guard-clause-removed"
+      "evidence": "1 -> 0 guards; removed: if (!token) -> return false; (was line 2)",
+      "suppression_hint": "tovmek-ignore: guard-clause-removed",
+      "context": {
+        "before_snippet": "if (!token) -> return false;",
+        "old_line": 2,
+        "new_line": 1,
+        "guard_context": "early-exit guard (`return false;`) in `authenticate`",
+        "rationale": "Removed early-exit guard may allow previously rejected inputs to continue down the main execution path.",
+        "suggested_check": "Add or run a test for `authenticate` with input satisfying `!token` to confirm guard removal is intended."
+      }
     },
     {
       "rule_id": "public-api-changed",
       "severity": "Medium",
       "kind": "Signal",
+      "confidence": "high",
       "path": "src/auth/service.ts",
       "line": 1,
       "end_line": 6,
@@ -212,6 +252,7 @@ expression: json
       "rule_id": "scope-outlier",
       "severity": "Info",
       "kind": "Signal",
+      "confidence": "low",
       "path": "scripts/oneoff.ts",
       "line": null,
       "end_line": null,
@@ -252,7 +293,8 @@ expression: json
       "reason_tags": [
         "lockfile"
       ],
-      "symbol_deltas": []
+      "symbol_deltas": [],
+      "unmapped_reason": "lockfile"
     },
     {
       "path": "Cargo.toml",
@@ -284,7 +326,8 @@ expression: json
       "reason_tags": [
         "dependency-manifest"
       ],
-      "symbol_deltas": []
+      "symbol_deltas": [],
+      "unmapped_reason": "unsupported-lang"
     },
     {
       "path": "README.md",
@@ -316,7 +359,8 @@ expression: json
       "reason_tags": [
         "docs"
       ],
-      "symbol_deltas": []
+      "symbol_deltas": [],
+      "unmapped_reason": "unsupported-lang"
     },
     {
       "path": "scripts/oneoff.ts",

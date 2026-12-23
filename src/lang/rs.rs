@@ -3,13 +3,14 @@ use std::collections::HashMap;
 use tree_sitter::{Node, Tree};
 
 use crate::ir::{
-    Export, FileSemantics, Import, PrimitiveKind, Symbol, SymbolKind, Visibility, fnv1a_64_str,
-    fnv1a_64_tokens,
+    ConditionInfo, Export, FileSemantics, Import, PrimitiveKind, Symbol, SymbolKind, Visibility,
+    fnv1a_64_str, fnv1a_64_tokens,
 };
 use crate::lang::{
-    LocalVarKind, collect_normalized_tokens, extract_signature, first_non_comment_named_child,
-    has_comment_in_range, has_comment_inside, is_comment_kind, is_placeholder_expr,
-    is_sql_sink_method, looks_like_sql_text, make_primitive, node_span, node_text, normalize_ws,
+    LocalVarKind, collect_normalized_tokens, cond::extract_condition_info, extract_signature,
+    first_non_comment_named_child, has_comment_in_range, has_comment_inside, is_comment_kind,
+    is_placeholder_expr, is_sql_sink_method, looks_like_sql_text, make_primitive, node_span,
+    node_text, normalize_ws,
 };
 
 #[derive(Default)]
@@ -18,6 +19,7 @@ struct BodyStats {
     weak_assertion_count: u32,
     guard_count: u32,
     error_handler_count: u32,
+    conditions: Vec<ConditionInfo>,
 }
 
 #[derive(Clone, Default)]
@@ -299,6 +301,7 @@ fn extract_function(
         guard_count: stats.guard_count,
         auth_guard_count: 0,
         error_handler_count: stats.error_handler_count,
+        conditions: stats.conditions,
     });
 }
 
@@ -368,6 +371,7 @@ fn extract_simple_item(
         guard_count: 0,
         auth_guard_count: 0,
         error_handler_count: 0,
+        conditions: Vec::new(),
     });
 }
 
@@ -466,7 +470,9 @@ fn scan_node_for_stats(
             let mut fn_ctx = ctx.clone();
             fn_ctx.in_async = has_rs_async_modifier(node, bytes);
             if let Some(body) = node.child_by_field_name("body") {
+                let saved = stats.conditions.len();
                 scan_body_stats(body, bytes, in_test, stats, &mut fn_ctx, sem);
+                stats.conditions.truncate(saved);
             }
             return;
         }
@@ -475,12 +481,14 @@ fn scan_node_for_stats(
             if node_text(node, bytes).trim_start().starts_with("async") {
                 cl_ctx.in_async = true;
             }
+            let saved = stats.conditions.len();
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
                 if !is_comment_kind(child.kind()) {
                     scan_node_for_stats(child, bytes, in_test, stats, &mut cl_ctx, sem);
                 }
             }
+            stats.conditions.truncate(saved);
             return;
         }
         "if_expression" => {
@@ -488,8 +496,15 @@ fn scan_node_for_stats(
             if let Some(cons) = node.child_by_field_name("consequence") {
                 let falsy =
                     cond.is_some_and(|c| super::is_statically_falsy_condition(node_text(c, bytes)));
-                if !falsy && block_directly_returns(cons) {
+                let is_guard = !falsy && block_directly_returns(cons);
+                if is_guard {
                     stats.guard_count += 1;
+                }
+                if let Some(cd) = cond {
+                    let alt = node.child_by_field_name("alternative");
+                    stats
+                        .conditions
+                        .push(extract_condition_info(node, cd, cons, alt, is_guard, bytes));
                 }
                 if cond.is_some_and(|c| is_err_let_condition(c, bytes)) {
                     let empty = first_non_comment_named_child(cons).is_none();

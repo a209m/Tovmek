@@ -15,7 +15,7 @@ use tovmek::group::{ReviewBucket, ReviewGroup};
 use tovmek::ingest::DiffTarget;
 use tovmek::line_diff::LineDiffSummary;
 use tovmek::parse::{Lang, parse_bytes};
-use tovmek::report::{FileReport, ReportSummary, ReviewReport, Timings};
+use tovmek::report::{CoverageSummary, FileReport, ReportSummary, ReviewReport, Timings};
 use tovmek::rules::{Finding, FindingKind, Severity};
 use tovmek::tui::actions::{
     build_editor_command_from, discard_hunk, format_agent_prompt, stage_hunk,
@@ -91,6 +91,7 @@ fn make_multi_group_bundle() -> AnalysisBundle {
             bucket: ReviewBucket::HighRisk,
             reason_tags: vec!["alert:deleted-test-assertions".to_string()],
             symbol_deltas: Vec::new(),
+            unmapped_reason: None,
         },
         FileReport {
             path: "src/service.ts".to_string(),
@@ -113,6 +114,7 @@ fn make_multi_group_bundle() -> AnalysisBundle {
             bucket: ReviewBucket::Behavioral,
             reason_tags: vec!["api-change".to_string()],
             symbol_deltas: Vec::new(),
+            unmapped_reason: None,
         },
         FileReport {
             path: "Cargo.lock".to_string(),
@@ -135,6 +137,7 @@ fn make_multi_group_bundle() -> AnalysisBundle {
             bucket: ReviewBucket::MechanicalNoise,
             reason_tags: vec!["lockfile".to_string()],
             symbol_deltas: Vec::new(),
+            unmapped_reason: None,
         },
     ];
 
@@ -143,6 +146,7 @@ fn make_multi_group_bundle() -> AnalysisBundle {
             rule_id: "deleted-test-assertions",
             severity: Severity::High,
             kind: FindingKind::Alert,
+            confidence: tovmek::rules::Confidence::High,
             path: "src/billing.rs".to_string(),
             line: Some(3),
             end_line: Some(4),
@@ -150,11 +154,13 @@ fn make_multi_group_bundle() -> AnalysisBundle {
             message: "Test dropped assertions (2 -> 0)".to_string(),
             evidence: Some("2 -> 0 assertions".to_string()),
             suppression_hint: "tovmek-ignore: deleted-test-assertions".to_string(),
+            context: None,
         },
         Finding {
             rule_id: "public-api-changed",
             severity: Severity::Medium,
             kind: FindingKind::Signal,
+            confidence: tovmek::rules::Confidence::High,
             path: "src/service.ts".to_string(),
             line: Some(2),
             end_line: Some(2),
@@ -162,6 +168,7 @@ fn make_multi_group_bundle() -> AnalysisBundle {
             message: "Public signature changed".to_string(),
             evidence: None,
             suppression_hint: "tovmek-ignore: public-api-changed".to_string(),
+            context: None,
         },
     ];
 
@@ -247,6 +254,7 @@ fn make_multi_group_bundle() -> AnalysisBundle {
                 signals_medium: 1,
                 signals_info: 0,
             },
+            coverage: CoverageSummary::default(),
             groups,
             findings,
             files,
@@ -885,6 +893,7 @@ fn tui_wraps_long_diff_lines_dedups_group_counts_and_keeps_filenames_visible() {
         bucket: ReviewBucket::Behavioral,
         reason_tags: vec!["api-change".to_string()],
         symbol_deltas: Vec::new(),
+        unmapped_reason: None,
     };
 
     let mut sources = HashMap::new();
@@ -921,6 +930,7 @@ fn tui_wraps_long_diff_lines_dedups_group_counts_and_keeps_filenames_visible() {
                 signals_medium: 1,
                 signals_info: 0,
             },
+            coverage: CoverageSummary::default(),
             groups: vec![ReviewGroup {
                 id: "cluster-1".to_string(),
                 title: "frontend/app/workspace_admin (3 files)".to_string(),
@@ -933,6 +943,7 @@ fn tui_wraps_long_diff_lines_dedups_group_counts_and_keeps_filenames_visible() {
                 rule_id: "public-api-changed",
                 severity: Severity::Medium,
                 kind: FindingKind::Signal,
+                confidence: tovmek::rules::Confidence::High,
                 path: p1.to_string(),
                 line: Some(1),
                 end_line: Some(1),
@@ -940,6 +951,7 @@ fn tui_wraps_long_diff_lines_dedups_group_counts_and_keeps_filenames_visible() {
                 message: long_finding_msg,
                 evidence: None,
                 suppression_hint: "tovmek-ignore: public-api-changed".to_string(),
+                context: None,
             }],
             files: vec![make_file(p1), make_file(p2), make_file(p3)],
             timings: Timings::default(),

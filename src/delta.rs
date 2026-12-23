@@ -3,9 +3,29 @@ use std::collections::{HashMap, HashSet};
 use serde::Serialize;
 
 use crate::ir::{
-    ErrorSpan, FileSemantics, IgnoreDirective, Import, PrimitiveKind, RiskPrimitive, Span, Symbol,
-    SymbolKind, Visibility,
+    ConditionInfo, ConditionKind, ErrorSpan, FileSemantics, IgnoreDirective, Import, PrimitiveKind,
+    RiskPrimitive, Span, Symbol, SymbolKind, Visibility,
 };
+use crate::lang::cond::{
+    InversionKind, ReplacementDelta, ThresholdDelta, are_logically_equivalent,
+    detect_exact_inversion, detect_literal_changing_range_inversion, detect_replacement,
+    detect_threshold_change, expr_refs, is_int_boundary_equivalent, is_strictness_equivalent,
+    is_true_logical_complement, same_skeleton,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConditionChangeKind {
+    Inverted(InversionKind),
+    ThresholdChanged(ThresholdDelta),
+    Replaced(ReplacementDelta),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConditionChange {
+    pub old: ConditionInfo,
+    pub new: ConditionInfo,
+    pub kind: ConditionChangeKind,
+}
 
 pub const SYNTAX_ERROR_PAD_LINES: usize = 3;
 pub const INTRA_FILE_JACCARD_THRESHOLD: f64 = 0.70;
@@ -58,6 +78,10 @@ pub struct SymbolDelta {
     pub old_error_handlers: u32,
     pub new_error_handlers: u32,
     pub error_handler_delta: i64,
+    #[serde(skip)]
+    pub removed_guards: Vec<ConditionInfo>,
+    #[serde(skip)]
+    pub condition_changes: Vec<ConditionChange>,
     pub overlaps_error: bool,
 }
 
@@ -472,6 +496,21 @@ fn stage_a_file<'a>(
         } else {
             DeltaKind::BodyChanged
         };
+        let (removed_guards, condition_changes) = if matches!(
+            change,
+            DeltaKind::BodyChanged | DeltaKind::SignatureChanged { .. }
+        ) {
+            diff_conditions(
+                &os.conditions,
+                &ns.conditions,
+                &os.signature,
+                &ns.signature,
+                &os.normalized_tokens,
+                &ns.normalized_tokens,
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
         let overlaps_error = overlaps_syntax_error(ns.span, new_errs, SYNTAX_ERROR_PAD_LINES)
             || overlaps_syntax_error(os.span, old_errs, SYNTAX_ERROR_PAD_LINES)
             || overlaps_syntax_error(os.span, new_errs, SYNTAX_ERROR_PAD_LINES);
@@ -506,6 +545,8 @@ fn stage_a_file<'a>(
             new_error_handlers: ns.error_handler_count,
             error_handler_delta: i64::from(ns.error_handler_count)
                 - i64::from(os.error_handler_count),
+            removed_guards,
+            condition_changes,
             overlaps_error,
         });
     }
@@ -542,6 +583,8 @@ fn stage_a_file<'a>(
             old_error_handlers: os.error_handler_count,
             new_error_handlers: 0,
             error_handler_delta: -i64::from(os.error_handler_count),
+            removed_guards: Vec::new(),
+            condition_changes: Vec::new(),
             overlaps_error,
         });
         removed_refs.push((idx, os));
@@ -578,6 +621,8 @@ fn stage_a_file<'a>(
             old_error_handlers: 0,
             new_error_handlers: ns.error_handler_count,
             error_handler_delta: i64::from(ns.error_handler_count),
+            removed_guards: Vec::new(),
+            condition_changes: Vec::new(),
             overlaps_error,
         });
         added_refs.push((idx, ns));
@@ -695,6 +740,303 @@ fn stage_a_file<'a>(
     };
 
     (delta, added_refs, removed_refs)
+}
+
+fn ref_jaccard(old: &ConditionInfo, new: &ConditionInfo) -> f64 {
+    let a = expr_refs(&old.expr);
+    let b = expr_refs(&new.expr);
+    if a.is_empty() && b.is_empty() {
+        return 0.0;
+    }
+    let inter = a.intersection(&b).count();
+    let union = a.union(&b).count();
+    if union == 0 {
+        0.0
+    } else {
+        inter as f64 / union as f64
+    }
+}
+
+fn is_pass1_equiv(old: &ConditionInfo, new: &ConditionInfo) -> bool {
+    are_logically_equivalent(&old.expr, &new.expr)
+        || is_strictness_equivalent(&old.expr, &new.expr)
+        || is_int_boundary_equivalent(&old.expr, &new.expr)
+}
+
+fn diff_conditions(
+    old_conds: &[ConditionInfo],
+    new_conds: &[ConditionInfo],
+    old_sig: &str,
+    new_sig: &str,
+    old_sym_tokens: &[String],
+    new_sym_tokens: &[String],
+) -> (Vec<ConditionInfo>, Vec<ConditionChange>) {
+    if old_conds.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut old_used = vec![false; old_conds.len()];
+    let mut new_used = vec![false; new_conds.len()];
+
+    // Pass 1a: exact/NNF, strictness, or integer-boundary equivalent matches with same kind and consequence_hash.
+    for (oi, oc) in old_conds.iter().enumerate() {
+        for (ni, nc) in new_conds.iter().enumerate() {
+            if !new_used[ni]
+                && oc.kind == nc.kind
+                && oc.consequence_hash == nc.consequence_hash
+                && is_pass1_equiv(oc, nc)
+            {
+                old_used[oi] = true;
+                new_used[ni] = true;
+                break;
+            }
+        }
+    }
+
+    // Pass 1b: remaining exact/NNF, strictness, or integer-boundary equivalent matches with same kind.
+    for (oi, oc) in old_conds.iter().enumerate() {
+        if old_used[oi] {
+            continue;
+        }
+        for (ni, nc) in new_conds.iter().enumerate() {
+            if !new_used[ni] && oc.kind == nc.kind && is_pass1_equiv(oc, nc) {
+                old_used[oi] = true;
+                new_used[ni] = true;
+                break;
+            }
+        }
+    }
+
+    // Suppress if/else arm-swap refactors: inverted condition with swapped branches.
+    for (oi, oc) in old_conds.iter().enumerate() {
+        if old_used[oi] || oc.alternative_hash.is_none() {
+            continue;
+        }
+        for (ni, nc) in new_conds.iter().enumerate() {
+            if new_used[ni] {
+                continue;
+            }
+            if oc.alternative_hash == Some(nc.consequence_hash)
+                && nc.alternative_hash == Some(oc.consequence_hash)
+                && is_true_logical_complement(&oc.expr, &nc.expr)
+            {
+                old_used[oi] = true;
+                new_used[ni] = true;
+                break;
+            }
+        }
+    }
+
+    let len_o = old_conds.len().max(1) as f64;
+    let len_n = new_conds.len().max(1) as f64;
+    let mut condition_changes = Vec::new();
+
+    // Pass 2a: greedy deterministic pairing on exact inversions (no numeric literal changes).
+    let mut inv_cands: Vec<(f64, usize, usize, InversionKind)> = Vec::new();
+    for (oi, oc) in old_conds.iter().enumerate() {
+        if old_used[oi] {
+            continue;
+        }
+        for (ni, nc) in new_conds.iter().enumerate() {
+            if new_used[ni] {
+                continue;
+            }
+            // Suppress guard-to-branch refactors where the exit action also changed.
+            if oc.kind != nc.kind && oc.action != nc.action {
+                continue;
+            }
+            let Some(inv) = detect_exact_inversion(&oc.expr, &nc.expr) else {
+                continue;
+            };
+            let mut score = 0.0;
+            if oc.kind == nc.kind {
+                if oc.consequence_hash == nc.consequence_hash {
+                    score += 100.0;
+                }
+                if oc.action == nc.action {
+                    score += 50.0;
+                }
+            }
+            score += ref_jaccard(oc, nc) * 40.0;
+            let rel_dist = (oi as f64 / len_o - ni as f64 / len_n).abs();
+            score += (1.0 - rel_dist) * 10.0;
+            inv_cands.push((score, oi, ni, inv));
+        }
+    }
+    inv_cands.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    for (_, oi, ni, inv) in inv_cands {
+        if old_used[oi] || new_used[ni] {
+            continue;
+        }
+        old_used[oi] = true;
+        new_used[ni] = true;
+        condition_changes.push(ConditionChange {
+            old: old_conds[oi].clone(),
+            new: new_conds[ni].clone(),
+            kind: ConditionChangeKind::Inverted(inv),
+        });
+    }
+
+    // Pass 2b: greedy deterministic pairing on remaining unmatched numeric threshold changes.
+    let mut thr_cands: Vec<(f64, usize, usize, ThresholdDelta)> = Vec::new();
+    for (oi, oc) in old_conds.iter().enumerate() {
+        if old_used[oi] {
+            continue;
+        }
+        for (ni, nc) in new_conds.iter().enumerate() {
+            if new_used[ni] {
+                continue;
+            }
+            if oc.kind != nc.kind && oc.action != nc.action {
+                continue;
+            }
+            let Some(td) = detect_threshold_change(&oc.expr, &nc.expr) else {
+                continue;
+            };
+            let mut score = 0.0;
+            if oc.kind == nc.kind {
+                score += 200.0;
+                if oc.consequence_hash == nc.consequence_hash {
+                    score += 100.0;
+                }
+                if oc.action == nc.action {
+                    score += 50.0;
+                }
+            }
+            let rel_dist = (oi as f64 / len_o - ni as f64 / len_n).abs();
+            score += (1.0 - rel_dist) * 10.0;
+            thr_cands.push((score, oi, ni, td));
+        }
+    }
+    thr_cands.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    for (_, oi, ni, td) in thr_cands {
+        if old_used[oi] || new_used[ni] {
+            continue;
+        }
+        old_used[oi] = true;
+        new_used[ni] = true;
+        condition_changes.push(ConditionChange {
+            old: old_conds[oi].clone(),
+            new: new_conds[ni].clone(),
+            kind: ConditionChangeKind::ThresholdChanged(td),
+        });
+    }
+
+    // Pass 2c: greedy deterministic pairing on leftover literal-changing range inversions.
+    let mut range_inv_cands: Vec<(f64, usize, usize, InversionKind)> = Vec::new();
+    for (oi, oc) in old_conds.iter().enumerate() {
+        if old_used[oi] {
+            continue;
+        }
+        for (ni, nc) in new_conds.iter().enumerate() {
+            if new_used[ni] {
+                continue;
+            }
+            if oc.kind != nc.kind && oc.action != nc.action {
+                continue;
+            }
+            let Some(inv) = detect_literal_changing_range_inversion(&oc.expr, &nc.expr) else {
+                continue;
+            };
+            let mut score = 0.0;
+            if oc.kind == nc.kind {
+                if oc.consequence_hash == nc.consequence_hash {
+                    score += 100.0;
+                }
+                if oc.action == nc.action {
+                    score += 50.0;
+                }
+            }
+            score += ref_jaccard(oc, nc) * 40.0;
+            let rel_dist = (oi as f64 / len_o - ni as f64 / len_n).abs();
+            score += (1.0 - rel_dist) * 10.0;
+            range_inv_cands.push((score, oi, ni, inv));
+        }
+    }
+    range_inv_cands.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    for (_, oi, ni, inv) in range_inv_cands {
+        if old_used[oi] || new_used[ni] {
+            continue;
+        }
+        old_used[oi] = true;
+        new_used[ni] = true;
+        condition_changes.push(ConditionChange {
+            old: old_conds[oi].clone(),
+            new: new_conds[ni].clone(),
+            kind: ConditionChangeKind::Inverted(inv),
+        });
+    }
+
+    // Pass 2d: greedy deterministic pairing on remaining unmatched condition replacements.
+    let mut rep_cands: Vec<(f64, usize, usize, ReplacementDelta)> = Vec::new();
+    for (oi, oc) in old_conds.iter().enumerate() {
+        if old_used[oi] {
+            continue;
+        }
+        for (ni, nc) in new_conds.iter().enumerate() {
+            if new_used[ni] {
+                continue;
+            }
+            let Some(rep) =
+                detect_replacement(oc, nc, old_sig, new_sig, old_sym_tokens, new_sym_tokens)
+            else {
+                continue;
+            };
+            let mut score = 0.0;
+            if oc.consequence_hash == nc.consequence_hash {
+                score += 100.0;
+            }
+            if oc.action == nc.action {
+                score += 50.0;
+            }
+            if same_skeleton(&oc.expr, &nc.expr) {
+                score += 40.0;
+            }
+            score += ref_jaccard(oc, nc) * 20.0;
+            let rel_dist = (oi as f64 / len_o - ni as f64 / len_n).abs();
+            score += (1.0 - rel_dist) * 10.0;
+            rep_cands.push((score, oi, ni, rep));
+        }
+    }
+    rep_cands.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    for (_, oi, ni, rep) in rep_cands {
+        if old_used[oi] || new_used[ni] {
+            continue;
+        }
+        old_used[oi] = true;
+        new_used[ni] = true;
+        condition_changes.push(ConditionChange {
+            old: old_conds[oi].clone(),
+            new: new_conds[ni].clone(),
+            kind: ConditionChangeKind::Replaced(rep),
+        });
+    }
+
+    condition_changes.sort_by_key(|c| (c.new.line, c.old.line));
+
+    let removed_guards = old_conds
+        .iter()
+        .enumerate()
+        .filter(|(oi, oc)| !old_used[*oi] && oc.kind == ConditionKind::Guard)
+        .map(|(_, oc)| oc.clone())
+        .collect();
+
+    (removed_guards, condition_changes)
 }
 
 fn normalize_import_source(source: &str) -> String {

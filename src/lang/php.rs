@@ -194,6 +194,7 @@ fn extract_type_decl(
         guard_count: 0,
         auth_guard_count: auth_guards,
         error_handler_count: 0,
+        conditions: Vec::new(),
     });
     if let Some(b) = body {
         let mut class_ctx = ctx.clone();
@@ -263,6 +264,7 @@ fn extract_function(
         guard_count: stats.guard_count,
         auth_guard_count: auth_guards,
         error_handler_count: stats.error_handler_count,
+        conditions: Vec::new(),
     });
 }
 
@@ -331,6 +333,7 @@ fn extract_method(
         guard_count: stats.guard_count,
         auth_guard_count: auth_guards,
         error_handler_count: stats.error_handler_count,
+        conditions: Vec::new(),
     });
 }
 
@@ -423,6 +426,7 @@ fn try_extract_pest_test(
         guard_count: stats.guard_count,
         auth_guard_count: 0,
         error_handler_count: stats.error_handler_count,
+        conditions: Vec::new(),
     });
     true
 }

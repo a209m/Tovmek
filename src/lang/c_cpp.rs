@@ -282,6 +282,7 @@ fn extract_type_specifier(
         guard_count: 0,
         auth_guard_count: 0,
         error_handler_count: 0,
+        conditions: Vec::new(),
     });
     if node.kind() != "enum_specifier" {
         let member_default = if node.kind() == "class_specifier" {
@@ -352,6 +353,7 @@ fn extract_type_alias(
         guard_count: 0,
         auth_guard_count: 0,
         error_handler_count: 0,
+        conditions: Vec::new(),
     });
 }
 
@@ -452,6 +454,7 @@ fn extract_function(
         guard_count: stats.guard_count,
         auth_guard_count: 0,
         error_handler_count: stats.error_handler_count,
+        conditions: Vec::new(),
     });
 }
 
