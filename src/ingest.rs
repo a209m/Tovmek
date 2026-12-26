@@ -291,7 +291,7 @@ pub fn ingest(repo_root: &Path, target: &DiffTarget) -> Result<Vec<ChangedFile>,
             let new = if entry.status == 'D' {
                 None
             } else if matches!(target, DiffTarget::WorkingTree) {
-                read_worktree_file(repo_root, &entry.new_path).map(|b| normalize_text_eol(&b))
+                read_worktree_file(repo_root, &entry.new_path).map(normalize_text_eol_owned)
             } else if !is_zero_oid(&entry.new_oid) {
                 blobs
                     .get(&entry.new_oid)
@@ -299,13 +299,13 @@ pub fn ingest(repo_root: &Path, target: &DiffTarget) -> Result<Vec<ChangedFile>,
                     .or_else(|| {
                         if !matches!(target, DiffTarget::Staged) {
                             read_worktree_file(repo_root, &entry.new_path)
-                                .map(|b| normalize_text_eol(&b))
+                                .map(normalize_text_eol_owned)
                         } else {
                             None
                         }
                     })
             } else if !matches!(target, DiffTarget::Staged) {
-                read_worktree_file(repo_root, &entry.new_path).map(|b| normalize_text_eol(&b))
+                read_worktree_file(repo_root, &entry.new_path).map(normalize_text_eol_owned)
             } else {
                 None
             };
@@ -332,7 +332,7 @@ pub fn ingest(repo_root: &Path, target: &DiffTarget) -> Result<Vec<ChangedFile>,
         } else if meta.is_file() {
             (
                 EntryKind::Blob,
-                read_worktree_file(repo_root, &path).map(|b| normalize_text_eol(&b)),
+                read_worktree_file(repo_root, &path).map(normalize_text_eol_owned),
             )
         } else {
             continue;
@@ -557,15 +557,18 @@ fn read_worktree_file(repo_root: &Path, rel_path: &str) -> Option<Vec<u8>> {
     std::fs::read(full).ok()
 }
 
-/// Normalize CRLF to LF for text blobs (leaves binary blobs untouched).
-fn normalize_text_eol(bytes: &[u8]) -> Vec<u8> {
+fn needs_crlf_normalize(bytes: &[u8]) -> bool {
+    if bytes.len() > crate::classify::MAX_AST_BYTES {
+        return false;
+    }
     let sniff_end = bytes.len().min(BINARY_SNIFF_LEN);
     if bytes[..sniff_end].contains(&0) {
-        return bytes.to_vec();
+        return false;
     }
-    if !bytes.windows(2).any(|w| w == b"\r\n") {
-        return bytes.to_vec();
-    }
+    bytes.contains(&b'\r') && bytes.windows(2).any(|w| w == b"\r\n")
+}
+
+fn strip_crlf(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -578,4 +581,19 @@ fn normalize_text_eol(bytes: &[u8]) -> Vec<u8> {
         }
     }
     out
+}
+
+/// Normalize CRLF to LF for text blobs (leaves binary and oversized blobs untouched).
+fn normalize_text_eol(bytes: &[u8]) -> Vec<u8> {
+    if !needs_crlf_normalize(bytes) {
+        return bytes.to_vec();
+    }
+    strip_crlf(bytes)
+}
+
+fn normalize_text_eol_owned(bytes: Vec<u8>) -> Vec<u8> {
+    if !needs_crlf_normalize(&bytes) {
+        return bytes;
+    }
+    strip_crlf(&bytes)
 }
