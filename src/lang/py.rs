@@ -3,14 +3,14 @@ use std::collections::{HashMap, HashSet};
 use tree_sitter::{Node, Tree};
 
 use crate::ir::{
-    ConditionInfo, Export, FileSemantics, Import, PrimitiveKind, Span, Symbol, SymbolKind,
-    Visibility, fnv1a_64_str, fnv1a_64_tokens,
+    ArithOpInfo, ConditionInfo, Export, FileSemantics, Import, PrimitiveKind, SelectionInfo, Span,
+    Symbol, SymbolKind, Visibility, fnv1a_64_str, fnv1a_64_tokens,
 };
 use crate::lang::{
     LocalVarKind, all_non_comment_named_children, collect_normalized_tokens,
-    cond::extract_condition_info, extract_signature, has_comment_in_range, has_comment_inside,
-    is_comment_kind, is_placeholder_expr, is_sql_sink_method, looks_like_sql_text, make_primitive,
-    node_span, node_text, normalize_ws,
+    cond::extract_condition_info, expr, extract_signature, has_comment_in_range,
+    has_comment_inside, is_comment_kind, is_placeholder_expr, is_sql_sink_method,
+    looks_like_sql_text, make_primitive, node_span, node_text, normalize_ws,
 };
 
 #[derive(Default)]
@@ -20,6 +20,9 @@ struct BodyStats {
     guard_count: u32,
     error_handler_count: u32,
     conditions: Vec<ConditionInfo>,
+    arith_ops: Vec<ArithOpInfo>,
+    selections: Vec<SelectionInfo>,
+    consumed_selection_spans: HashSet<(usize, usize)>,
 }
 
 #[derive(Clone, Default)]
@@ -368,6 +371,9 @@ fn extract_function(
         auth_guard_count: auth_guards,
         error_handler_count: stats.error_handler_count,
         conditions: stats.conditions,
+        arith_ops: stats.arith_ops,
+        selections: stats.selections,
+        api_surface: None,
     });
 }
 
@@ -430,6 +436,9 @@ fn extract_class(
         auth_guard_count: auth_guards,
         error_handler_count: 0,
         conditions: Vec::new(),
+        arith_ops: Vec::new(),
+        selections: Vec::new(),
+        api_surface: None,
     });
     if let Some(b) = body {
         let mut class_ctx = ctx.clone();
@@ -468,6 +477,13 @@ fn scan_node_for_stats(
     ctx: &mut PyCtx,
     sem: &mut FileSemantics,
 ) {
+    expr::scan_arith_node(node, bytes, &mut stats.arith_ops);
+    expr::scan_selection_node(
+        node,
+        bytes,
+        &mut stats.selections,
+        &mut stats.consumed_selection_spans,
+    );
     match node.kind() {
         "assignment" => {
             record_py_var(node, bytes, ctx);
@@ -598,8 +614,12 @@ fn scan_node_for_stats(
             fn_ctx.in_async = has_py_async_modifier(node);
             if let Some(b) = node.child_by_field_name("body") {
                 let saved = stats.conditions.len();
+                let saved_arith = stats.arith_ops.len();
+                let saved_sel = stats.selections.len();
                 scan_body_stats(b, bytes, in_test, stats, &mut fn_ctx, sem);
                 stats.conditions.truncate(saved);
+                stats.arith_ops.truncate(saved_arith);
+                stats.selections.truncate(saved_sel);
             }
             return;
         }

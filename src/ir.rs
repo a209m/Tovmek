@@ -94,6 +94,161 @@ pub struct ConditionInfo {
     pub expr: ConditionExpr,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+pub enum ArithOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    FloorDiv,
+    Rem,
+    Pow,
+}
+
+impl ArithOp {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Add => "+",
+            Self::Sub => "-",
+            Self::Mul => "*",
+            Self::Div => "/",
+            Self::FloorDiv => "//",
+            Self::Rem => "%",
+            Self::Pow => "**",
+        }
+    }
+
+    pub fn is_commutative(self) -> bool {
+        matches!(self, Self::Add | Self::Mul)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub enum ExprSlot {
+    Return,
+    Assign(Option<String>),
+    Condition,
+    CallArg,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ArithOpInfo {
+    pub line: usize,
+    pub end_line: usize,
+    pub op: ArithOp,
+    pub left: String,
+    pub right: String,
+    pub raw: String,
+    pub stmt_raw: String,
+    pub slot: ExprSlot,
+    pub is_compound: bool,
+    pub target_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+pub enum SelectionKind {
+    First,
+    Last,
+    Index,
+    Min,
+    Max,
+    Sum,
+    Average,
+    Median,
+    Reduce,
+    ReduceRight,
+    Find,
+    FindLast,
+    Filter,
+    Some,
+    Every,
+}
+
+impl SelectionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::First => "first",
+            Self::Last => "last",
+            Self::Index => "index",
+            Self::Min => "min",
+            Self::Max => "max",
+            Self::Sum => "sum",
+            Self::Average => "average",
+            Self::Median => "median",
+            Self::Reduce => "reduce",
+            Self::ReduceRight => "reduce_right",
+            Self::Find => "find",
+            Self::FindLast => "find_last",
+            Self::Filter => "filter",
+            Self::Some => "some",
+            Self::Every => "every",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::First => "first element",
+            Self::Last => "last element",
+            Self::Index => "index access",
+            Self::Min => "min",
+            Self::Max => "max",
+            Self::Sum => "sum",
+            Self::Average => "average",
+            Self::Median => "median",
+            Self::Reduce => "reduce",
+            Self::ReduceRight => "reduceRight",
+            Self::Find => "find",
+            Self::FindLast => "findLast",
+            Self::Filter => "filter",
+            Self::Some => "some",
+            Self::Every => "every",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SelectionInfo {
+    pub line: usize,
+    pub end_line: usize,
+    pub collection: String,
+    pub kind: SelectionKind,
+    pub raw: String,
+    pub stmt_raw: String,
+    pub slot: ExprSlot,
+    pub target_name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ApiProp {
+    pub name: String,
+    pub optional: bool,
+    pub readonly: bool,
+    pub type_text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ApiParam {
+    pub name: String,
+    pub optional: bool,
+    pub type_text: String,
+    pub object_props: Vec<ApiProp>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub enum ApiSurface {
+    ObjectType {
+        props: Vec<ApiProp>,
+        rest_hash: u64,
+    },
+    Callable {
+        params: Vec<ApiParam>,
+        return_type: Option<String>,
+        type_params: Option<String>,
+        is_async: bool,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Symbol {
     pub name: String,
@@ -113,6 +268,12 @@ pub struct Symbol {
     pub error_handler_count: u32,
     #[serde(skip)]
     pub conditions: Vec<ConditionInfo>,
+    #[serde(skip)]
+    pub arith_ops: Vec<ArithOpInfo>,
+    #[serde(skip)]
+    pub selections: Vec<SelectionInfo>,
+    #[serde(skip)]
+    pub api_surface: Option<ApiSurface>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

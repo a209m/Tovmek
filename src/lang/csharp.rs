@@ -213,6 +213,9 @@ fn extract_type_decl(
         auth_guard_count: mods.auth_guards,
         error_handler_count: 0,
         conditions: Vec::new(),
+        arith_ops: Vec::new(),
+        selections: Vec::new(),
+        api_surface: None,
     });
     if let Some(b) = body {
         let mut class_ctx = ctx.clone();
@@ -304,6 +307,9 @@ fn extract_method(
         auth_guard_count: auth_guards,
         error_handler_count: stats.error_handler_count,
         conditions: Vec::new(),
+        arith_ops: Vec::new(),
+        selections: Vec::new(),
+        api_surface: None,
     });
 }
 

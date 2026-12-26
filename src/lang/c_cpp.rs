@@ -283,6 +283,9 @@ fn extract_type_specifier(
         auth_guard_count: 0,
         error_handler_count: 0,
         conditions: Vec::new(),
+        arith_ops: Vec::new(),
+        selections: Vec::new(),
+        api_surface: None,
     });
     if node.kind() != "enum_specifier" {
         let member_default = if node.kind() == "class_specifier" {
@@ -354,6 +357,9 @@ fn extract_type_alias(
         auth_guard_count: 0,
         error_handler_count: 0,
         conditions: Vec::new(),
+        arith_ops: Vec::new(),
+        selections: Vec::new(),
+        api_surface: None,
     });
 }
 
@@ -455,6 +461,9 @@ fn extract_function(
         auth_guard_count: 0,
         error_handler_count: stats.error_handler_count,
         conditions: Vec::new(),
+        arith_ops: Vec::new(),
+        selections: Vec::new(),
+        api_surface: None,
     });
 }
 

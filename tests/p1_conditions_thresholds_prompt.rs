@@ -606,7 +606,7 @@ fn prompt_framing_and_sarif_confidence_and_rule_count() {
             .as_array()
             .unwrap()
             .len(),
-        29
+        31
     );
     let results = sarif["runs"][0]["results"].as_array().unwrap();
     assert_eq!(results[0]["properties"]["confidence"], "high");

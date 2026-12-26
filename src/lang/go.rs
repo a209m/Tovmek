@@ -1,14 +1,14 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use tree_sitter::{Node, Tree};
 
 use crate::ir::{
-    ConditionInfo, Export, FileSemantics, Import, PrimitiveKind, Symbol, SymbolKind, Visibility,
-    fnv1a_64_str, fnv1a_64_tokens,
+    ArithOpInfo, ConditionInfo, Export, FileSemantics, Import, PrimitiveKind, SelectionInfo,
+    Symbol, SymbolKind, Visibility, fnv1a_64_str, fnv1a_64_tokens,
 };
 use crate::lang::{
     LocalVarKind, all_non_comment_named_children, collect_normalized_tokens,
-    cond::extract_condition_info, extract_signature, first_non_comment_named_child,
+    cond::extract_condition_info, expr, extract_signature, first_non_comment_named_child,
     has_comment_in_range, has_comment_inside, is_comment_kind, is_placeholder_expr,
     is_sql_sink_method, is_stub_message, looks_like_sql_text, make_primitive, node_span, node_text,
     normalize_ws,
@@ -20,6 +20,9 @@ struct BodyStats {
     guard_count: u32,
     error_handler_count: u32,
     conditions: Vec<ConditionInfo>,
+    arith_ops: Vec<ArithOpInfo>,
+    selections: Vec<SelectionInfo>,
+    consumed_selection_spans: HashSet<(usize, usize)>,
 }
 
 #[derive(Clone, Default)]
@@ -210,6 +213,9 @@ fn extract_function(
         auth_guard_count: 0,
         error_handler_count: stats.error_handler_count,
         conditions: stats.conditions,
+        arith_ops: stats.arith_ops,
+        selections: stats.selections,
+        api_surface: None,
     });
 }
 
@@ -257,6 +263,9 @@ fn extract_type_decl(node: Node<'_>, bytes: &[u8], file_is_test: bool, sem: &mut
             auth_guard_count: 0,
             error_handler_count: 0,
             conditions: Vec::new(),
+            arith_ops: Vec::new(),
+            selections: Vec::new(),
+            api_surface: None,
         });
     }
 }
@@ -298,6 +307,9 @@ fn extract_const_decl(node: Node<'_>, bytes: &[u8], file_is_test: bool, sem: &mu
                 auth_guard_count: 0,
                 error_handler_count: 0,
                 conditions: Vec::new(),
+                arith_ops: Vec::new(),
+                selections: Vec::new(),
+                api_surface: None,
             });
         }
     }
@@ -325,6 +337,13 @@ fn scan_node_for_stats(
     ctx: &mut GoCtx,
     sem: &mut FileSemantics,
 ) {
+    expr::scan_arith_node(node, bytes, &mut stats.arith_ops);
+    expr::scan_selection_node(
+        node,
+        bytes,
+        &mut stats.selections,
+        &mut stats.consumed_selection_spans,
+    );
     match node.kind() {
         "short_var_declaration" => {
             record_go_assign(node, bytes, &mut ctx.vars);
@@ -371,6 +390,8 @@ fn scan_node_for_stats(
         }
         "func_literal" => {
             let saved = stats.conditions.len();
+            let saved_arith = stats.arith_ops.len();
+            let saved_sel = stats.selections.len();
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
                 if !is_comment_kind(child.kind()) {
@@ -378,6 +399,8 @@ fn scan_node_for_stats(
                 }
             }
             stats.conditions.truncate(saved);
+            stats.arith_ops.truncate(saved_arith);
+            stats.selections.truncate(saved_sel);
             return;
         }
         "if_statement" => {

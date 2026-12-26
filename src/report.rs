@@ -681,36 +681,201 @@ pub fn render_prompt(report: &ReviewReport) -> String {
 
 pub const MAX_TEXT_EVIDENCE_CHARS: usize = 140;
 
+const DIFF_ARROW: &str = " -> ";
+const DECL_PREFIXES: &[&str] = &[
+    "pub ",
+    "pub(",
+    "fn ",
+    "async ",
+    "def ",
+    "export ",
+    "function ",
+    "interface ",
+    "type ",
+    "class ",
+    "func ",
+    "const ",
+    "let ",
+    "if ",
+];
+
 pub fn truncate_evidence(ev: &str, max_chars: usize) -> std::borrow::Cow<'_, str> {
     if ev.chars().count() <= max_chars {
         return std::borrow::Cow::Borrowed(ev);
     }
-    if let Some((lhs, rhs)) = ev.split_once(" -> ") {
-        let avail = max_chars.saturating_sub(4);
-        let lhs_len = lhs.chars().count();
-        let rhs_len = rhs.chars().count();
-        let half = avail / 2;
-        let (lhs_cap, rhs_cap) = if lhs_len <= half {
-            (lhs_len, avail.saturating_sub(lhs_len))
-        } else if rhs_len <= half {
-            (avail.saturating_sub(rhs_len), rhs_len)
-        } else {
-            (half, avail.saturating_sub(half))
-        };
-        return std::borrow::Cow::Owned(format!(
-            "{} -> {}",
-            truncate_chars(lhs, lhs_cap),
-            truncate_chars(rhs, rhs_cap)
-        ));
+    if max_chars < 20 {
+        return std::borrow::Cow::Owned(truncate_chars(ev, max_chars));
+    }
+    if let Some((lhs, rhs)) = split_arrow_evidence(ev) {
+        return std::borrow::Cow::Owned(truncate_diff_pair(lhs, rhs, max_chars));
     }
     std::borrow::Cow::Owned(truncate_chars(ev, max_chars))
+}
+
+fn starts_with_decl_kw(s: &str) -> bool {
+    let trimmed = s.trim_start();
+    DECL_PREFIXES.iter().any(|p| trimmed.starts_with(p))
+}
+
+fn split_arrow_evidence(ev: &str) -> Option<(&str, &str)> {
+    ev.match_indices(DIFF_ARROW)
+        .map(|(pos, _)| (&ev[..pos], &ev[pos + DIFF_ARROW.len()..]))
+        .max_by_key(|(lhs, rhs)| {
+            let both_decl = starts_with_decl_kw(lhs) && starts_with_decl_kw(rhs);
+            let cp = lhs
+                .chars()
+                .zip(rhs.chars())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let len_diff = lhs.chars().count().abs_diff(rhs.chars().count());
+            (both_decl, cp, std::cmp::Reverse(len_diff))
+        })
+}
+
+fn is_window_delim(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            ',' | ';' | '(' | ')' | '{' | '}' | ':' | '|' | '<' | '>' | '[' | ']'
+        )
+}
+
+fn nudge_start(chars: &[char], start: usize, limit: usize) -> usize {
+    if start == 0 || start >= limit {
+        return start;
+    }
+    if is_window_delim(chars[start - 1]) && !chars[start].is_whitespace() {
+        return start;
+    }
+    let max_end = (start + 6).min(limit);
+    let mut i = start;
+    if !is_window_delim(chars[start - 1]) {
+        while i < max_end && !is_window_delim(chars[i]) {
+            i += 1;
+        }
+        if i == max_end {
+            return start;
+        }
+        i += 1;
+    }
+    while i < limit && chars[i].is_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn truncate_diff_pair(lhs: &str, rhs: &str, max_chars: usize) -> String {
+    let lc: Vec<char> = lhs.chars().collect();
+    let rc: Vec<char> = rhs.chars().collect();
+    let avail = max_chars.saturating_sub(DIFF_ARROW.len());
+    let half = avail / 2;
+    let (lhs_cap, rhs_cap) = if lc.len() <= half {
+        (lc.len(), avail.saturating_sub(lc.len()))
+    } else if rc.len() <= half {
+        (avail.saturating_sub(rc.len()), rc.len())
+    } else {
+        (half, avail.saturating_sub(half))
+    };
+
+    let min_len = lc.len().min(rc.len());
+    let raw_cp = lc.iter().zip(rc.iter()).take_while(|(a, b)| a == b).count();
+    let cp_floor = raw_cp.saturating_sub(10);
+    let mut cp = raw_cp;
+    for i in (cp_floor..raw_cp).rev() {
+        if is_window_delim(lc[i]) {
+            cp = i + 1;
+            break;
+        }
+    }
+
+    let max_cs = min_len - cp;
+    let raw_cs = lc[cp..]
+        .iter()
+        .rev()
+        .zip(rc[cp..].iter().rev())
+        .take(max_cs)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let cs_floor = raw_cs.saturating_sub(10);
+    let mut cs = raw_cs;
+    for new_cs in (cs_floor..raw_cs).rev() {
+        if is_window_delim(lc[lc.len() - new_cs - 1]) {
+            cs = new_cs + 1;
+            break;
+        }
+    }
+
+    let lhs_win = window_side(&lc, cp, lc.len() - cs, lhs_cap);
+    let rhs_win = window_side(&rc, cp, rc.len() - cs, rhs_cap);
+    format!("{lhs_win}{DIFF_ARROW}{rhs_win}")
+}
+
+fn window_side(chars: &[char], chg_start: usize, chg_end: usize, cap: usize) -> String {
+    if chars.len() <= cap {
+        return chars.iter().collect();
+    }
+    if cap <= 3 {
+        return chars.iter().take(cap).collect();
+    }
+    if chg_start <= 20 {
+        let mut out: String = chars.iter().take(cap - 3).collect();
+        out.push_str("...");
+        return out;
+    }
+
+    let lead = cap.saturating_sub(6) / 3;
+    let mut win_start = chg_start.saturating_sub(lead);
+    let win_end;
+    let initial_lead_dots = usize::from(win_start > 0) * 3;
+    if chars.len() - win_start + initial_lead_dots <= cap {
+        let pulled = chars.len().saturating_sub(cap - 3);
+        win_start = nudge_start(chars, pulled, win_start);
+        win_end = chars.len();
+    } else {
+        win_start = nudge_start(chars, win_start, chg_start);
+        let mut lead_dots = usize::from(win_start > 0) * 3;
+        if chars.len() - win_start + lead_dots <= cap {
+            win_end = chars.len();
+        } else {
+            let inner_cap = cap.saturating_sub(lead_dots + 3);
+            if inner_cap == 0 {
+                return chars.iter().skip(chg_start).take(cap).collect();
+            }
+            if chg_end.saturating_sub(win_start) > inner_cap {
+                win_start = chg_end.saturating_sub(inner_cap).min(chg_start);
+                lead_dots = usize::from(win_start > 0) * 3;
+            }
+            if chars.len() - win_start + lead_dots <= cap {
+                win_end = chars.len();
+            } else {
+                let trail_inner = cap.saturating_sub(lead_dots + 3);
+                if trail_inner == 0 {
+                    return chars.iter().skip(chg_start).take(cap).collect();
+                }
+                win_end = (win_start + trail_inner).min(chars.len());
+            }
+        }
+    }
+
+    let mut out = String::new();
+    if win_start > 0 {
+        out.push_str("...");
+    }
+    out.extend(&chars[win_start..win_end]);
+    if win_end < chars.len() {
+        out.push_str("...");
+    }
+    out
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         return s.to_string();
     }
-    let keep = max_chars.saturating_sub(3);
+    if max_chars <= 3 {
+        return s.chars().take(max_chars).collect();
+    }
+    let keep = max_chars - 3;
     let mut out: String = s.chars().take(keep).collect();
     out.push_str("...");
     out

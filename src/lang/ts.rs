@@ -1,13 +1,13 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use tree_sitter::{Node, Tree};
 
 use crate::ir::{
-    ConditionInfo, Export, FileSemantics, Import, PrimitiveKind, Symbol, SymbolKind, Visibility,
-    fnv1a_64_str, fnv1a_64_tokens,
+    ApiParam, ApiProp, ApiSurface, ArithOpInfo, ConditionInfo, Export, FileSemantics, Import,
+    PrimitiveKind, SelectionInfo, Symbol, SymbolKind, Visibility, fnv1a_64_str, fnv1a_64_tokens,
 };
 use crate::lang::{
-    LocalVarKind, collect_normalized_tokens, cond::extract_condition_info, extract_signature,
+    LocalVarKind, collect_normalized_tokens, cond::extract_condition_info, expr, extract_signature,
     first_non_comment_named_child, has_comment_in_range, has_comment_inside, is_comment_kind,
     is_placeholder_expr, is_sql_sink_method, is_stub_message, looks_like_sql_text, make_primitive,
     node_span, node_text, normalize_ws,
@@ -20,6 +20,9 @@ struct BodyStats {
     guard_count: u32,
     error_handler_count: u32,
     conditions: Vec<ConditionInfo>,
+    arith_ops: Vec<ArithOpInfo>,
+    selections: Vec<SelectionInfo>,
+    consumed_selection_spans: HashSet<(usize, usize)>,
 }
 
 #[derive(Clone, Default)]
@@ -590,6 +593,7 @@ fn extract_function(
     };
     let body = node.child_by_field_name("body");
     let signature = extract_signature(node, body, bytes);
+    let api_surface = Some(extract_callable_api_surface(node, bytes));
     let mut stats = BodyStats::default();
     let (tokens, body_hash) = if let Some(b) = body {
         let mut fn_ctx = ctx.clone();
@@ -618,6 +622,9 @@ fn extract_function(
         auth_guard_count: auth_guards,
         error_handler_count: stats.error_handler_count,
         conditions: stats.conditions,
+        arith_ops: stats.arith_ops,
+        selections: stats.selections,
+        api_surface,
     })
 }
 
@@ -647,6 +654,7 @@ fn extract_method(
     };
     let body = node.child_by_field_name("body");
     let signature = extract_signature(node, body, bytes);
+    let api_surface = Some(extract_callable_api_surface(node, bytes));
     let mut stats = BodyStats::default();
     let (tokens, body_hash) = if let Some(b) = body {
         let mut fn_ctx = ctx.clone();
@@ -675,6 +683,9 @@ fn extract_method(
         auth_guard_count: auth_guards,
         error_handler_count: stats.error_handler_count,
         conditions: stats.conditions,
+        arith_ops: stats.arith_ops,
+        selections: stats.selections,
+        api_surface,
     })
 }
 
@@ -747,11 +758,268 @@ fn extract_class(
         auth_guard_count: auth_guards,
         error_handler_count: 0,
         conditions: Vec::new(),
+        arith_ops: Vec::new(),
+        selections: Vec::new(),
+        api_surface: None,
     });
     if let Some(b) = body {
         let mut class_ctx = ctx.clone();
         class_ctx.class_auth_guards = class_ctx.class_auth_guards.saturating_add(auth_guards);
         walk_statements(b, bytes, in_test, false, Some(&name), &mut class_ctx, sem);
+    }
+}
+
+fn type_annotation_info<'a>(node: Node<'a>, bytes: &[u8]) -> (String, Option<Node<'a>>) {
+    if let Some(inner) = first_non_comment_named_child(node) {
+        (expr::comment_free_text(inner, bytes), Some(inner))
+    } else {
+        let raw = expr::comment_free_text(node, bytes);
+        let trimmed = raw.trim();
+        let stripped = trimmed.strip_prefix(':').unwrap_or(trimmed).trim();
+        (stripped.to_string(), None)
+    }
+}
+
+fn unwrap_ts_type_parens<'a>(mut node: Node<'a>) -> Node<'a> {
+    while node.kind() == "parenthesized_type" {
+        let Some(inner) = first_non_comment_named_child(node) else {
+            break;
+        };
+        node = inner;
+    }
+    node
+}
+
+fn compute_rest_hash(mut rest_parts: Vec<String>) -> u64 {
+    rest_parts.retain(|s| !s.is_empty());
+    if rest_parts.is_empty() {
+        return 0;
+    }
+    rest_parts.sort();
+    fnv1a_64_str(&rest_parts.join("\n"))
+}
+
+fn extract_object_type_members(
+    body: Node<'_>,
+    bytes: &[u8],
+    props: &mut Vec<ApiProp>,
+    rest_parts: &mut Vec<String>,
+) {
+    let mut cursor = body.walk();
+    for child in body.named_children(&mut cursor) {
+        if is_comment_kind(child.kind()) {
+            continue;
+        }
+        match child.kind() {
+            "property_signature" => {
+                let Some(name_node) = child.child_by_field_name("name") else {
+                    rest_parts.push(expr::comment_free_text(child, bytes));
+                    continue;
+                };
+                let name = expr::comment_free_text(name_node, bytes);
+                let mut tc = child.walk();
+                let mut optional = false;
+                let mut readonly = false;
+                for tok in child.children(&mut tc) {
+                    if tok.kind() == "?" {
+                        optional = true;
+                    } else if tok != name_node
+                        && (tok.kind() == "readonly"
+                            || (!tok.is_named() && node_text(tok, bytes).trim() == "readonly"))
+                    {
+                        readonly = true;
+                    }
+                }
+                let type_text = child
+                    .child_by_field_name("type")
+                    .map(|t| type_annotation_info(t, bytes).0)
+                    .unwrap_or_default();
+                props.push(ApiProp {
+                    name,
+                    optional,
+                    readonly,
+                    type_text,
+                });
+            }
+            "method_signature" => {
+                let Some(name_node) = child.child_by_field_name("name") else {
+                    rest_parts.push(expr::comment_free_text(child, bytes));
+                    continue;
+                };
+                let name = expr::comment_free_text(name_node, bytes);
+                let mut tc = child.walk();
+                let optional = child.children(&mut tc).any(|tok| tok.kind() == "?");
+                let tp = child
+                    .child_by_field_name("type_parameters")
+                    .map(|n| expr::comment_free_text(n, bytes))
+                    .unwrap_or_default();
+                let params = child
+                    .child_by_field_name("parameters")
+                    .map(|n| expr::comment_free_text(n, bytes))
+                    .unwrap_or_default();
+                let ret = child
+                    .child_by_field_name("return_type")
+                    .map(|t| type_annotation_info(t, bytes).0)
+                    .unwrap_or_default();
+                let type_text = if ret.is_empty() {
+                    format!("{tp}{params}")
+                } else {
+                    format!("{tp}{params}: {ret}")
+                };
+                props.push(ApiProp {
+                    name,
+                    optional,
+                    readonly: false,
+                    type_text,
+                });
+            }
+            _ => {
+                rest_parts.push(expr::comment_free_text(child, bytes));
+            }
+        }
+    }
+}
+
+fn extract_interface_api_surface(node: Node<'_>, bytes: &[u8]) -> ApiSurface {
+    let mut props = Vec::new();
+    let mut rest_parts = Vec::new();
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if matches!(child.kind(), "extends_type_clause" | "type_parameters") {
+            rest_parts.push(expr::comment_free_text(child, bytes));
+        }
+    }
+    if let Some(body) = node.child_by_field_name("body") {
+        extract_object_type_members(body, bytes, &mut props, &mut rest_parts);
+    }
+    ApiSurface::ObjectType {
+        props,
+        rest_hash: compute_rest_hash(rest_parts),
+    }
+}
+
+fn collect_alias_object_type(
+    node: Node<'_>,
+    bytes: &[u8],
+    props: &mut Vec<ApiProp>,
+    rest_parts: &mut Vec<String>,
+    saw_object: &mut bool,
+) {
+    let n = unwrap_ts_type_parens(node);
+    match n.kind() {
+        "object_type" => {
+            *saw_object = true;
+            extract_object_type_members(n, bytes, props, rest_parts);
+        }
+        "intersection_type" => {
+            let mut cursor = n.walk();
+            for child in n.named_children(&mut cursor) {
+                if !is_comment_kind(child.kind()) {
+                    collect_alias_object_type(child, bytes, props, rest_parts, saw_object);
+                }
+            }
+        }
+        _ => {
+            rest_parts.push(expr::comment_free_text(n, bytes));
+        }
+    }
+}
+
+fn extract_type_alias_api_surface(node: Node<'_>, bytes: &[u8]) -> Option<ApiSurface> {
+    let val = node.child_by_field_name("value")?;
+    let mut props = Vec::new();
+    let mut rest_parts = Vec::new();
+    let mut saw_object = false;
+    collect_alias_object_type(val, bytes, &mut props, &mut rest_parts, &mut saw_object);
+    if !saw_object {
+        return None;
+    }
+    if let Some(tp) = node.child_by_field_name("type_parameters") {
+        rest_parts.push(expr::comment_free_text(tp, bytes));
+    }
+    Some(ApiSurface::ObjectType {
+        props,
+        rest_hash: compute_rest_hash(rest_parts),
+    })
+}
+
+fn extract_api_param(param: Node<'_>, bytes: &[u8]) -> ApiParam {
+    let pattern = param.child_by_field_name("pattern");
+    let mut tc = param.walk();
+    let has_rest_child = param
+        .named_children(&mut tc)
+        .any(|c| c.kind() == "rest_pattern");
+    let is_rest = param.kind() == "rest_pattern"
+        || pattern.is_some_and(|p| p.kind() == "rest_pattern")
+        || has_rest_child;
+    let mut dc = param.walk();
+    let has_eq = param.children(&mut dc).any(|c| c.kind() == "=");
+    let has_default = param.child_by_field_name("value").is_some() || has_eq;
+    let optional = param.kind() == "optional_parameter" || is_rest || has_default;
+    let name_node = pattern.or_else(|| {
+        if matches!(param.kind(), "identifier" | "rest_pattern") {
+            Some(param)
+        } else {
+            first_non_comment_named_child(param)
+        }
+    });
+    let name = name_node
+        .map(|n| expr::comment_free_text(n, bytes))
+        .unwrap_or_default();
+    let (type_text, object_props) = if let Some(type_ann) = param.child_by_field_name("type") {
+        let (tt, inner_opt) = type_annotation_info(type_ann, bytes);
+        let obj_props = if let Some(inner) = inner_opt.map(unwrap_ts_type_parens)
+            && inner.kind() == "object_type"
+        {
+            let mut props = Vec::new();
+            let mut rest_parts = Vec::new();
+            extract_object_type_members(inner, bytes, &mut props, &mut rest_parts);
+            if compute_rest_hash(rest_parts) == 0 {
+                props
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        (tt, obj_props)
+    } else {
+        (String::new(), Vec::new())
+    };
+    ApiParam {
+        name,
+        optional,
+        type_text,
+        object_props,
+    }
+}
+
+fn extract_callable_api_surface(fn_node: Node<'_>, bytes: &[u8]) -> ApiSurface {
+    let mut params = Vec::new();
+    if let Some(fp) = fn_node.child_by_field_name("parameters") {
+        let mut cursor = fp.walk();
+        for child in fp.named_children(&mut cursor) {
+            if !is_comment_kind(child.kind()) {
+                params.push(extract_api_param(child, bytes));
+            }
+        }
+    } else if let Some(p) = fn_node.child_by_field_name("parameter") {
+        params.push(extract_api_param(p, bytes));
+    }
+    let return_type = fn_node
+        .child_by_field_name("return_type")
+        .map(|n| type_annotation_info(n, bytes).0)
+        .filter(|s| !s.is_empty());
+    let type_params = fn_node
+        .child_by_field_name("type_parameters")
+        .map(|n| expr::comment_free_text(n, bytes))
+        .filter(|s| !s.is_empty());
+    let is_async = has_ts_async_modifier(fn_node);
+    ApiSurface::Callable {
+        params,
+        return_type,
+        type_params,
+        is_async,
     }
 }
 
@@ -765,10 +1033,16 @@ fn extract_simple_decl(
     let name_node = node.child_by_field_name("name")?;
     let name = node_text(name_node, bytes).to_string();
     let body = node.child_by_field_name("body");
-    let signature = if kind == SymbolKind::TypeAlias {
-        normalize_ws(node_text(node, bytes))
-    } else {
-        extract_signature(node, body, bytes)
+    let (signature, api_surface) = match kind {
+        SymbolKind::Interface => (
+            expr::comment_free_text(node, bytes),
+            Some(extract_interface_api_surface(node, bytes)),
+        ),
+        SymbolKind::TypeAlias => (
+            expr::comment_free_text(node, bytes),
+            extract_type_alias_api_surface(node, bytes),
+        ),
+        _ => (extract_signature(node, body, bytes), None),
     };
     let tokens = body
         .map(|b| collect_normalized_tokens(b, bytes))
@@ -791,6 +1065,9 @@ fn extract_simple_decl(
         auth_guard_count: 0,
         error_handler_count: 0,
         conditions: Vec::new(),
+        arith_ops: Vec::new(),
+        selections: Vec::new(),
+        api_surface,
     })
 }
 
@@ -866,6 +1143,7 @@ fn extract_assigned_function(
     };
     let body = spec.fn_node.child_by_field_name("body");
     let signature = extract_signature(spec.span_node, body, bytes);
+    let api_surface = Some(extract_callable_api_surface(spec.fn_node, bytes));
     let mut stats = BodyStats::default();
     let (tokens, body_hash) = if let Some(b) = body {
         let mut fn_ctx = ctx.clone();
@@ -898,6 +1176,9 @@ fn extract_assigned_function(
         auth_guard_count: auth_guards,
         error_handler_count: stats.error_handler_count,
         conditions: stats.conditions,
+        arith_ops: stats.arith_ops,
+        selections: stats.selections,
+        api_surface,
     })
 }
 
@@ -1216,6 +1497,9 @@ fn handle_call_statement(
             auth_guard_count: 0,
             error_handler_count: stats.error_handler_count,
             conditions: stats.conditions,
+            arith_ops: stats.arith_ops,
+            selections: stats.selections,
+            api_surface: None,
         });
         return;
     }
@@ -1260,6 +1544,13 @@ fn scan_node_for_stats(
 ) {
     // Do not leak nested named declarations' internal stats, though still scan nested functions'
     // primitives inside test callbacks / inline closures.
+    expr::scan_arith_node(node, bytes, &mut stats.arith_ops);
+    expr::scan_selection_node(
+        node,
+        bytes,
+        &mut stats.selections,
+        &mut stats.consumed_selection_spans,
+    );
     match node.kind() {
         "variable_declarator" => {
             record_ts_var(node, bytes, &mut ctx.vars);
@@ -1328,8 +1619,12 @@ fn scan_node_for_stats(
             fn_ctx.in_async = has_ts_async_modifier(node);
             if let Some(b) = node.child_by_field_name("body") {
                 let saved = stats.conditions.len();
+                let saved_arith = stats.arith_ops.len();
+                let saved_sel = stats.selections.len();
                 scan_body_stats(b, bytes, in_test, stats, &mut fn_ctx, sem);
                 stats.conditions.truncate(saved);
+                stats.arith_ops.truncate(saved_arith);
+                stats.selections.truncate(saved_sel);
             }
             return;
         }
@@ -1339,6 +1634,8 @@ fn scan_node_for_stats(
                 fn_ctx.in_async = true;
             }
             let saved = stats.conditions.len();
+            let saved_arith = stats.arith_ops.len();
+            let saved_sel = stats.selections.len();
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
                 if !is_comment_kind(child.kind()) {
@@ -1346,6 +1643,8 @@ fn scan_node_for_stats(
                 }
             }
             stats.conditions.truncate(saved);
+            stats.arith_ops.truncate(saved_arith);
+            stats.selections.truncate(saved_sel);
             return;
         }
         "object" => {

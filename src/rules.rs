@@ -4,12 +4,13 @@ use serde::Serialize;
 
 use crate::classify::FileTier;
 use crate::config::{BoundaryRule, glob_match};
-use crate::delta::{ConditionChangeKind, DeltaKind, FileDelta};
+use crate::delta::{ApiChangeKind, ConditionChangeKind, DeltaKind, FileDelta};
 use crate::ir::{
-    ConditionExpr, ConditionInfo, ConditionKind, IgnoreDirective, LogicalOp, PrimitiveKind,
-    Visibility,
+    ArithOp, ConditionExpr, ConditionInfo, ConditionKind, ExprSlot, IgnoreDirective, LogicalOp,
+    PrimitiveKind, Visibility,
 };
-use crate::lang::cond::{InversionKind, detect_literal_changing_range_inversion};
+use crate::lang::cond::{InversionKind, detect_literal_changing_range_inversion, expr_refs};
+use crate::lang::expr::{has_any_word, has_domain_arith_word};
 use crate::line_diff::LineDiffSummary;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -229,6 +230,18 @@ pub const RULE_CATALOG: &[RuleMeta] = &[
         summary: "Numeric threshold or boundary literal changed in condition",
     },
     RuleMeta {
+        id: "arithmetic-operator-changed",
+        default_severity: Severity::Medium,
+        default_kind: FindingKind::Signal,
+        summary: "Binary arithmetic operator changed in modified production symbol",
+    },
+    RuleMeta {
+        id: "data-selection-changed",
+        default_severity: Severity::Medium,
+        default_kind: FindingKind::Signal,
+        summary: "Collection data-selection or aggregation strategy changed in modified production symbol",
+    },
+    RuleMeta {
         id: "sensitive-surface-touched",
         default_severity: Severity::Medium,
         default_kind: FindingKind::Signal,
@@ -290,6 +303,76 @@ impl Finding {
     pub fn with_context(mut self, ctx: FindingContext) -> Self {
         self.context = Some(ctx);
         self
+    }
+
+    pub fn with_confidence(mut self, confidence: Confidence) -> Self {
+        self.confidence = confidence;
+        self
+    }
+}
+
+const SENSITIVE_COND_WORDS: &[&str] = &[
+    "auth",
+    "authenticated",
+    "authorized",
+    "authorize",
+    "admin",
+    "permission",
+    "permissions",
+    "role",
+    "roles",
+    "token",
+    "verified",
+    "verify",
+    "allowed",
+    "allow",
+    "allowlist",
+    "denylist",
+    "blocklist",
+    "valid",
+    "validate",
+    "csrf",
+    "owner",
+    "secret",
+    "encrypt",
+    "encrypted",
+    "tls",
+    "ssl",
+    "price",
+    "discount",
+    "limit",
+    "quota",
+    "budget",
+    "balance",
+    "payment",
+    "charge",
+    "refund",
+    "enabled",
+    "disabled",
+];
+
+fn is_sensitive_condition(
+    old_expr: &ConditionExpr,
+    new_expr: &ConditionExpr,
+    sym_name: &str,
+) -> bool {
+    has_any_word(sym_name, SENSITIVE_COND_WORDS)
+        || expr_refs(old_expr)
+            .iter()
+            .any(|r| has_any_word(r, SENSITIVE_COND_WORDS))
+        || expr_refs(new_expr)
+            .iter()
+            .any(|r| has_any_word(r, SENSITIVE_COND_WORDS))
+}
+
+fn format_expr_slot(slot: &ExprSlot, sym_name: &str) -> String {
+    match slot {
+        ExprSlot::Return => format!("return expression in `{sym_name}`"),
+        ExprSlot::Assign(Some(lhs)) => format!("assignment to `{lhs}` in `{sym_name}`"),
+        ExprSlot::Assign(None) => format!("assignment in `{sym_name}`"),
+        ExprSlot::Condition => format!("condition expression in `{sym_name}`"),
+        ExprSlot::CallArg => format!("call argument in `{sym_name}`"),
+        ExprSlot::Other => format!("expression in `{sym_name}`"),
     }
 }
 
@@ -694,20 +777,77 @@ pub fn evaluate_file_rules_with_config(
             if sym.visibility == Visibility::Public {
                 match &sym.change {
                     DeltaKind::SignatureChanged { old_sig, new_sig } => {
-                        push_if_allowed(
-                            &mut findings,
-                            make_finding(
-                                "public-api-changed",
+                        let api_emit = match sym.api_change.as_ref() {
+                            Some(ApiChangeKind::Unchanged) => None,
+                            Some(ApiChangeKind::OptionalPropAdded(names)) => Some((
+                                Severity::Info,
+                                FindingKind::Signal,
+                                format!(
+                                    "Public signature extended with optional member(s) ({}) for `{}`",
+                                    names.join(", "),
+                                    sym.qualified_name
+                                ),
+                            )),
+                            Some(ApiChangeKind::RequiredPropAdded(_)) => Some((
                                 Severity::Medium,
                                 FindingKind::Signal,
-                                input.path,
-                                target_line,
-                                end_line,
-                                Some(sym.qualified_name.clone()),
                                 format!("Public signature changed for `{}`", sym.qualified_name),
-                                Some(format!("{old_sig} -> {new_sig}")),
-                            ),
-                        );
+                            )),
+                            Some(ApiChangeKind::RequiredPropRemoved(names)) => Some((
+                                Severity::High,
+                                FindingKind::Alert,
+                                format!(
+                                    "Public signature removed required member(s) ({}) for `{}`",
+                                    names.join(", "),
+                                    sym.qualified_name
+                                ),
+                            )),
+                            Some(ApiChangeKind::ReturnTypeChanged {
+                                breaking: true,
+                                detail,
+                            }) => Some((
+                                Severity::High,
+                                FindingKind::Alert,
+                                format!(
+                                    "Public return type changed ({detail}) for `{}`",
+                                    sym.qualified_name
+                                ),
+                            )),
+                            Some(ApiChangeKind::ReturnTypeChanged {
+                                breaking: false,
+                                detail,
+                            }) => Some((
+                                Severity::Medium,
+                                FindingKind::Signal,
+                                format!(
+                                    "Public return type changed ({detail}) for `{}`",
+                                    sym.qualified_name
+                                ),
+                            )),
+                            Some(ApiChangeKind::OptionalPropRemoved(_))
+                            | Some(ApiChangeKind::Other)
+                            | None => Some((
+                                Severity::Medium,
+                                FindingKind::Signal,
+                                format!("Public signature changed for `{}`", sym.qualified_name),
+                            )),
+                        };
+                        if let Some((severity, kind, msg)) = api_emit {
+                            push_if_allowed(
+                                &mut findings,
+                                make_finding(
+                                    "public-api-changed",
+                                    severity,
+                                    kind,
+                                    input.path,
+                                    target_line,
+                                    end_line,
+                                    Some(sym.qualified_name.clone()),
+                                    msg,
+                                    Some(format!("{old_sig} -> {new_sig}")),
+                                ),
+                            );
+                        }
                     }
                     DeltaKind::Removed => {
                         push_if_allowed(
@@ -844,7 +984,13 @@ pub fn evaluate_file_rules_with_config(
                         ConditionChangeKind::Inverted(inv) => {
                             let is_guard = cc.old.kind == ConditionKind::Guard
                                 && cc.new.kind == ConditionKind::Guard;
-                            let (severity, kind) = if is_guard {
+                            let is_sensitive = is_guard
+                                || is_sensitive_condition(
+                                    &cc.old.expr,
+                                    &cc.new.expr,
+                                    &sym.qualified_name,
+                                );
+                            let (severity, kind) = if is_sensitive {
                                 (Severity::High, FindingKind::Alert)
                             } else {
                                 (Severity::Medium, FindingKind::Signal)
@@ -1055,6 +1201,134 @@ pub fn evaluate_file_rules_with_config(
                             );
                         }
                     }
+                }
+
+                // Rule: arithmetic-operator-changed
+                for ch in &sym.arith_changes {
+                    let domain_sensitive = has_domain_arith_word(&sym.qualified_name)
+                        || has_domain_arith_word(&ch.old.left)
+                        || has_domain_arith_word(&ch.old.right)
+                        || ch
+                            .new
+                            .target_name
+                            .as_deref()
+                            .is_some_and(has_domain_arith_word);
+                    let sign_or_inverse_flip = matches!(
+                        (ch.old.op, ch.new.op),
+                        (ArithOp::Add, ArithOp::Sub)
+                            | (ArithOp::Sub, ArithOp::Add)
+                            | (ArithOp::Mul, ArithOp::Div)
+                            | (ArithOp::Div, ArithOp::Mul)
+                    );
+                    let confidence = if domain_sensitive
+                        || (ch.new.slot == ExprSlot::Return && sign_or_inverse_flip)
+                    {
+                        Confidence::High
+                    } else {
+                        Confidence::Medium
+                    };
+                    let (msg, rationale) = if ch.operand_swapped && ch.old.op == ch.new.op {
+                        (
+                            format!(
+                                "Non-commutative arithmetic operands swapped (`{}`) in `{}`",
+                                ch.old.op.as_str(),
+                                sym.qualified_name
+                            ),
+                            format!(
+                                "Operands of non-commutative operator `{}` were reversed (`{}` -> `{}`).",
+                                ch.old.op.as_str(),
+                                ch.old.raw,
+                                ch.new.raw
+                            ),
+                        )
+                    } else {
+                        (
+                            format!(
+                                "Arithmetic operator changed (`{}` -> `{}`) in `{}`",
+                                ch.old.op.as_str(),
+                                ch.new.op.as_str(),
+                                sym.qualified_name
+                            ),
+                            format!(
+                                "Arithmetic operator changed from `{}` to `{}` on matching operands in `{}`.",
+                                ch.old.op.as_str(),
+                                ch.new.op.as_str(),
+                                sym.qualified_name
+                            ),
+                        )
+                    };
+                    let context = FindingContext {
+                        before_snippet: Some(ch.old.stmt_raw.clone()),
+                        after_snippet: Some(ch.new.stmt_raw.clone()),
+                        old_line: Some(ch.old.line),
+                        new_line: Some(ch.new.line),
+                        guard_context: Some(format_expr_slot(&ch.new.slot, &sym.qualified_name)),
+                        rationale,
+                        suggested_check: format!(
+                            "Test `{}` with concrete non-zero inputs and verify `{}` matches intended calculation.",
+                            sym.qualified_name, ch.new.raw
+                        ),
+                    };
+                    push_if_allowed(
+                        &mut findings,
+                        make_finding(
+                            "arithmetic-operator-changed",
+                            Severity::Medium,
+                            FindingKind::Signal,
+                            input.path,
+                            Some(ch.new.line),
+                            Some(ch.new.end_line),
+                            Some(sym.qualified_name.clone()),
+                            msg,
+                            Some(format!("{} -> {}", ch.old.raw, ch.new.raw)),
+                        )
+                        .with_confidence(confidence)
+                        .with_context(context),
+                    );
+                }
+
+                // Rule: data-selection-changed
+                for ch in &sym.selection_changes {
+                    let msg = format!(
+                        "Collection selection on `{}` changed ({} -> {}) in `{}`",
+                        ch.new.collection,
+                        ch.old.kind.label(),
+                        ch.new.kind.label(),
+                        sym.qualified_name
+                    );
+                    let context = FindingContext {
+                        before_snippet: Some(ch.old.stmt_raw.clone()),
+                        after_snippet: Some(ch.new.stmt_raw.clone()),
+                        old_line: Some(ch.old.line),
+                        new_line: Some(ch.new.line),
+                        guard_context: Some(format_expr_slot(&ch.new.slot, &sym.qualified_name)),
+                        rationale: format!(
+                            "Selection/aggregation on `{}` changed from {} to {}. Verify intent on representative multi-element inputs.",
+                            ch.new.collection,
+                            ch.old.kind.label(),
+                            ch.new.kind.label()
+                        ),
+                        suggested_check: format!(
+                            "Test `{}` with representative multi-element `{}` inputs (including unsorted and empty cases).",
+                            sym.qualified_name, ch.new.collection
+                        ),
+                    };
+                    push_if_allowed(
+                        &mut findings,
+                        make_finding(
+                            "data-selection-changed",
+                            Severity::Medium,
+                            FindingKind::Signal,
+                            input.path,
+                            Some(ch.new.line),
+                            Some(ch.new.end_line),
+                            Some(sym.qualified_name.clone()),
+                            msg,
+                            Some(format!("{} -> {}", ch.old.raw, ch.new.raw)),
+                        )
+                        .with_confidence(Confidence::Medium)
+                        .with_context(context),
+                    );
                 }
 
                 // Rule: auth-guard-removed
@@ -1554,7 +1828,9 @@ pub fn default_confidence(rule_id: &str, severity: Severity, kind: FindingKind) 
         | "error-handling-weakened"
         | "auth-guard-removed"
         | "test-assertion-weakened"
-        | "condition-replaced" => Confidence::Medium,
+        | "condition-replaced"
+        | "arithmetic-operator-changed"
+        | "data-selection-changed" => Confidence::Medium,
         "threshold-changed" => {
             if severity == Severity::Info {
                 Confidence::Low
@@ -2427,7 +2703,7 @@ mod tests {
 
     #[test]
     fn rule_catalog_invariants() {
-        assert_eq!(RULE_CATALOG.len(), 29);
+        assert_eq!(RULE_CATALOG.len(), 31);
 
         let mut seen = HashSet::new();
         let mut high = 0usize;
@@ -2466,6 +2742,6 @@ mod tests {
         }
 
         assert_eq!(rule_meta("nonexistent-rule"), None);
-        assert_eq!((high, medium, info), (17, 10, 2));
+        assert_eq!((high, medium, info), (17, 12, 2));
     }
 }

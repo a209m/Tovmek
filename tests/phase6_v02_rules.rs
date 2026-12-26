@@ -3003,7 +3003,7 @@ fn sarif_format_schema_levels_redaction_paths_empty_and_exit_codes() {
             .as_array()
             .unwrap()
             .len(),
-        29
+        31
     );
     assert_eq!(empty_val["runs"][0]["results"].as_array().unwrap().len(), 0);
 

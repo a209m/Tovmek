@@ -3,8 +3,8 @@ use std::collections::{HashMap, HashSet};
 use serde::Serialize;
 
 use crate::ir::{
-    ConditionInfo, ConditionKind, ErrorSpan, FileSemantics, IgnoreDirective, Import, PrimitiveKind,
-    RiskPrimitive, Span, Symbol, SymbolKind, Visibility,
+    ApiProp, ApiSurface, ConditionInfo, ConditionKind, ErrorSpan, FileSemantics, IgnoreDirective,
+    Import, PrimitiveKind, RiskPrimitive, Span, Symbol, SymbolKind, Visibility,
 };
 use crate::lang::cond::{
     InversionKind, ReplacementDelta, ThresholdDelta, are_logically_equivalent,
@@ -12,12 +12,24 @@ use crate::lang::cond::{
     detect_threshold_change, expr_refs, is_int_boundary_equivalent, is_strictness_equivalent,
     is_true_logical_complement, same_skeleton,
 };
+use crate::lang::expr::{ArithChange, SelectionChange, diff_arith_ops, diff_selections};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConditionChangeKind {
     Inverted(InversionKind),
     ThresholdChanged(ThresholdDelta),
     Replaced(ReplacementDelta),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApiChangeKind {
+    Unchanged,
+    OptionalPropAdded(Vec<String>),
+    RequiredPropAdded(Vec<String>),
+    RequiredPropRemoved(Vec<String>),
+    OptionalPropRemoved(Vec<String>),
+    ReturnTypeChanged { breaking: bool, detail: String },
+    Other,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,6 +94,12 @@ pub struct SymbolDelta {
     pub removed_guards: Vec<ConditionInfo>,
     #[serde(skip)]
     pub condition_changes: Vec<ConditionChange>,
+    #[serde(skip)]
+    pub arith_changes: Vec<ArithChange>,
+    #[serde(skip)]
+    pub selection_changes: Vec<SelectionChange>,
+    #[serde(skip)]
+    pub api_change: Option<ApiChangeKind>,
     pub overlaps_error: bool,
 }
 
@@ -481,10 +499,30 @@ fn stage_a_file<'a>(
     for (oi, ni) in matched_pairs {
         let os = &old_syms[oi];
         let ns = &new_syms[ni];
-        let sig_changed =
-            os.sig_hash != ns.sig_hash && !signatures_token_equal(&os.signature, &ns.signature);
-        let change = if !sig_changed
-            && os.body_hash == ns.body_hash
+        let is_type_decl = matches!(ns.kind, SymbolKind::Interface | SymbolKind::TypeAlias);
+        let raw_api_change = match (&os.api_surface, &ns.api_surface) {
+            (Some(o), Some(n)) => Some(classify_api_surface_change(o, n)),
+            _ => None,
+        };
+        let api_change = raw_api_change.map(|raw| {
+            if !is_type_decl
+                && os.sig_hash != ns.sig_hash
+                && has_outer_callable_change(&os.signature, &ns.signature)
+            {
+                combine_api_changes(raw, ApiChangeKind::Other)
+            } else {
+                raw
+            }
+        });
+        let sig_changed = match &api_change {
+            Some(ApiChangeKind::Unchanged) => false,
+            Some(_) if is_type_decl => true,
+            _ => {
+                os.sig_hash != ns.sig_hash && !signatures_token_equal(&os.signature, &ns.signature)
+            }
+        };
+        let change = if (matches!(&api_change, Some(ApiChangeKind::Unchanged)) && is_type_decl
+            || (!sig_changed && os.body_hash == ns.body_hash))
             && os.auth_guard_count == ns.auth_guard_count
         {
             DeltaKind::FormattingOnly
@@ -496,10 +534,11 @@ fn stage_a_file<'a>(
         } else {
             DeltaKind::BodyChanged
         };
-        let (removed_guards, condition_changes) = if matches!(
+        let is_body_mod = matches!(
             change,
             DeltaKind::BodyChanged | DeltaKind::SignatureChanged { .. }
-        ) {
+        );
+        let (removed_guards, condition_changes) = if is_body_mod {
             diff_conditions(
                 &os.conditions,
                 &ns.conditions,
@@ -507,6 +546,14 @@ fn stage_a_file<'a>(
                 &ns.signature,
                 &os.normalized_tokens,
                 &ns.normalized_tokens,
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let (arith_changes, selection_changes) = if is_body_mod {
+            (
+                diff_arith_ops(&os.arith_ops, &ns.arith_ops),
+                diff_selections(&os.selections, &ns.selections),
             )
         } else {
             (Vec::new(), Vec::new())
@@ -547,6 +594,9 @@ fn stage_a_file<'a>(
                 - i64::from(os.error_handler_count),
             removed_guards,
             condition_changes,
+            arith_changes,
+            selection_changes,
+            api_change,
             overlaps_error,
         });
     }
@@ -585,6 +635,9 @@ fn stage_a_file<'a>(
             error_handler_delta: -i64::from(os.error_handler_count),
             removed_guards: Vec::new(),
             condition_changes: Vec::new(),
+            arith_changes: Vec::new(),
+            selection_changes: Vec::new(),
+            api_change: None,
             overlaps_error,
         });
         removed_refs.push((idx, os));
@@ -623,6 +676,9 @@ fn stage_a_file<'a>(
             error_handler_delta: i64::from(ns.error_handler_count),
             removed_guards: Vec::new(),
             condition_changes: Vec::new(),
+            arith_changes: Vec::new(),
+            selection_changes: Vec::new(),
+            api_change: None,
             overlaps_error,
         });
         added_refs.push((idx, ns));
@@ -1101,4 +1157,651 @@ fn sig_tokens(s: &str) -> Vec<&str> {
         out.push(tok);
     }
     out
+}
+
+fn api_change_rank(kind: &ApiChangeKind) -> u8 {
+    match kind {
+        ApiChangeKind::Unchanged => 0,
+        ApiChangeKind::OptionalPropAdded(_) => 1,
+        ApiChangeKind::RequiredPropAdded(_)
+        | ApiChangeKind::OptionalPropRemoved(_)
+        | ApiChangeKind::ReturnTypeChanged {
+            breaking: false, ..
+        }
+        | ApiChangeKind::Other => 2,
+        ApiChangeKind::RequiredPropRemoved(_)
+        | ApiChangeKind::ReturnTypeChanged { breaking: true, .. } => 3,
+    }
+}
+
+fn merge_sorted_names(mut a: Vec<String>, b: Vec<String>) -> Vec<String> {
+    a.extend(b);
+    a.sort();
+    a.dedup();
+    a
+}
+
+fn combine_api_changes(a: ApiChangeKind, b: ApiChangeKind) -> ApiChangeKind {
+    match (a, b) {
+        (ApiChangeKind::Unchanged, x) | (x, ApiChangeKind::Unchanged) => x,
+        (ApiChangeKind::OptionalPropAdded(x), ApiChangeKind::OptionalPropAdded(y)) => {
+            ApiChangeKind::OptionalPropAdded(merge_sorted_names(x, y))
+        }
+        (ApiChangeKind::RequiredPropAdded(x), ApiChangeKind::RequiredPropAdded(y)) => {
+            ApiChangeKind::RequiredPropAdded(merge_sorted_names(x, y))
+        }
+        (ApiChangeKind::RequiredPropRemoved(x), ApiChangeKind::RequiredPropRemoved(y)) => {
+            ApiChangeKind::RequiredPropRemoved(merge_sorted_names(x, y))
+        }
+        (ApiChangeKind::OptionalPropRemoved(x), ApiChangeKind::OptionalPropRemoved(y)) => {
+            ApiChangeKind::OptionalPropRemoved(merge_sorted_names(x, y))
+        }
+        (left, right) => {
+            if api_change_rank(&right) > api_change_rank(&left) {
+                right
+            } else {
+                left
+            }
+        }
+    }
+}
+
+fn normalize_type_spacing(raw: &str) -> String {
+    let mut collapsed = String::with_capacity(raw.len());
+    for part in raw.split_whitespace() {
+        if !collapsed.is_empty() {
+            collapsed.push(' ');
+        }
+        collapsed.push_str(part);
+    }
+    let trimmed = collapsed.trim().trim_end_matches([',', ';']).trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    let mut out = String::with_capacity(trimmed.len());
+    let mut quote: Option<char> = None;
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if let Some(q) = quote {
+            out.push(ch);
+            if ch == '\\' && i + 1 < chars.len() {
+                i += 1;
+                out.push(chars[i]);
+            } else if ch == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(ch, '\'' | '"' | '`') {
+            quote = Some(ch);
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '=' && chars.get(i + 1) == Some(&'>') {
+            if !out.is_empty() && !out.ends_with(' ') {
+                out.push(' ');
+            }
+            out.push_str("=>");
+            i += 2;
+            if let Some(&next) = chars.get(i)
+                && next != ' '
+            {
+                out.push(' ');
+            }
+            continue;
+        }
+        if ch == ' ' {
+            if let Some(&next) = chars.get(i + 1)
+                && matches!(next, ',' | ';' | ':' | '?' | '>' | ')' | '}' | ']')
+            {
+                i += 1;
+                continue;
+            }
+            if out.ends_with(['<', '(', '{', '[']) {
+                i += 1;
+                continue;
+            }
+            if !out.ends_with(' ') {
+                out.push(' ');
+            }
+            i += 1;
+            continue;
+        }
+        out.push(ch);
+        if matches!(ch, ',' | ';' | ':')
+            && let Some(&next) = chars.get(i + 1)
+            && !matches!(next, ' ' | ')' | '}' | ']' | '>')
+        {
+            out.push(' ');
+        }
+        i += 1;
+    }
+    out.trim().trim_end_matches([',', ';']).trim().to_string()
+}
+
+fn step_brackets(
+    ch: char,
+    prev: Option<char>,
+    paren: &mut i32,
+    bracket: &mut i32,
+    brace: &mut i32,
+    angle: &mut i32,
+) {
+    match ch {
+        '(' => *paren += 1,
+        ')' => *paren = (*paren - 1).max(0),
+        '[' => *bracket += 1,
+        ']' => *bracket = (*bracket - 1).max(0),
+        '{' => *brace += 1,
+        '}' => *brace = (*brace - 1).max(0),
+        '<' => *angle += 1,
+        '>' if prev != Some('=') => *angle = (*angle - 1).max(0),
+        _ => {}
+    }
+}
+
+fn strip_sig_block_comments(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let chars: Vec<char> = s.chars().collect();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if quote.is_some() {
+            step_quote(ch, &mut quote, &mut escaped);
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '/' && chars.get(i + 1) == Some(&'*') {
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            i = (i + 2).min(chars.len());
+            out.push(' ');
+            continue;
+        }
+        step_quote(ch, &mut quote, &mut escaped);
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+fn outer_callable_prefix(sig: &str) -> &str {
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut brace = 0i32;
+    let mut angle = 0i32;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut prev: Option<char> = None;
+    let mut first_open_paren: Option<usize> = None;
+    let mut iter = sig.char_indices().peekable();
+    while let Some((idx, ch)) = iter.next() {
+        if step_quote(ch, &mut quote, &mut escaped) {
+            prev = Some(ch);
+            continue;
+        }
+        if paren == 0 && bracket == 0 && brace == 0 && angle == 0 {
+            if ch == '=' {
+                if iter.peek().is_none_or(|&(_, next)| next != '>') {
+                    return &sig[..idx];
+                }
+                if first_open_paren.is_none() {
+                    return sig[..idx]
+                        .trim_end()
+                        .trim_end_matches(|c: char| c.is_alphanumeric() || c == '_' || c == '$');
+                }
+            }
+            if ch == '(' && first_open_paren.is_none() {
+                first_open_paren = Some(idx);
+            }
+        }
+        step_brackets(ch, prev, &mut paren, &mut bracket, &mut brace, &mut angle);
+        prev = Some(ch);
+    }
+    first_open_paren.map_or(sig, |idx| &sig[..idx])
+}
+
+fn has_outer_callable_change(old_sig: &str, new_sig: &str) -> bool {
+    let old_clean = strip_sig_block_comments(old_sig);
+    let new_clean = strip_sig_block_comments(new_sig);
+    let old_toks: Vec<&str> = sig_tokens(outer_callable_prefix(&old_clean))
+        .into_iter()
+        .filter(|&t| t != "async")
+        .collect();
+    let new_toks: Vec<&str> = sig_tokens(outer_callable_prefix(&new_clean))
+        .into_iter()
+        .filter(|&t| t != "async")
+        .collect();
+    old_toks != new_toks
+}
+
+fn step_quote(ch: char, quote: &mut Option<char>, escaped: &mut bool) -> bool {
+    if let Some(q) = *quote {
+        if *escaped {
+            *escaped = false;
+        } else if ch == '\\' {
+            *escaped = true;
+        } else if ch == q {
+            *quote = None;
+        }
+        return true;
+    }
+    if matches!(ch, '\'' | '"' | '`') {
+        *quote = Some(ch);
+        return true;
+    }
+    false
+}
+
+fn strip_balanced_outer_parens(mut s: &str) -> &str {
+    loop {
+        let t = s.trim();
+        if !(t.starts_with('(') && t.ends_with(')') && t.len() >= 2) {
+            return t;
+        }
+        let mut paren = 0i32;
+        let mut bracket = 0i32;
+        let mut brace = 0i32;
+        let mut angle = 0i32;
+        let mut quote: Option<char> = None;
+        let mut escaped = false;
+        let mut prev: Option<char> = None;
+        let mut wraps_all = true;
+        let last_idx = t.len() - 1;
+        for (idx, ch) in t.char_indices() {
+            if step_quote(ch, &mut quote, &mut escaped) {
+                prev = Some(ch);
+                continue;
+            }
+            step_brackets(ch, prev, &mut paren, &mut bracket, &mut brace, &mut angle);
+            if paren == 0 && bracket == 0 && brace == 0 && angle == 0 && idx < last_idx {
+                wraps_all = false;
+                break;
+            }
+            prev = Some(ch);
+        }
+        if wraps_all && paren == 0 && bracket == 0 && brace == 0 && angle == 0 {
+            s = &t[1..last_idx];
+        } else {
+            return t;
+        }
+    }
+}
+
+fn split_top_level_union(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut brace = 0i32;
+    let mut angle = 0i32;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut prev: Option<char> = None;
+    let mut start = 0usize;
+    for (idx, ch) in s.char_indices() {
+        if step_quote(ch, &mut quote, &mut escaped) {
+            prev = Some(ch);
+            continue;
+        }
+        if ch == '|' && paren == 0 && bracket == 0 && brace == 0 && angle == 0 {
+            let seg = s[start..idx].trim();
+            if !seg.is_empty() {
+                parts.push(seg);
+            }
+            start = idx + 1;
+            prev = Some(ch);
+            continue;
+        }
+        step_brackets(ch, prev, &mut paren, &mut bracket, &mut brace, &mut angle);
+        prev = Some(ch);
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+fn has_top_level_arrow_or_intersection(s: &str) -> bool {
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut brace = 0i32;
+    let mut angle = 0i32;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut prev: Option<char> = None;
+    for ch in s.chars() {
+        if step_quote(ch, &mut quote, &mut escaped) {
+            prev = Some(ch);
+            continue;
+        }
+        if paren == 0
+            && bracket == 0
+            && brace == 0
+            && angle == 0
+            && (ch == '&' || (ch == '>' && prev == Some('=')))
+        {
+            return true;
+        }
+        step_brackets(ch, prev, &mut paren, &mut bracket, &mut brace, &mut angle);
+        prev = Some(ch);
+    }
+    false
+}
+
+fn strip_generic_wrapper<'a>(s: &'a str, name: &str) -> Option<&'a str> {
+    let rest = s.strip_prefix(name)?.strip_prefix('<')?;
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut brace = 0i32;
+    let mut angle = 1i32;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut prev: Option<char> = None;
+    for (idx, ch) in rest.char_indices() {
+        if step_quote(ch, &mut quote, &mut escaped) {
+            prev = Some(ch);
+            continue;
+        }
+        step_brackets(ch, prev, &mut paren, &mut bracket, &mut brace, &mut angle);
+        if angle == 0 {
+            return if idx + ch.len_utf8() == rest.len() {
+                Some(rest[..idx].trim())
+            } else {
+                None
+            };
+        }
+        prev = Some(ch);
+    }
+    None
+}
+
+fn canonical_type_text(raw: &str) -> String {
+    let norm = normalize_type_spacing(raw);
+    let inner = strip_balanced_outer_parens(&norm);
+    if inner.is_empty() {
+        return String::new();
+    }
+    let union_arms = split_top_level_union(inner);
+    if union_arms.len() > 1 {
+        let mut canon: Vec<String> = union_arms
+            .into_iter()
+            .map(canonical_type_text)
+            .filter(|s| !s.is_empty())
+            .collect();
+        canon.sort();
+        canon.dedup();
+        return canon.join(" | ");
+    }
+    let single = union_arms.first().copied().unwrap_or(inner);
+    if let Some(rest) = single.strip_prefix("readonly ")
+        && let Some(elem) = rest.strip_suffix("[]")
+        && !has_top_level_arrow_or_intersection(elem)
+    {
+        return format!("ReadonlyArray<{}>", canonical_type_text(elem));
+    }
+    if let Some(elem) = single.strip_suffix("[]")
+        && !elem.trim().is_empty()
+        && !has_top_level_arrow_or_intersection(elem)
+    {
+        return format!("Array<{}>", canonical_type_text(elem));
+    }
+    for wrapper in ["Promise", "Array", "ReadonlyArray"] {
+        if let Some(arg) = strip_generic_wrapper(single, wrapper) {
+            return format!("{wrapper}<{}>", canonical_type_text(arg));
+        }
+    }
+    single.to_string()
+}
+
+struct ObjectPropDiff {
+    removed_required: Vec<String>,
+    removed_optional: Vec<String>,
+    added_required: Vec<String>,
+    added_optional: Vec<String>,
+    tightened_to_required: Vec<String>,
+    loosened_to_optional: Vec<String>,
+    type_or_readonly_changed: Vec<String>,
+}
+
+fn diff_object_props(old_props: &[ApiProp], new_props: &[ApiProp]) -> ObjectPropDiff {
+    let old_map: HashMap<&str, &ApiProp> = old_props.iter().map(|p| (p.name.as_str(), p)).collect();
+    let new_map: HashMap<&str, &ApiProp> = new_props.iter().map(|p| (p.name.as_str(), p)).collect();
+
+    let mut diff = ObjectPropDiff {
+        removed_required: Vec::new(),
+        removed_optional: Vec::new(),
+        added_required: Vec::new(),
+        added_optional: Vec::new(),
+        tightened_to_required: Vec::new(),
+        loosened_to_optional: Vec::new(),
+        type_or_readonly_changed: Vec::new(),
+    };
+
+    for (&name, &op) in &old_map {
+        match new_map.get(name) {
+            None => {
+                if op.optional {
+                    diff.removed_optional.push(name.to_string());
+                } else {
+                    diff.removed_required.push(name.to_string());
+                }
+            }
+            Some(&np) => {
+                let type_same =
+                    canonical_type_text(&op.type_text) == canonical_type_text(&np.type_text);
+                if op.readonly != np.readonly || !type_same {
+                    diff.type_or_readonly_changed.push(name.to_string());
+                }
+                if op.optional && !np.optional {
+                    diff.tightened_to_required.push(name.to_string());
+                } else if !op.optional && np.optional {
+                    diff.loosened_to_optional.push(name.to_string());
+                }
+            }
+        }
+    }
+    for (&name, &np) in &new_map {
+        if !old_map.contains_key(name) {
+            if np.optional {
+                diff.added_optional.push(name.to_string());
+            } else {
+                diff.added_required.push(name.to_string());
+            }
+        }
+    }
+
+    diff.removed_required.sort();
+    diff.removed_optional.sort();
+    diff.added_required.sort();
+    diff.added_optional.sort();
+    diff.tightened_to_required.sort();
+    diff.loosened_to_optional.sort();
+    diff.type_or_readonly_changed.sort();
+    diff
+}
+
+fn classify_return_change(
+    old_ret: &Option<String>,
+    new_ret: &Option<String>,
+    old_async: bool,
+    new_async: bool,
+) -> ApiChangeKind {
+    let old_canon = old_ret.as_deref().map(canonical_type_text);
+    let new_canon = new_ret.as_deref().map(canonical_type_text);
+    let both_promise = matches!(
+        (&old_canon, &new_canon),
+        (Some(co), Some(cn))
+            if strip_generic_wrapper(co, "Promise").is_some()
+                && strip_generic_wrapper(cn, "Promise").is_some()
+    );
+    if old_async != new_async && !both_promise {
+        let detail = if new_async {
+            "sync -> async".to_string()
+        } else {
+            "async -> sync".to_string()
+        };
+        return ApiChangeKind::ReturnTypeChanged {
+            breaking: true,
+            detail,
+        };
+    }
+    match (old_canon, new_canon) {
+        (None, None) => ApiChangeKind::Unchanged,
+        (None, Some(cn)) => ApiChangeKind::ReturnTypeChanged {
+            breaking: false,
+            detail: format!("untyped -> {cn}"),
+        },
+        (Some(co), None) => ApiChangeKind::ReturnTypeChanged {
+            breaking: false,
+            detail: format!("{co} -> untyped"),
+        },
+        (Some(co), Some(cn)) => {
+            if co == cn {
+                return ApiChangeKind::Unchanged;
+            }
+            let old_arms: HashSet<&str> = split_top_level_union(&co).into_iter().collect();
+            let new_arms: HashSet<&str> = split_top_level_union(&cn).into_iter().collect();
+            let removed_only_nullish = !new_arms.is_empty()
+                && new_arms.len() < old_arms.len()
+                && new_arms.is_subset(&old_arms)
+                && old_arms
+                    .difference(&new_arms)
+                    .all(|m| matches!(*m, "null" | "undefined"));
+            let non_breaking = removed_only_nullish || (co == "void" && cn != "void");
+            ApiChangeKind::ReturnTypeChanged {
+                breaking: !non_breaking,
+                detail: format!("{co} -> {cn}"),
+            }
+        }
+    }
+}
+
+pub fn classify_api_surface_change(old: &ApiSurface, new: &ApiSurface) -> ApiChangeKind {
+    match (old, new) {
+        (
+            ApiSurface::ObjectType {
+                props: old_props,
+                rest_hash: old_rest,
+            },
+            ApiSurface::ObjectType {
+                props: new_props,
+                rest_hash: new_rest,
+            },
+        ) => {
+            let d = diff_object_props(old_props, new_props);
+            if !d.removed_required.is_empty() {
+                ApiChangeKind::RequiredPropRemoved(d.removed_required)
+            } else if !d.added_required.is_empty() || !d.tightened_to_required.is_empty() {
+                ApiChangeKind::RequiredPropAdded(merge_sorted_names(
+                    d.added_required,
+                    d.tightened_to_required,
+                ))
+            } else if !d.type_or_readonly_changed.is_empty()
+                || !d.loosened_to_optional.is_empty()
+                || old_rest != new_rest
+            {
+                ApiChangeKind::Other
+            } else if !d.removed_optional.is_empty() {
+                ApiChangeKind::OptionalPropRemoved(d.removed_optional)
+            } else if !d.added_optional.is_empty() {
+                ApiChangeKind::OptionalPropAdded(d.added_optional)
+            } else {
+                ApiChangeKind::Unchanged
+            }
+        }
+        (
+            ApiSurface::Callable {
+                params: old_params,
+                return_type: old_ret,
+                type_params: old_tp,
+                is_async: old_async,
+            },
+            ApiSurface::Callable {
+                params: new_params,
+                return_type: new_ret,
+                type_params: new_tp,
+                is_async: new_async,
+            },
+        ) => {
+            let mut combined = classify_return_change(old_ret, new_ret, *old_async, *new_async);
+            if old_tp != new_tp {
+                combined = combine_api_changes(combined, ApiChangeKind::Other);
+            }
+
+            let common = old_params.len().min(new_params.len());
+            for (op, np) in old_params[..common].iter().zip(&new_params[..common]) {
+                let p_change = if !op.object_props.is_empty()
+                    && !np.object_props.is_empty()
+                    && op.optional == np.optional
+                {
+                    let d = diff_object_props(&op.object_props, &np.object_props);
+                    if !d.removed_required.is_empty() {
+                        ApiChangeKind::RequiredPropRemoved(d.removed_required)
+                    } else if !d.added_required.is_empty() || !d.tightened_to_required.is_empty() {
+                        ApiChangeKind::RequiredPropAdded(merge_sorted_names(
+                            d.added_required,
+                            d.tightened_to_required,
+                        ))
+                    } else if !d.type_or_readonly_changed.is_empty() {
+                        ApiChangeKind::Other
+                    } else if !d.removed_optional.is_empty() {
+                        ApiChangeKind::OptionalPropRemoved(d.removed_optional)
+                    } else if !d.added_optional.is_empty() || !d.loosened_to_optional.is_empty() {
+                        ApiChangeKind::OptionalPropAdded(merge_sorted_names(
+                            d.added_optional,
+                            d.loosened_to_optional,
+                        ))
+                    } else {
+                        ApiChangeKind::Unchanged
+                    }
+                } else {
+                    let type_same =
+                        canonical_type_text(&op.type_text) == canonical_type_text(&np.type_text);
+                    if op.optional && !np.optional {
+                        ApiChangeKind::RequiredPropAdded(vec![np.name.clone()])
+                    } else if !op.optional && np.optional {
+                        if type_same {
+                            ApiChangeKind::OptionalPropAdded(vec![np.name.clone()])
+                        } else {
+                            ApiChangeKind::Other
+                        }
+                    } else if !type_same {
+                        ApiChangeKind::Other
+                    } else {
+                        ApiChangeKind::Unchanged
+                    }
+                };
+                combined = combine_api_changes(combined, p_change);
+            }
+
+            if new_params.len() > old_params.len() {
+                let extra = &new_params[old_params.len()..];
+                let req_names: Vec<String> = extra
+                    .iter()
+                    .filter(|p| !p.optional)
+                    .map(|p| p.name.clone())
+                    .collect();
+                if !req_names.is_empty() {
+                    combined =
+                        combine_api_changes(combined, ApiChangeKind::RequiredPropAdded(req_names));
+                } else {
+                    let opt_names: Vec<String> = extra.iter().map(|p| p.name.clone()).collect();
+                    combined =
+                        combine_api_changes(combined, ApiChangeKind::OptionalPropAdded(opt_names));
+                }
+            } else if new_params.len() < old_params.len() {
+                combined = combine_api_changes(combined, ApiChangeKind::Other);
+            }
+
+            combined
+        }
+        _ => ApiChangeKind::Other,
+    }
 }
