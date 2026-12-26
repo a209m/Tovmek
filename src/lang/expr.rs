@@ -199,10 +199,14 @@ fn collect_comment_ranges(node: Node<'_>, out: &mut Vec<(usize, usize)>) {
 }
 
 pub(crate) fn comment_free_text(node: Node<'_>, bytes: &[u8]) -> String {
+    let raw = node_text(node, bytes);
+    if !raw.contains("//") && !raw.contains("/*") && !raw.contains('#') {
+        return normalize_ws(raw);
+    }
     let mut ranges = Vec::new();
     collect_comment_ranges(node, &mut ranges);
     if ranges.is_empty() {
-        return normalize_ws(node_text(node, bytes));
+        return normalize_ws(raw);
     }
     ranges.sort_by_key(|&(s, e)| (s, e));
     let start = node.start_byte();
@@ -231,9 +235,9 @@ fn norm_expr_text(node: Node<'_>, bytes: &[u8]) -> String {
     strip_outer_parens(&raw).to_string()
 }
 
-fn truncate_chars(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
+fn truncate_chars_owned(s: String, max: usize) -> String {
+    if s.len() <= max || s.chars().count() <= max {
+        s
     } else {
         let mut out: String = s.chars().take(max.saturating_sub(3)).collect();
         out.push_str("...");
@@ -657,17 +661,23 @@ fn extract_slot_and_stmt(
             ExprSlot::Other
         }
     });
-    let stmt_raw = truncate_chars(&comment_free_text(stmt_node, bytes), MAX_STMT_CHARS);
+    let stmt_raw = truncate_chars_owned(comment_free_text(stmt_node, bytes), MAX_STMT_CHARS);
     (final_slot, target_name, stmt_raw)
 }
 
 pub fn scan_arith_node(node: Node<'_>, bytes: &[u8], out: &mut Vec<ArithOpInfo>) {
     match node.kind() {
         "binary_expression" | "binary_operator" => {
-            let Some((left, op_str, right)) = binary_parts(node, bytes) else {
+            let Some(op_n) = node.child_by_field_name("operator") else {
                 return;
             };
-            let Some(op) = parse_arith_op(op_str) else {
+            let Some(op) = parse_arith_op(node_text(op_n, bytes).trim()) else {
+                return;
+            };
+            let (Some(left), Some(right)) = (
+                node.child_by_field_name("left"),
+                node.child_by_field_name("right"),
+            ) else {
                 return;
             };
             if is_string_like_expr(left, bytes) || is_string_like_expr(right, bytes) {
@@ -1050,65 +1060,95 @@ pub fn scan_selection_node(
     out: &mut Vec<SelectionInfo>,
     consumed: &mut HashSet<(usize, usize)>,
 ) {
-    if consumed.contains(&(node.start_byte(), node.end_byte())) {
+    let kind = node.kind();
+    if !matches!(
+        kind,
+        "binary_expression"
+            | "binary_operator"
+            | "subscript_expression"
+            | "subscript"
+            | "index_expression"
+            | "call_expression"
+            | "call"
+    ) {
+        return;
+    }
+    if !consumed.is_empty() && consumed.contains(&(node.start_byte(), node.end_byte())) {
         return;
     }
 
-    // Compound average: C.reduce(...)/C.length, sum(C)/len(C), C.iter()...sum()/C.len()
-    if let Some((left, "/", right)) = binary_parts(node, bytes)
-        && let (Some(lcol), Some(rcol)) = (
-            extract_sum_or_reduce_collection(left, bytes),
-            extract_len_collection(right, bytes),
-        )
-        && lcol == rcol
-    {
-        mark_consumed(unwrap_rust_expr(left), consumed);
-        emit_selection(node, bytes, lcol, SelectionKind::Average, out);
-        return;
-    }
+    match kind {
+        "binary_expression" | "binary_operator" => {
+            // Compound average: C.reduce(...)/C.length, sum(C)/len(C), C.iter()...sum()/C.len()
+            let Some(op_n) = node.child_by_field_name("operator") else {
+                return;
+            };
+            if node_text(op_n, bytes).trim() != "/" {
+                return;
+            }
+            let (Some(left), Some(right)) = (
+                node.child_by_field_name("left"),
+                node.child_by_field_name("right"),
+            ) else {
+                return;
+            };
+            if let (Some(lcol), Some(rcol)) = (
+                extract_sum_or_reduce_collection(left, bytes),
+                extract_len_collection(right, bytes),
+            ) && lcol == rcol
+            {
+                mark_consumed(unwrap_rust_expr(left), consumed);
+                emit_selection(node, bytes, lcol, SelectionKind::Average, out);
+            }
+            return;
+        }
+        "subscript_expression" | "subscript" | "index_expression" => {
+            // Subscript / index expressions (TS/JS `subscript_expression`, Py `subscript`, Rs/Go `index_expression`)
+            if let Some((obj, idx)) = subscript_parts(node) {
+                if is_lhs_write(node) {
+                    return;
+                }
+                let idx_un = unwrap_parens(idx);
+                if is_string_like_kind(idx_un.kind())
+                    || matches!(idx_un.kind(), "slice" | "slice_expression")
+                {
+                    return;
+                }
+                // Compound: C.filter(...)[0] -> Find
+                if is_index_zero(idx, bytes)
+                    && let Some((inner_obj, "filter", _)) = extract_method_call_on(obj, bytes)
+                {
+                    let col = normalize_collection_text(inner_obj, bytes);
+                    mark_consumed(unwrap_rust_expr(obj), consumed);
+                    emit_selection(node, bytes, col, SelectionKind::Find, out);
+                    return;
+                }
+                // Compound: C.slice(-1)[0] -> Last
+                if is_index_zero(idx, bytes)
+                    && let Some((inner_obj, "slice", slice_args)) =
+                        extract_method_call_on(obj, bytes)
+                    && slice_args.len() == 1
+                    && is_index_neg_one(slice_args[0], bytes)
+                {
+                    let col = normalize_collection_text(inner_obj, bytes);
+                    mark_consumed(unwrap_rust_expr(obj), consumed);
+                    emit_selection(node, bytes, col, SelectionKind::Last, out);
+                    return;
+                }
 
-    // Subscript / index expressions (TS/JS `subscript_expression`, Py `subscript`, Rs/Go `index_expression`)
-    if let Some((obj, idx)) = subscript_parts(node) {
-        if is_lhs_write(node) {
+                let col = normalize_collection_text(obj, bytes);
+                let kind = if is_index_zero(idx, bytes) {
+                    SelectionKind::First
+                } else if is_index_last(idx, &col, bytes) {
+                    SelectionKind::Last
+                } else {
+                    SelectionKind::Index
+                };
+                emit_selection(node, bytes, col, kind, out);
+            }
             return;
         }
-        let idx_un = unwrap_parens(idx);
-        if is_string_like_kind(idx_un.kind())
-            || matches!(idx_un.kind(), "slice" | "slice_expression")
-        {
-            return;
-        }
-        // Compound: C.filter(...)[0] -> Find
-        if is_index_zero(idx, bytes)
-            && let Some((inner_obj, "filter", _)) = extract_method_call_on(obj, bytes)
-        {
-            let col = normalize_collection_text(inner_obj, bytes);
-            mark_consumed(unwrap_rust_expr(obj), consumed);
-            emit_selection(node, bytes, col, SelectionKind::Find, out);
-            return;
-        }
-        // Compound: C.slice(-1)[0] -> Last
-        if is_index_zero(idx, bytes)
-            && let Some((inner_obj, "slice", slice_args)) = extract_method_call_on(obj, bytes)
-            && slice_args.len() == 1
-            && is_index_neg_one(slice_args[0], bytes)
-        {
-            let col = normalize_collection_text(inner_obj, bytes);
-            mark_consumed(unwrap_rust_expr(obj), consumed);
-            emit_selection(node, bytes, col, SelectionKind::Last, out);
-            return;
-        }
-
-        let col = normalize_collection_text(obj, bytes);
-        let kind = if is_index_zero(idx, bytes) {
-            SelectionKind::First
-        } else if is_index_last(idx, &col, bytes) {
-            SelectionKind::Last
-        } else {
-            SelectionKind::Index
-        };
-        emit_selection(node, bytes, col, kind, out);
-        return;
+        _ => {}
     }
 
     // Call expressions across TS/JS, Python, Rust, Go.
@@ -1302,8 +1342,6 @@ pub fn diff_arith_ops(old: &[ArithOpInfo], new: &[ArithOpInfo]) -> Vec<ArithChan
     if old.is_empty() || new.is_empty() {
         return Vec::new();
     }
-    let mut old_used = vec![false; old.len()];
-    let mut new_used = vec![false; new.len()];
 
     let exact_match = |o: &ArithOpInfo, n: &ArithOpInfo| {
         if o.op != n.op {
@@ -1312,6 +1350,34 @@ pub fn diff_arith_ops(old: &[ArithOpInfo], new: &[ArithOpInfo]) -> Vec<ArithChan
         (o.left == n.left && o.right == n.right)
             || (o.op.is_commutative() && o.left == n.right && o.right == n.left)
     };
+
+    if old.len() == 1 && new.len() == 1 {
+        let o = &old[0];
+        let n = &new[0];
+        if exact_match(o, n) {
+            return Vec::new();
+        }
+        let same_order = o.left == n.left && o.right == n.right;
+        let rev_order = o.left == n.right && o.right == n.left;
+        if o.op != n.op && (same_order || rev_order) {
+            return vec![ArithChange {
+                old: o.clone(),
+                new: n.clone(),
+                operand_swapped: !same_order,
+            }];
+        }
+        if !o.op.is_commutative() && o.op == n.op && rev_order && o.left != o.right {
+            return vec![ArithChange {
+                old: o.clone(),
+                new: n.clone(),
+                operand_swapped: true,
+            }];
+        }
+        return Vec::new();
+    }
+
+    let mut old_used = vec![false; old.len()];
+    let mut new_used = vec![false; new.len()];
 
     // Pass 1a: exact (op, left, right) preferring same slot.
     for (oi, o) in old.iter().enumerate() {
@@ -1335,6 +1401,10 @@ pub fn diff_arith_ops(old: &[ArithOpInfo], new: &[ArithOpInfo]) -> Vec<ArithChan
                 break;
             }
         }
+    }
+
+    if old_used.iter().all(|&u| u) || new_used.iter().all(|&u| u) {
+        return Vec::new();
     }
 
     let len_o = old.len().max(1) as f64;
@@ -1474,6 +1544,22 @@ pub fn diff_selections(old: &[SelectionInfo], new: &[SelectionInfo]) -> Vec<Sele
     if old.is_empty() || new.is_empty() {
         return Vec::new();
     }
+    if old.len() == 1 && new.len() == 1 {
+        let o = &old[0];
+        let n = &new[0];
+        if o.collection == n.collection {
+            if o.kind == n.kind {
+                return Vec::new();
+            }
+            if selection_kinds_pairable(o.kind, n.kind) && selection_slots_compatible(o, n) {
+                return vec![SelectionChange {
+                    old: o.clone(),
+                    new: n.clone(),
+                }];
+            }
+        }
+        return Vec::new();
+    }
     let mut old_used = vec![false; old.len()];
     let mut new_used = vec![false; new.len()];
 
@@ -1503,6 +1589,10 @@ pub fn diff_selections(old: &[SelectionInfo], new: &[SelectionInfo]) -> Vec<Sele
                 break;
             }
         }
+    }
+
+    if old_used.iter().all(|&u| u) || new_used.iter().all(|&u| u) {
+        return Vec::new();
     }
 
     let len_o = old.len().max(1) as f64;

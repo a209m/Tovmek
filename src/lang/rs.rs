@@ -406,13 +406,15 @@ fn scan_node_for_stats(
     ctx: &mut RsCtx,
     sem: &mut FileSemantics,
 ) {
-    expr::scan_arith_node(node, bytes, &mut stats.arith_ops);
-    expr::scan_selection_node(
-        node,
-        bytes,
-        &mut stats.selections,
-        &mut stats.consumed_selection_spans,
-    );
+    if !in_test {
+        expr::scan_arith_node(node, bytes, &mut stats.arith_ops);
+        expr::scan_selection_node(
+            node,
+            bytes,
+            &mut stats.selections,
+            &mut stats.consumed_selection_spans,
+        );
+    }
     match node.kind() {
         "try_expression" => {
             stats.error_handler_count += 1;

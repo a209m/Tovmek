@@ -337,13 +337,15 @@ fn scan_node_for_stats(
     ctx: &mut GoCtx,
     sem: &mut FileSemantics,
 ) {
-    expr::scan_arith_node(node, bytes, &mut stats.arith_ops);
-    expr::scan_selection_node(
-        node,
-        bytes,
-        &mut stats.selections,
-        &mut stats.consumed_selection_spans,
-    );
+    if !in_test {
+        expr::scan_arith_node(node, bytes, &mut stats.arith_ops);
+        expr::scan_selection_node(
+            node,
+            bytes,
+            &mut stats.selections,
+            &mut stats.consumed_selection_spans,
+        );
+    }
     match node.kind() {
         "short_var_declaration" => {
             record_go_assign(node, bytes, &mut ctx.vars);

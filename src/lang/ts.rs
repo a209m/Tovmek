@@ -593,7 +593,7 @@ fn extract_function(
     };
     let body = node.child_by_field_name("body");
     let signature = extract_signature(node, body, bytes);
-    let api_surface = Some(extract_callable_api_surface(node, bytes));
+    let api_surface = (!in_test).then(|| extract_callable_api_surface(node, bytes));
     let mut stats = BodyStats::default();
     let (tokens, body_hash) = if let Some(b) = body {
         let mut fn_ctx = ctx.clone();
@@ -654,7 +654,7 @@ fn extract_method(
     };
     let body = node.child_by_field_name("body");
     let signature = extract_signature(node, body, bytes);
-    let api_surface = Some(extract_callable_api_surface(node, bytes));
+    let api_surface = (!in_test).then(|| extract_callable_api_surface(node, bytes));
     let mut stats = BodyStats::default();
     let (tokens, body_hash) = if let Some(b) = body {
         let mut fn_ctx = ctx.clone();
@@ -1143,7 +1143,7 @@ fn extract_assigned_function(
     };
     let body = spec.fn_node.child_by_field_name("body");
     let signature = extract_signature(spec.span_node, body, bytes);
-    let api_surface = Some(extract_callable_api_surface(spec.fn_node, bytes));
+    let api_surface = (!spec.in_test).then(|| extract_callable_api_surface(spec.fn_node, bytes));
     let mut stats = BodyStats::default();
     let (tokens, body_hash) = if let Some(b) = body {
         let mut fn_ctx = ctx.clone();
@@ -1544,13 +1544,15 @@ fn scan_node_for_stats(
 ) {
     // Do not leak nested named declarations' internal stats, though still scan nested functions'
     // primitives inside test callbacks / inline closures.
-    expr::scan_arith_node(node, bytes, &mut stats.arith_ops);
-    expr::scan_selection_node(
-        node,
-        bytes,
-        &mut stats.selections,
-        &mut stats.consumed_selection_spans,
-    );
+    if !in_test {
+        expr::scan_arith_node(node, bytes, &mut stats.arith_ops);
+        expr::scan_selection_node(
+            node,
+            bytes,
+            &mut stats.selections,
+            &mut stats.consumed_selection_spans,
+        );
+    }
     match node.kind() {
         "variable_declarator" => {
             record_ts_var(node, bytes, &mut ctx.vars);

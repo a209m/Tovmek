@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use rayon::prelude::*;
 use serde::Serialize;
 
 use crate::ir::{
@@ -237,8 +238,15 @@ pub fn compute_diff_deltas(
     let mut removed_candidates: Vec<CrossCandidate> = Vec::new();
 
     // Stage A: intra-file matching and primitive differencing.
-    for (file_idx, (path, old_sem, new_sem)) in items.iter().enumerate() {
-        let (delta, added_syms, removed_syms) = stage_a_file(path, *old_sem, *new_sem);
+    let stage_a_results: Vec<_> = items
+        .par_iter()
+        .enumerate()
+        .map(|(file_idx, (path, old_sem, new_sem))| {
+            (file_idx, stage_a_file(path, *old_sem, *new_sem))
+        })
+        .collect();
+    for (file_idx, (delta, added_syms, removed_syms)) in stage_a_results {
+        let path = &items[file_idx].0;
         for (sym_idx, sym) in added_syms {
             added_candidates.push(CrossCandidate {
                 file_idx,
@@ -501,7 +509,13 @@ fn stage_a_file<'a>(
         let ns = &new_syms[ni];
         let is_type_decl = matches!(ns.kind, SymbolKind::Interface | SymbolKind::TypeAlias);
         let raw_api_change = match (&os.api_surface, &ns.api_surface) {
-            (Some(o), Some(n)) => Some(classify_api_surface_change(o, n)),
+            (Some(o), Some(n)) => {
+                if os.sig_hash == ns.sig_hash && os.signature == ns.signature {
+                    Some(ApiChangeKind::Unchanged)
+                } else {
+                    Some(classify_api_surface_change(o, n))
+                }
+            }
             _ => None,
         };
         let api_change = raw_api_change.map(|raw| {

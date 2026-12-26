@@ -62,6 +62,30 @@ pub(crate) fn is_comment_kind(kind: &str) -> bool {
 }
 
 pub(crate) fn normalize_ws(s: &str) -> String {
+    if s.is_ascii() {
+        let bytes = s.as_bytes();
+        let mut prev_space = true;
+        let mut clean = true;
+        for &b in bytes {
+            match b {
+                b' ' => {
+                    if prev_space {
+                        clean = false;
+                        break;
+                    }
+                    prev_space = true;
+                }
+                b'\t' | b'\r' | b'\n' | b'\x0b' | b'\x0c' => {
+                    clean = false;
+                    break;
+                }
+                _ => prev_space = false,
+            }
+        }
+        if clean && !bytes.last().is_some_and(|&b| b == b' ') {
+            return s.to_string();
+        }
+    }
     let mut out = String::with_capacity(s.len());
     for part in s.split_whitespace() {
         if !out.is_empty() {

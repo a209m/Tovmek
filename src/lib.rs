@@ -171,7 +171,7 @@ fn run_analysis(
     let deltas = compute_diff_deltas(&delta_inputs);
 
     let per_file_findings: Vec<Vec<Finding>> = prepared
-        .iter()
+        .par_iter()
         .enumerate()
         .map(|(i, p)| {
             let input = RuleFileInput {
