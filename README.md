@@ -177,7 +177,7 @@ If `tovmek` is on your `PATH`, add this to `.pre-commit-config.yaml` to run `tov
 ```yaml
 repos:
   - repo: https://github.com/a209m/Tovmek
-    rev: v0.2.0
+    rev: v0.2.1
     hooks:
       - id: tovmek-check
 ```
@@ -210,9 +210,9 @@ Minimal GitHub Actions PR gate (using the root [action.yml](action.yml)):
 - uses: actions/checkout@v4
   with:
     fetch-depth: 0
-- uses: a209m/Tovmek@v0.2.0
+- uses: a209m/Tovmek@v0.2.1
   with:
-    version: v0.2.0
+    version: v0.2.1
     range: origin/${{ github.base_ref }}..HEAD
     fail-on: high
     sarif-file: tovmek.sarif
@@ -244,7 +244,7 @@ Minimal GitHub Actions PR gate (using the root [action.yml](action.yml)):
 
 ## Rules
 
-`tovmek` has **29 rules**: **17 high-severity alerts** (exit `1` under `tovmek check --fail-on high`) and **12 review signals** (10 medium, 2 info). AST rules compare old and new parse trees, so untouched pre-existing code and cross-file function moves do not trigger alerts. Every finding carries a confidence level (`high`, `medium`, or `low`) in JSON (`findings[].confidence`) and SARIF 2.1.0 (`runs[].results[].properties.confidence`), and JSON keeps `schema_version: 1` with additive `context` and `coverage` fields (also surfaced in SARIF `properties` bags).
+`tovmek` has **31 rules**: **17 high-severity alerts** (exit `1` under `tovmek check --fail-on high`) and **14 review signals** (12 medium, 2 info). AST rules compare old and new parse trees, so untouched pre-existing code and cross-file function moves do not trigger alerts. Every finding carries a confidence level (`high`, `medium`, or `low`) in JSON (`findings[].confidence`) and SARIF 2.1.0 (`runs[].results[].properties.confidence`), and JSON keeps `schema_version: 1` with additive `context` and `coverage` fields (also surfaced in SARIF `properties` bags).
 
 ### High alerts (17)
 
@@ -266,13 +266,15 @@ Minimal GitHub Actions PR gate (using the root [action.yml](action.yml)):
 | `auth-bypass-added` | Tier 1 | Explicit auth or JWT signature bypass added in production code (`@Public()`, `[AllowAnonymous]`, auth/CSRF `skip_before_action` or `withoutMiddleware`, JWT `algorithms=["none"]`, `verify=False`, `Algorithm.none()`, `insecure_disable_signature_validation()`) |
 | `cors-wildcard-credentials` | Tier 1 | Wildcard or reflected CORS origin (`"*"` / `origin: true` / `AllowAnyOrigin()`) paired with credentials enabled (`credentials: true` / `AllowCredentials()`) in the same config or builder |
 | `import-boundary-violated` | Tier 1 | Opt-in: newly added import violates a `[[boundaries]]` rule in `.tovmek.toml` (delta-only; resolves relative `../`, Python relative dots, and Rust `super::`/`crate::` paths before glob matching; inactive unless configured) |
-| `condition-inverted` | Tier 1 | Guard condition logically inverted or logical operator flipped (`!`, `<↔>=`, `>↔<=`, `===↔!==`, `==↔!=`, `<↔>`, `<=↔>=`, `&&↔||`, boolean literal flips) in modified production code; suppresses De Morgan rewrites, operand swaps, and true-complement `if/else` arm swaps; non-guard branch inversions emit as Medium |
+| `condition-inverted` | Tier 1 | Guard condition logically inverted or logical operator flipped (`!`, `<↔>=`, `>↔<=`, `===↔!==`, `==↔!=`, `<↔>`, `<=↔>=`, `&&↔||`, boolean literal flips) in modified production code; suppresses De Morgan rewrites, operand swaps, and true-complement `if/else` arm swaps; non-guard branch inversions promote to High on word-bounded sensitive identifiers or symbol names, otherwise emit as Medium |
 
-### Review signals (12)
+### Review signals (14)
 
 | Rule ID | Severity | Tier | What it checks |
 | --- | --- | --- | --- |
-| `public-api-changed` | Medium | Tier 1 | Exported/public symbol signature changed or removed (ignores pure whitespace and trailing-comma formatting) |
+| `public-api-changed` | Info / Medium / High | Tier 1 | Exported/public symbol signature changed or removed (ignores pure whitespace, trailing-comma formatting, and canonical TS type/comment/reorder edits); TS optional property/param additions emit as Info, required additions and compatible/narrowing returns as Medium, and required removals or breaking return type changes as High |
+| `arithmetic-operator-changed` | Medium | Tier 1 | Binary arithmetic operator (`+`, `-`, `*`, `/`, `//`, `%`, `**`), compound assignment, `++`/`--`, or non-commutative operand swap (`a - b` -> `b - a`) changed in a modified production symbol; word-boundary domain confidence weighting; skips string concatenation, Path `/`, and algebraic sign rewrites |
+| `data-selection-changed` | Medium | Tier 1 | Collection data-selection or aggregation strategy changed on the same collection (e.g. `prices[prices.length - 1]` -> `Math.min(...prices)`); normalizes equivalent forms (`at(-1)`, `filter()[0]`/`find()`, `reduce/len`), strips Rust iterator adapters, ignores LHS writes/destructuring and scalar `.min`/`.max` |
 | `error-handling-weakened` | Medium | Tier 1 | Error handler count dropped inside a modified production symbol |
 | `guard-clause-removed` | Medium | Tier 1 | Early-return or throw guard count dropped inside a modified production symbol (including statically falsy guards like `if (false && …)`); attaches exact removed condition snippet, rationale, and verification check context when extracted |
 | `auth-guard-removed` | Medium | Tier 1 | Auth decorator/attribute or FastAPI `Depends` auth guard dropped from a modified production symbol (class-level guards apply to owned methods so hoisting to a class does not trigger; file/router-level middleware additions suppress method drops) |

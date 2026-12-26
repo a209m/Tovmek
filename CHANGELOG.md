@@ -2,6 +2,21 @@
 
 All notable changes to `tovmek` are documented in this file.
 
+## [0.2.1] - 2026-12-27
+
+Arithmetic and collection-selection diff-delta rules, focused diff-window display, TypeScript/API severity calibration, and CI performance/reliability fixes.
+
+### Added
+- **Arithmetic operator change rule (`src/lang/expr.rs`, `src/delta.rs`, `src/rules.rs`):** added `arithmetic-operator-changed` (Medium / Signal) detecting binary arithmetic operator flips (`+`, `-`, `*`, `/`, `//`, `%`, `**`), compound assignments, `++`/`--`, and non-commutative operand swaps (`a - b` -> `b - a`) across TS/JS, Python, Rust, and Go with word-boundary domain confidence weighting and string/Path/algebraic-sign false-positive guardrails.
+- **Collection selection / aggregation rule (`src/lang/expr.rs`, `src/delta.rs`, `src/rules.rs`):** added `data-selection-changed` (Medium / Signal) surfacing shifts between index access and aggregation/search strategies (`First`/`Last`/`Index`/`Min`/`Max`/`Sum`/`Average`/`Median`/`Reduce`/`Find`/`Filter`/`Some`/`Every`), expanding `RULE_CATALOG` from 29 to 31 rules with compound-pattern deduplication, Rust iterator-adapter normalization, and scalar `.min`/`.max` arity guards.
+
+### Changed
+- **Focused diff-window truncation (`src/report.rs`):** updated `truncate_evidence` for `text`, `prompt`, and `sarif` outputs to center a char-safe window around changed tokens (and pick the true diff separator over Rust/Python `->` return arrows) instead of end-truncating long signatures; JSON retains full untruncated signatures.
+- **Severity calibration (`src/lang/ts.rs`, `src/delta.rs`, `src/rules.rs`):** calibrated TypeScript `public-api-changed` by breaking impact (optional add / param loosened to optional -> `Info`, required add / optional-to-required / additive or narrowing return -> `Medium`, required removal / incompatible return -> `High`, comment/format/reorder & canonical type no-ops suppressed) and promoted non-guard `condition-inverted` branches to `High` on word-bounded sensitive identifiers or symbol names (never file paths).
+
+### Fixed
+- **Performance & CI stability (`src/lang/mod.rs`, `src/lang/expr.rs`, `src/delta.rs`, `src/lib.rs`, `src/ingest.rs`, `.github/workflows/ci.yml`):** added ASCII `normalize_ws` and `comment_free_text` fast paths, identical-signature API diff short-circuit, `rayon` parallel Stage A and per-file rule evaluation, skipped CRLF scanning/copying on oversized blobs (`> MAX_AST_BYTES`), and switched macOS CI jobs to `macos-15-intel` to bypass the arm64 runner outage.
+
 ## [0.2.0] - 2026-12-23
 
 JS/TS extraction coverage, condition/threshold diff-delta rules, richer finding context, extraction coverage reporting, and verify-intent prompt framing.
