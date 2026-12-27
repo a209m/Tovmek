@@ -15,7 +15,7 @@ use tovmek::ingest::{ChangeKind, DiffTarget, EntryKind, ingest};
 use tovmek::ir::FileSemantics;
 use tovmek::lang::extract;
 use tovmek::line_diff::{diff_lines, diff_lines_for_path};
-use tovmek::parse::{Lang, parse_bytes};
+use tovmek::parse::{Lang, ParseExtractJob, parallel_parse_extract, parse_bytes};
 use tovmek::report::{
     CoverageSummary, ReportSummary, ReviewReport, SCHEMA_VERSION, Timings, render_json,
     render_markdown, render_prompt, render_sarif, render_text,
@@ -1001,4 +1001,232 @@ fn tui_reload_staging_guard_and_tab_highlight_alignment() {
     }
     assert!(found_fn, "did not find `fn alpha()` in rendered diff");
     assert!(found_num, "did not find `let x = 42;` in rendered diff");
+}
+
+#[test]
+fn cross_file_move_guard_drop_backfills_destination_callers() {
+    let shared = "  const a = user.name.trim();\n  const b = user.email.toLowerCase();\n  const c = user.role === 'admin' ? 10 : 20;\n  const d = user.score + c + a.length + b.length;\n  return d > 0 && user.active && user.verified;\n";
+    let o_from = format!("function check(user: any) {{\n  if (!user) return false;\n{shared}}}\n");
+    let sf_o = extract_src(Lang::TypeScript, &o_from, false);
+    let sf_n = extract_src(Lang::TypeScript, "", false);
+    let st_o = extract_src(Lang::TypeScript, "", false);
+
+    // Case 1: destination starts empty (Stage A skips call targets), adds two same-line `dup`
+    // functions sharing `(qualified_name, start_line)` where the first calls `check` with a guard.
+    let n_to_guarded = format!(
+        "function dup(u: any) {{ if (!u) return false; return check(u); }} function dup(u: any) {{ return 1; }}\nfunction check(user: any) {{\n{shared}}}\n"
+    );
+    let st_n_guarded = extract_src(Lang::TypeScript, &n_to_guarded, false);
+    let d_guarded = compute_diff_deltas(&[
+        ("src/old.ts".to_string(), Some(&sf_o), Some(&sf_n)),
+        ("src/dest.ts".to_string(), Some(&st_o), Some(&st_n_guarded)),
+    ]);
+    let dup_caller = d_guarded[1]
+        .symbols
+        .iter()
+        .find(|s| s.name == "dup" && s.new_guards == 1)
+        .expect("guarded dup symbol");
+    assert!(
+        dup_caller.new_call_targets.contains_key("check"),
+        "expected exact-index backfill without same-line overwrite: {:?}",
+        dup_caller.new_call_targets
+    );
+    let ld_guarded = diff_lines(b"", n_to_guarded.as_bytes());
+    let f_guarded = evaluate_file_rules(&RuleFileInput {
+        path: "src/dest.ts",
+        tier: FileTier::Prod,
+        change: "A",
+        new_bytes: Some(n_to_guarded.as_bytes()),
+        line_diff: &ld_guarded,
+        delta: &d_guarded[1],
+        new_parsed: true,
+    });
+    assert!(
+        !has_rule(&f_guarded, "guard-clause-removed"),
+        "{f_guarded:?}"
+    );
+
+    // Case 2: negative control — destination caller calls `check` without adding a guard.
+    let n_to_unguarded = format!(
+        "function dup(u: any) {{ return check(u); }}\nfunction check(user: any) {{\n{shared}}}\n"
+    );
+    let st_n_unguarded = extract_src(Lang::TypeScript, &n_to_unguarded, false);
+    let d_unguarded = compute_diff_deltas(&[
+        ("src/old.ts".to_string(), Some(&sf_o), Some(&sf_n)),
+        (
+            "src/dest.ts".to_string(),
+            Some(&st_o),
+            Some(&st_n_unguarded),
+        ),
+    ]);
+    let ld_unguarded = diff_lines(b"", n_to_unguarded.as_bytes());
+    let f_unguarded = evaluate_file_rules(&RuleFileInput {
+        path: "src/dest.ts",
+        tier: FileTier::Prod,
+        change: "A",
+        new_bytes: Some(n_to_unguarded.as_bytes()),
+        line_diff: &ld_unguarded,
+        delta: &d_unguarded[1],
+        new_parsed: true,
+    });
+    assert!(
+        has_rule(&f_unguarded, "guard-clause-removed"),
+        "{f_unguarded:?}"
+    );
+}
+
+#[test]
+fn parallel_parse_extract_mixed_languages_preserves_slots_and_reuses_workers() {
+    struct Case<'a> {
+        lang: Lang,
+        old_bytes: Option<&'a [u8]>,
+        new_bytes: Option<&'a [u8]>,
+        old_sym: Option<&'a str>,
+        new_sym: Option<&'a str>,
+        new_has_errors: bool,
+    }
+
+    let cases = [
+        Case {
+            lang: Lang::TypeScript,
+            old_bytes: Some(b"export function ts_old() { return 1; }\n"),
+            new_bytes: Some(b"export function ts_new() { return 2; }\n"),
+            old_sym: Some("ts_old"),
+            new_sym: Some("ts_new"),
+            new_has_errors: false,
+        },
+        Case {
+            lang: Lang::Python,
+            old_bytes: Some(b"def py_old():\n    return 1\n"),
+            new_bytes: Some(b"def py_new():\n    return 2\n"),
+            old_sym: Some("py_old"),
+            new_sym: Some("py_new"),
+            new_has_errors: false,
+        },
+        Case {
+            lang: Lang::Rust,
+            old_bytes: Some(b"pub fn rs_old() -> i32 { 1 }\n"),
+            new_bytes: Some(b"pub fn rs_new() -> i32 { 2 }\n"),
+            old_sym: Some("rs_old"),
+            new_sym: Some("rs_new"),
+            new_has_errors: false,
+        },
+        Case {
+            lang: Lang::Go,
+            old_bytes: None,
+            new_bytes: Some(b"package p\nfunc GoAdded() int { return 1 }\n"),
+            old_sym: None,
+            new_sym: Some("GoAdded"),
+            new_has_errors: false,
+        },
+        Case {
+            lang: Lang::Java,
+            old_bytes: Some(b"class A { int javaDel() { return 1; } }\n"),
+            new_bytes: None,
+            old_sym: Some("javaDel"),
+            new_sym: None,
+            new_has_errors: false,
+        },
+        Case {
+            lang: Lang::CSharp,
+            old_bytes: None,
+            new_bytes: Some(b"class C { int CsNew() { return 1; } }\n"),
+            old_sym: None,
+            new_sym: Some("CsNew"),
+            new_has_errors: false,
+        },
+        Case {
+            lang: Lang::Ruby,
+            old_bytes: Some(b"def rb_old\n  1\nend\n"),
+            new_bytes: Some(b"def rb_new\n  2\nend\n"),
+            old_sym: Some("rb_old"),
+            new_sym: Some("rb_new"),
+            new_has_errors: false,
+        },
+        Case {
+            lang: Lang::Php,
+            old_bytes: Some(b"<?php\nfunction php_old() { return 1; }\n"),
+            new_bytes: Some(b"<?php\nfunction php_new() { return 2; }\n"),
+            old_sym: Some("php_old"),
+            new_sym: Some("php_new"),
+            new_has_errors: false,
+        },
+        Case {
+            lang: Lang::C,
+            old_bytes: Some(b"int c_old(void) { return 1; }\n"),
+            new_bytes: Some(b"int c_new(void) { return 2; }\n"),
+            old_sym: Some("c_old"),
+            new_sym: Some("c_new"),
+            new_has_errors: false,
+        },
+        Case {
+            lang: Lang::Cpp,
+            old_bytes: Some(b"int cpp_old() { return 1; }\n"),
+            new_bytes: Some(b"int cpp_new() { return 2; }\n"),
+            old_sym: Some("cpp_old"),
+            new_sym: Some("cpp_new"),
+            new_has_errors: false,
+        },
+        Case {
+            lang: Lang::TypeScript,
+            old_bytes: None,
+            new_bytes: None,
+            old_sym: None,
+            new_sym: None,
+            new_has_errors: false,
+        },
+        Case {
+            lang: Lang::Rust,
+            old_bytes: Some(b"pub fn rs_ok() -> i32 { 0 }\n"),
+            new_bytes: Some(b"fn broken( {\n"),
+            old_sym: Some("rs_ok"),
+            new_sym: None,
+            new_has_errors: true,
+        },
+    ];
+
+    let jobs: Vec<ParseExtractJob<'_>> = cases
+        .iter()
+        .enumerate()
+        .map(|(i, c)| ParseExtractJob {
+            index: 100 + i,
+            lang: c.lang,
+            file_is_test: false,
+            old_bytes: c.old_bytes,
+            new_bytes: c.new_bytes,
+        })
+        .collect();
+
+    let outcomes = parallel_parse_extract(&jobs);
+    assert_eq!(outcomes.len(), cases.len());
+    for (i, (c, out)) in cases.iter().zip(outcomes.iter()).enumerate() {
+        assert_eq!(out.index, 100 + i);
+        assert_eq!(out.old_parsed, c.old_bytes.is_some(), "slot {i} old_parsed");
+        assert_eq!(out.new_parsed, c.new_bytes.is_some(), "slot {i} new_parsed");
+        assert!(!out.old_has_errors, "slot {i} old_has_errors");
+        assert_eq!(
+            out.new_has_errors, c.new_has_errors,
+            "slot {i} new_has_errors"
+        );
+        if let Some(expected) = c.old_sym {
+            let sem = out.old_sem.as_ref().expect("old_sem");
+            assert!(
+                sem.symbols.iter().any(|s| s.name == expected),
+                "slot {i} missing old sym {expected}: {:?}",
+                sem.symbols.iter().map(|s| &s.name).collect::<Vec<_>>()
+            );
+        } else {
+            assert_eq!(out.old_sem.is_some(), c.old_bytes.is_some());
+        }
+        if let Some(expected) = c.new_sym {
+            let sem = out.new_sem.as_ref().expect("new_sem");
+            assert!(
+                sem.symbols.iter().any(|s| s.name == expected),
+                "slot {i} missing new sym {expected}: {:?}",
+                sem.symbols.iter().map(|s| &s.name).collect::<Vec<_>>()
+            );
+        } else {
+            assert_eq!(out.new_sem.is_some(), c.new_bytes.is_some());
+        }
+    }
 }

@@ -770,9 +770,10 @@ fn viewport_highlighter_is_fast_and_unicode_safe_across_languages() {
                 .all(|s| s.start >= start_byte && s.end <= end_byte),
             "highlight span escaped viewport for {lang:?}"
         );
+        let max_ms = if cfg!(debug_assertions) { 25.0 } else { 5.0 };
         assert!(
-            best_ms < 5.0,
-            "viewport highlight too slow for {lang:?}: best of 5 = {best_ms:.2}ms"
+            best_ms < max_ms,
+            "viewport highlight too slow for {lang:?}: best of 5 = {best_ms:.2}ms (limit {max_ms:.1}ms)"
         );
 
         // Verify style_line handles UTF-8 line with emoji/CJK safely without panic.
