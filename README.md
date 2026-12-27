@@ -21,7 +21,7 @@
 ## Why tovmek
 
 - **Diff-only AST analysis** — parses both sides of a `git` diff with `tree-sitter` across 9 language families (10 grammars), so untouched legacy code and cross-file function moves don't trigger noise.
-- **Catches logic, guard, and test regressions** — 29 deterministic rules (17 high alerts, 12 review signals) covering deleted/weakened tests, inverted or replaced `if` conditions, numeric threshold shifts, removed guards/auth checks, security sinks, CI gate weakening, and destructive SQL/ORM migrations.
+- **Catches logic, guard, and test regressions** — 31 deterministic rules (17 high alerts, 14 review signals) covering deleted/weakened tests, inverted or replaced `if` conditions, numeric threshold shifts, removed guards/auth checks, security sinks, CI gate weakening, and destructive SQL/ORM migrations.
 - **Safe for AI coding-agent loops** — `--format prompt` separates high-risk alerts from structural deltas, attaches per-finding confidence (`high|medium|low`) with before/after snippets and verification checks, and instructs agents to verify intent before editing.
 - **Transparent extraction coverage** — every run reports files read, behavioral files, files with extracted function changes, and unmapped files (with reasons), so `0 findings` is never confused with unverified safety.
 - **Sub-second and 100% offline** — ~16–30 ms of diff, parse, and delta analysis on 5,000 LOC; no LLM, no daemon, no network calls.
@@ -84,7 +84,7 @@ Review Queue
 
 ```text
 Review these tovmek findings and verify intent against task requirements before modifying code. Do not blindly revert intentional changes; fix only unintended regressions or confirmed defects.
-Coverage: 9 read, 5 behavioral, 6 with fn changes, 3 without fn changes.
+Coverage: 9 read, 5 behavioral, 6 with fn changes, 3 without fn changes (1 info omitted).
 
 High-Risk Alerts (likely defects/regressions — verify and fix unless explicitly intended):
 1. [empty-error-swallow | confidence: high] src/auth/service.ts:4 — Empty error swallow introduced in production code (empty catch clause)
@@ -177,7 +177,7 @@ If `tovmek` is on your `PATH`, add this to `.pre-commit-config.yaml` to run `tov
 ```yaml
 repos:
   - repo: https://github.com/a209m/Tovmek
-    rev: v0.2.1
+    rev: v0.3.0
     hooks:
       - id: tovmek-check
 ```
@@ -210,9 +210,9 @@ Minimal GitHub Actions PR gate (using the root [action.yml](action.yml)):
 - uses: actions/checkout@v4
   with:
     fetch-depth: 0
-- uses: a209m/Tovmek@v0.2.1
+- uses: a209m/Tovmek@v0.3.0
   with:
-    version: v0.2.1
+    version: v0.3.0
     range: origin/${{ github.base_ref }}..HEAD
     fail-on: high
     sarif-file: tovmek.sarif

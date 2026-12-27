@@ -2,6 +2,26 @@
 
 All notable changes to `tovmek` are documented in this file.
 
+## [0.3.0] - 2026-12-27
+
+End-to-end QA audit release resolving `B01`–`B30` across extraction parity, diff-delta accuracy, security/SQL/CI-gate precision, output format parity, ingest safety, and TUI reliability.
+
+### Added
+- **5-language condition & arithmetic parity (`src/lang/{java,csharp,c_cpp,php,ruby,cond,expr}.rs`):** wired `conditions` and `arith_ops` extraction into Java, C#, C/C++, PHP, and Ruby with strict nested-closure isolation, `while`/ternary/`return` coverage, C/C++ `condition_clause`, C# `is_pattern_expression` (`null` / `not null`), Ruby `binary`/`hash` coalescing and negated `unless` guards, and expanded JS/TS/Py/Go/Rs loop & ternary conditions.
+- **Audit regression suite (`tests/audit_regressions.rs`):** added 15 deterministic regression tests covering `B01`–`B30`, cross-file move regressions, SQL schema/quote edge cases, CI `shell -c` bypasses, `ingest` typechange/unmerged handling, 5-format parity, and TUI reload/staging/tab-highlight behavior.
+
+### Changed
+- **Output format parity & safety (`src/report.rs`, `src/tui/actions.rs`, `src/main.rs`):** SARIF 2.1.0 now omits `region` on line-less findings and attaches `symbol`, `oldLine`, `newLine`, and `fullEvidence` (capped at 1,024 chars); `--format prompt` warns on `syntax-error` findings while preserving `(N info omitted)`; Markdown uses safe multi-backtick `md_inline_code` and table cell escaping; TUI agent prompts use neutral verify-intent framing; CLI exits `0` on `BrokenPipe`.
+- **Severity & classification calibration (`src/rules.rs`, `src/classify.rs`, `src/group.rs`, `src/line_diff.rs`):** elevated removed public symbols (`DeltaKind::Removed`) to `High`/`Alert`, required dual generated headers on modified files, prioritized `requirements*.txt` ahead of `.txt` docs, anchored test-file suffixes, and made Python/YAML line diffs indent-sensitive.
+- **Ingest cap (`src/ingest.rs`):** raised `MAX_READ_BYTES` to 8 MiB with `cat-file` sink draining so 512 KiB–8 MiB files retain Tier-0 scanning and TUI diffs while bounding memory on huge blobs.
+
+### Security & Accuracy
+- **SQL & secret precision (`src/sql.rs`, `src/rules.rs`, `src/lang/{mod,ts,py,rs,csharp,php,ruby}.rs`):** preserved multi-part `db.schema.table` names with strict `is_created_table` schema isolation, removed nondeterministic `added_columns` fallback, and added quote-parity `\'` handling (`is_mysql_escaped_quote`); tightened `is_placeholder_expr` and `has_placeholder_assignment_key` (stopping URL/`==` real-secret bypasses); scoped `is_sensitive_path` `auth` boundaries; added CI `bash -c`/`sh -c` ignored-failure detection and quote/backtick/attribute-aware `has_unquoted_comment_before`; fixed TS `cp_ns_aliases`/`cp_exec_aliases`, `jwt.verify` `ignoreExpiration: true`, unscoped `jwt.decode`, `.only`/`fit`/`fdescribe`/`xtest`/`.todo`/`.skip.each`, `sql_vars` for `+=`/`.=`, Rust inline `{id}` format captures, C# verbatim-string `Skip =`, PHP heredocs, Python `sqlalchemy.text`/`sa.text`, inline `#` comments in concatenated SQL, and Ruby `block` nodes.
+
+### Fixed
+- **Diff pairing & move detection (`src/delta.rs`, `src/lang/{cond,expr,ts,c_cpp}.rs`, `src/rules.rs`):** added guard `fallthrough_hash` arm-swap detection, symmetric `effective_assertions` (capping raw fallback at `<= 2`), `in_test`-keyed primitive/symbol moves, Tier-1 cross-file move sub-diffs (conditions, arithmetic, selections), helper/all-caller guard-move suppression, TS `abstract class`/object-literal/`DeclAttrs` extraction, C/C++ `#ifdef`/`extern "C"` traversal, and `expr.rs` `.at`/`.get(len - 1)`, chained/constant numeric index shifts (`First`/`Index`), expanded `is_string_producing_call`, and Python list/tuple `*` & path-var `/` skips.
+- **Ingest & TUI fixes (`src/ingest.rs`, `src/tui/{state,diff_view,ui,actions}.rs`):** handled `TypeChange` (`100644` <-> `120000`) and unmerged `HEAD:<path>` baselines; ensured `apply_bundle` always rebuilds active diffs, guarded `s` staging to `WorkingTree`, skipped `syntax_cache` when `ast_skipped.is_some()`, aligned lossy UTF-8 highlight offsets, preserved syntax highlights across tab expansion, surfaced `(+N info)` in the TUI top bar, differentiated non-UTF-8 byte-only diffs, and made OSC 52 fallback-only with `drop(stdin)` before `child.wait()`.
+
 ## [0.2.1] - 2026-12-27
 
 Arithmetic and collection-selection diff-delta rules, focused diff-window display, TypeScript/API severity calibration, and CI performance/reliability fixes.
