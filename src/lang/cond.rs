@@ -50,7 +50,7 @@ fn unwrap_parens<'a>(mut node: Node<'a>) -> Node<'a> {
     node
 }
 
-fn strip_outer_parens(s: &str) -> &str {
+pub(crate) fn strip_outer_parens(s: &str) -> &str {
     let mut cur = s.trim();
     while cur.starts_with('(') && cur.ends_with(')') && cur.len() >= 2 {
         let inner = &cur[1..cur.len() - 1];
@@ -2158,4 +2158,253 @@ pub fn detect_replacement(
     }
 
     Some(ReplacementDelta { old_refs, new_refs })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoolWitness {
+    pub assignments: Vec<(String, bool)>,
+    pub old_result: bool,
+    pub new_result: bool,
+}
+
+const MAX_WITNESS_ATOMS: usize = 6;
+const MAX_WITNESS_ATOM_CHARS: usize = 40;
+
+fn has_logical_or_not(expr: &ConditionExpr) -> bool {
+    match expr {
+        ConditionExpr::Logical { .. } | ConditionExpr::Not(_) => true,
+        ConditionExpr::Compare { left, right, .. } => {
+            has_logical_or_not(left) || has_logical_or_not(right)
+        }
+        _ => false,
+    }
+}
+
+fn is_compare_complement(
+    oa: CompareOp,
+    la: &ConditionExpr,
+    ra: &ConditionExpr,
+    ob: CompareOp,
+    lb: &ConditionExpr,
+    rb: &ConditionExpr,
+) -> bool {
+    let comp = strict_complement(oa);
+    let same_dir = comp == ob && eq_nnf(la, lb) && eq_nnf(ra, rb);
+    let swapped = swap_op_opt(comp) == Some(ob) && eq_nnf(la, rb) && eq_nnf(ra, lb);
+    same_dir || swapped
+}
+
+fn format_witness_subexpr(expr: &ConditionExpr) -> Option<String> {
+    match expr {
+        ConditionExpr::MemberOrIdent(s) => (!s.contains('\n')).then(|| s.clone()),
+        ConditionExpr::Number { raw, .. } => Some(raw.clone()),
+        ConditionExpr::Bool(b) => Some(b.to_string()),
+        ConditionExpr::Other { normalized, .. } => {
+            (!normalized.contains('\n') && normalized.chars().count() <= MAX_WITNESS_ATOM_CHARS)
+                .then(|| normalized.clone())
+        }
+        ConditionExpr::Compare { op, left, right } => {
+            let l = format_witness_subexpr(left)?;
+            let r = format_witness_subexpr(right)?;
+            let s = format!("{l} {} {r}", op_str(*op));
+            (!s.contains('\n') && s.chars().count() <= MAX_WITNESS_ATOM_CHARS).then_some(s)
+        }
+        ConditionExpr::Not(_) | ConditionExpr::Logical { .. } => None,
+    }
+}
+
+fn format_witness_atom(expr: &ConditionExpr) -> Option<String> {
+    if is_nullish_expr(expr) {
+        return None;
+    }
+    match expr {
+        ConditionExpr::MemberOrIdent(s) => (!s.contains('\n')).then(|| s.clone()),
+        ConditionExpr::Other { normalized, .. } => {
+            (!normalized.contains('\n') && normalized.chars().count() <= MAX_WITNESS_ATOM_CHARS)
+                .then(|| normalized.clone())
+        }
+        ConditionExpr::Compare { .. } => format_witness_subexpr(expr),
+        _ => None,
+    }
+}
+
+fn lookup_witness_atom(atoms: &[ConditionExpr], expr: &ConditionExpr) -> Option<(usize, bool)> {
+    for (idx, atom) in atoms.iter().enumerate() {
+        if eq_nnf(atom, expr) {
+            return Some((idx, false));
+        }
+        if let (
+            ConditionExpr::Compare {
+                op: oa,
+                left: la,
+                right: ra,
+            },
+            ConditionExpr::Compare {
+                op: ob,
+                left: lb,
+                right: rb,
+            },
+        ) = (atom, expr)
+            && is_compare_complement(*oa, la, ra, *ob, lb, rb)
+        {
+            return Some((idx, true));
+        }
+    }
+    None
+}
+
+fn collect_witness_atoms(
+    expr: &ConditionExpr,
+    atoms: &mut Vec<ConditionExpr>,
+    labels: &mut Vec<String>,
+) -> Option<()> {
+    match expr {
+        ConditionExpr::Bool(_) => Some(()),
+        ConditionExpr::Not(inner) => collect_witness_atoms(inner, atoms, labels),
+        ConditionExpr::Logical { left, right, .. } => {
+            collect_witness_atoms(left, atoms, labels)?;
+            collect_witness_atoms(right, atoms, labels)
+        }
+        ConditionExpr::Number { .. } => None,
+        ConditionExpr::MemberOrIdent(_)
+        | ConditionExpr::Other { .. }
+        | ConditionExpr::Compare { .. } => {
+            if lookup_witness_atom(atoms, expr).is_some() {
+                return Some(());
+            }
+            let label = format_witness_atom(expr)?;
+            if atoms.len() >= MAX_WITNESS_ATOMS {
+                return None;
+            }
+            atoms.push(expr.clone());
+            labels.push(label);
+            Some(())
+        }
+    }
+}
+
+fn eval_witness_bool(expr: &ConditionExpr, atoms: &[ConditionExpr], mask: u64) -> Option<bool> {
+    match expr {
+        ConditionExpr::Bool(b) => Some(*b),
+        ConditionExpr::Not(inner) => eval_witness_bool(inner, atoms, mask).map(|v| !v),
+        ConditionExpr::Logical { op, left, right } => {
+            let l = eval_witness_bool(left, atoms, mask)?;
+            let r = eval_witness_bool(right, atoms, mask)?;
+            Some(match op {
+                LogicalOp::And => l && r,
+                LogicalOp::Or => l || r,
+            })
+        }
+        _ => {
+            let (idx, negated) = lookup_witness_atom(atoms, expr)?;
+            let val = ((mask >> idx) & 1) == 1;
+            Some(if negated { !val } else { val })
+        }
+    }
+}
+
+fn prune_dont_care_keep_mask(
+    old: &ConditionExpr,
+    new: &ConditionExpr,
+    atoms: &[ConditionExpr],
+    best_mask: u64,
+    target_old: bool,
+    target_new: bool,
+) -> u64 {
+    let n = atoms.len();
+    let full_mask = (1u64 << n) - 1;
+    let mut best_keep = full_mask;
+    let mut best_size = n;
+    for keep in 1..full_mask {
+        let size = keep.count_ones() as usize;
+        if size > best_size {
+            continue;
+        }
+        if size == best_size && keep > best_keep {
+            continue;
+        }
+        let fixed_bits = best_mask & keep;
+        let all_match = (0..(1u64 << n)).all(|cand| {
+            if (cand & keep) != fixed_bits {
+                return true;
+            }
+            eval_witness_bool(old, atoms, cand) == Some(target_old)
+                && eval_witness_bool(new, atoms, cand) == Some(target_new)
+        });
+        if all_match {
+            best_keep = keep;
+            best_size = size;
+        }
+    }
+    best_keep
+}
+
+pub fn find_boolean_witness(old: &ConditionExpr, new: &ConditionExpr) -> Option<BoolWitness> {
+    if !has_logical_or_not(old) && !has_logical_or_not(new) {
+        return None;
+    }
+    let mut atoms = Vec::new();
+    let mut labels = Vec::new();
+    collect_witness_atoms(old, &mut atoms, &mut labels)?;
+    collect_witness_atoms(new, &mut atoms, &mut labels)?;
+    if atoms.is_empty() || atoms.len() > MAX_WITNESS_ATOMS {
+        return None;
+    }
+    // Reject conflicting atom pairs sharing refs (e.g. x > 0 and x < 0, or user && user !== null).
+    for (i, atom_i) in atoms.iter().enumerate() {
+        let refs_i = expr_refs(atom_i);
+        for atom_j in atoms.iter().skip(i + 1) {
+            let conflicts = match (atom_i, atom_j) {
+                (ConditionExpr::Compare { .. }, ConditionExpr::Compare { .. }) => true,
+                (
+                    ConditionExpr::MemberOrIdent(_),
+                    ConditionExpr::Compare { left, right, .. },
+                )
+                | (
+                    ConditionExpr::Compare { left, right, .. },
+                    ConditionExpr::MemberOrIdent(_),
+                ) => is_nullish_expr(left) || is_nullish_expr(right),
+                _ => false,
+            };
+            if conflicts && !refs_i.is_disjoint(&expr_refs(atom_j)) {
+                return None;
+            }
+        }
+    }
+    let n = atoms.len();
+    type WitnessRank = (bool, usize, Vec<bool>);
+    let mut best: Option<(WitnessRank, u64, bool, bool)> = None;
+    for mask in 0..(1u64 << n) {
+        let old_res = eval_witness_bool(old, &atoms, mask)?;
+        let new_res = eval_witness_bool(new, &atoms, mask)?;
+        if old_res == new_res {
+            continue;
+        }
+        let ones = mask.count_ones() as usize;
+        let has_mixed = n >= 2 && ones > 0 && ones < n;
+        let ones_penalty = if ones == 0 { usize::MAX } else { ones };
+        // Prefer earlier atoms true first (preserves null-guard ordering like user && user.isAdmin).
+        let order_key: Vec<bool> = (0..n).map(|i| ((mask >> i) & 1) == 0).collect();
+        let rank = (!has_mixed, ones_penalty, order_key);
+        if best.as_ref().is_none_or(|(b_rank, _, _, _)| rank < *b_rank) {
+            best = Some((rank, mask, old_res, new_res));
+        }
+    }
+    let (_, best_mask, old_result, new_result) = best?;
+    let keep_mask = if n >= 3 {
+        prune_dont_care_keep_mask(old, new, &atoms, best_mask, old_result, new_result)
+    } else {
+        (1u64 << n) - 1
+    };
+    let assignments = labels
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| ((keep_mask >> i) & 1) == 1)
+        .map(|(i, label)| (label, ((best_mask >> i) & 1) == 1))
+        .collect();
+    Some(BoolWitness {
+        assignments,
+        old_result,
+        new_result,
+    })
 }

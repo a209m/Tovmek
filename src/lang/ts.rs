@@ -3,12 +3,16 @@ use std::collections::{HashMap, HashSet};
 use tree_sitter::{Node, Tree};
 
 use crate::ir::{
-    ApiParam, ApiProp, ApiSurface, ArithOpInfo, ConditionInfo, Export, FileSemantics, Import,
-    PrimitiveKind, SelectionInfo, Symbol, SymbolKind, Visibility, fnv1a_64_str, fnv1a_64_tokens,
+    ApiParam, ApiProp, ApiSurface, ArithOpInfo, ConditionExpr, ConditionInfo, ConditionKind,
+    Export, FileSemantics, Import, LogicalOp, PrimitiveKind, SelectionInfo, Symbol, SymbolKind,
+    Visibility, fnv1a_64_str, fnv1a_64_tokens,
 };
 use crate::lang::{
     LocalVarKind, collect_normalized_tokens,
-    cond::{extract_condition_info, extract_return_condition_info},
+    cond::{
+        extract_condition_info, extract_return_condition_info, parse_condition_expr,
+        strip_outer_parens,
+    },
     expr, extract_signature, first_non_comment_named_child, has_comment_in_range,
     has_comment_inside, is_comment_kind, is_placeholder_expr, is_sql_sink_method, is_stub_message,
     looks_like_sql_text, make_primitive, make_primitive_with_fp_key, node_span, node_text,
@@ -37,6 +41,9 @@ struct TsCtx {
     class_auth_guards: u16,
     vars: HashMap<String, LocalVarKind>,
     sql_vars: std::collections::HashSet<String>,
+    promise_vars: HashSet<String>,
+    promise_fns: HashSet<String>,
+    promise_methods: HashSet<String>,
 }
 
 pub fn extract(bytes: &[u8], tree: &Tree, file_is_test: bool, sem: &mut FileSemantics) {
@@ -53,8 +60,11 @@ pub fn extract(bytes: &[u8], tree: &Tree, file_is_test: bool, sem: &mut FileSema
         class_auth_guards: 0,
         vars: HashMap::new(),
         sql_vars: std::collections::HashSet::new(),
+        promise_vars: HashSet::new(),
+        promise_fns: HashSet::new(),
+        promise_methods: HashSet::new(),
     };
-    seed_scope_vars(root, bytes, &mut ctx.vars, &mut ctx.sql_vars);
+    seed_scope_vars(root, bytes, &mut ctx);
     walk_statements(root, bytes, file_is_test, false, None, &mut ctx, sem);
 }
 
@@ -269,6 +279,13 @@ fn walk_statements(
                 }
             }
             "for_statement" | "for_in_statement" => {
+                let saved_promise_vars = ctx.promise_vars.clone();
+                let saved_promise_fns = ctx.promise_fns.clone();
+                if child.kind() == "for_in_statement"
+                    && let Some(left) = child.child_by_field_name("left")
+                {
+                    clear_pattern_promise_bindings(left, bytes, ctx);
+                }
                 if let Some(body) = child.child_by_field_name("body") {
                     if body.kind() == "statement_block" {
                         walk_statements(body, bytes, in_test, false, owner, ctx, sem);
@@ -279,6 +296,8 @@ fn walk_statements(
                         handle_call_statement(expr, bytes, in_test, owner, ctx, sem);
                     }
                 }
+                ctx.promise_vars = saved_promise_vars;
+                ctx.promise_fns = saved_promise_fns;
             }
             "try_statement" | "if_statement" | "throw_statement" | "debugger_statement" => {
                 let mut dummy = BodyStats::default();
@@ -647,6 +666,10 @@ fn extract_function(
     let (tokens, body_hash) = if let Some(b) = body {
         let mut fn_ctx = ctx.clone();
         fn_ctx.in_async = has_ts_async_modifier(node);
+        if has_ts_static_modifier(node) {
+            fn_ctx.promise_methods.clear();
+        }
+        seed_fn_params_promise_vars(node, bytes, &mut fn_ctx);
         scan_body_stats(b, bytes, in_test, &mut stats, &mut fn_ctx, sem);
         let t = collect_normalized_tokens(b, bytes);
         let h = fnv1a_64_tokens(&t);
@@ -708,6 +731,10 @@ fn extract_method(
     let (tokens, body_hash) = if let Some(b) = body {
         let mut fn_ctx = ctx.clone();
         fn_ctx.in_async = has_ts_async_modifier(node);
+        if has_ts_static_modifier(node) {
+            fn_ctx.promise_methods.clear();
+        }
+        seed_fn_params_promise_vars(node, bytes, &mut fn_ctx);
         scan_body_stats(b, bytes, in_test, &mut stats, &mut fn_ctx, sem);
         let t = collect_normalized_tokens(b, bytes);
         let h = fnv1a_64_tokens(&t);
@@ -851,6 +878,8 @@ fn extract_class_named(
     if let Some(b) = body {
         let mut class_ctx = ctx.clone();
         class_ctx.class_auth_guards = class_ctx.class_auth_guards.saturating_add(auth_guards);
+        class_ctx.promise_methods.clear();
+        seed_class_promise_methods(b, bytes, &mut class_ctx.promise_methods);
         walk_statements(b, bytes, in_test, false, Some(&name), &mut class_ctx, sem);
     }
 }
@@ -1237,6 +1266,7 @@ fn extract_assigned_function(
     let (tokens, body_hash) = if let Some(b) = body {
         let mut fn_ctx = ctx.clone();
         fn_ctx.in_async = has_ts_async_modifier(spec.fn_node);
+        seed_fn_params_promise_vars(spec.fn_node, bytes, &mut fn_ctx);
         if b.kind() == "statement_block" {
             scan_body_stats(b, bytes, spec.in_test, &mut stats, &mut fn_ctx, sem);
         } else {
@@ -1427,6 +1457,14 @@ fn extract_class_field(
     let Some(val) = node.child_by_field_name("value") else {
         return;
     };
+    let mut static_ctx;
+    let field_ctx = if has_ts_static_modifier(node) {
+        static_ctx = ctx.clone();
+        static_ctx.promise_methods.clear();
+        &mut static_ctx
+    } else {
+        ctx
+    };
     let name_node = node.child_by_field_name("name");
     let fn_node = unwrap_ts_fn_value(val);
     if is_ts_fn_value(fn_node)
@@ -1449,7 +1487,7 @@ fn extract_class_field(
                     extra_auth_guards,
                 },
                 bytes,
-                ctx,
+                field_ctx,
                 sem,
             ) {
                 sem.symbols.push(sym);
@@ -1458,7 +1496,7 @@ fn extract_class_field(
         }
     }
     let mut dummy = BodyStats::default();
-    scan_node_for_stats(val, bytes, in_test, &mut dummy, ctx, sem);
+    scan_node_for_stats(val, bytes, in_test, &mut dummy, field_ctx, sem);
 }
 
 fn extract_lexical_decls(
@@ -1486,7 +1524,7 @@ fn extract_lexical_decls(
         };
         let fn_node = unwrap_ts_fn_value(val);
         if !is_ts_fn_value(fn_node) {
-            record_ts_var(child, bytes, &mut ctx.vars, &mut ctx.sql_vars);
+            record_ts_var(child, bytes, ctx);
             if scope.owner.is_none()
                 && name_node.kind() == "identifier"
                 && fn_node.kind() == "object"
@@ -1763,6 +1801,7 @@ fn scan_body_stats(
     ctx: &mut TsCtx,
     sem: &mut FileSemantics,
 ) {
+    seed_scope_promise_fns(body, bytes, ctx);
     let mut cursor = body.walk();
     for child in body.named_children(&mut cursor) {
         scan_node_for_stats(child, bytes, in_test, stats, ctx, sem);
@@ -1790,7 +1829,7 @@ fn scan_node_for_stats(
     }
     match node.kind() {
         "variable_declarator" => {
-            record_ts_var(node, bytes, &mut ctx.vars, &mut ctx.sql_vars);
+            record_ts_var(node, bytes, ctx);
         }
         "debugger_statement" => {
             sem.primitives.push(make_primitive(
@@ -1818,6 +1857,18 @@ fn scan_node_for_stats(
         "jsx_attribute" => {
             if !in_test {
                 check_ts_dangerous_jsx_attr(node, bytes, ctx, sem);
+            }
+        }
+        "jsx_expression" => {
+            if !in_test
+                && node.parent().is_some_and(|p| {
+                    matches!(p.kind(), "jsx_element" | "jsx_fragment" | "jsx_attribute")
+                })
+                && let Some(inner) = first_non_comment_named_child(node)
+                && !matches!(inner.kind(), "spread_element" | "sequence_expression")
+                && let Some(cond) = extract_jsx_render_condition(inner, bytes)
+            {
+                stats.conditions.push(cond);
             }
         }
         "augmented_assignment_expression" => {
@@ -1872,14 +1923,12 @@ fn scan_node_for_stats(
                 node.child_by_field_name("consequence"),
                 node.child_by_field_name("alternative"),
             ) {
-                stats.conditions.push(extract_condition_info(
-                    node,
-                    cond,
-                    cons,
-                    Some(alt),
-                    false,
-                    bytes,
-                ));
+                let mut info =
+                    extract_condition_info(node, cond, cons, Some(alt), false, bytes);
+                if contains_jsx_node(cons) || contains_jsx_node(alt) {
+                    info.action = "render".to_string();
+                }
+                stats.conditions.push(info);
             }
         }
         "assignment_expression" => {
@@ -1897,16 +1946,31 @@ fn scan_node_for_stats(
             if let (Some(left), Some(right)) = (
                 node.child_by_field_name("left"),
                 node.child_by_field_name("right"),
-            ) && unwrap_ts_parens(left).kind() == "identifier"
-            {
-                let name = node_text(unwrap_ts_parens(left), bytes).to_string();
-                let kind = classify_ts_expr(right, bytes, &ctx.vars);
-                if ts_static_sql_text(right, bytes).is_some() {
-                    ctx.sql_vars.insert(name.clone());
+            ) {
+                let uleft = unwrap_ts_parens(left);
+                if uleft.kind() == "identifier" {
+                    let name = node_text(uleft, bytes).to_string();
+                    let kind = classify_ts_expr(right, bytes, &ctx.vars);
+                    if ts_static_sql_text(right, bytes).is_some() {
+                        ctx.sql_vars.insert(name.clone());
+                    } else {
+                        ctx.sql_vars.remove(&name);
+                    }
+                    if is_promise_expr(right, bytes, ctx, 0) {
+                        ctx.promise_vars.insert(name.clone());
+                    } else {
+                        ctx.promise_vars.remove(&name);
+                    }
+                    let rhs_fn = unwrap_ts_fn_value(right);
+                    if is_ts_fn_value(rhs_fn) && is_promise_fn_node(rhs_fn, bytes) {
+                        ctx.promise_fns.insert(name.clone());
+                    } else {
+                        ctx.promise_fns.remove(&name);
+                    }
+                    ctx.vars.insert(name, kind);
                 } else {
-                    ctx.sql_vars.remove(&name);
+                    clear_pattern_promise_bindings(uleft, bytes, ctx);
                 }
-                ctx.vars.insert(name, kind);
             }
         }
         "new_expression" => {
@@ -1921,6 +1985,10 @@ fn scan_node_for_stats(
         "function_declaration" | "generator_function_declaration" | "method_definition" => {
             let mut fn_ctx = ctx.clone();
             fn_ctx.in_async = has_ts_async_modifier(node);
+            if node.kind() == "method_definition" && has_ts_static_modifier(node) {
+                fn_ctx.promise_methods.clear();
+            }
+            seed_fn_params_promise_vars(node, bytes, &mut fn_ctx);
             if let Some(b) = node.child_by_field_name("body") {
                 let saved = stats.conditions.len();
                 let saved_arith = stats.arith_ops.len();
@@ -1937,16 +2005,29 @@ fn scan_node_for_stats(
             if has_ts_async_modifier(node) {
                 fn_ctx.in_async = true;
             }
+            seed_fn_params_promise_vars(node, bytes, &mut fn_ctx);
             let saved = stats.conditions.len();
             let saved_arith = stats.arith_ops.len();
             let saved_sel = stats.selections.len();
+            if !in_test
+                && let Some(body) = node.child_by_field_name("body")
+                && body.kind() != "statement_block"
+                && let Some(cond) = extract_jsx_render_condition(body, bytes)
+            {
+                stats.conditions.push(cond);
+            }
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
                 if !is_comment_kind(child.kind()) {
                     scan_node_for_stats(child, bytes, in_test, stats, &mut fn_ctx, sem);
                 }
             }
-            stats.conditions.truncate(saved);
+            let retained: Vec<ConditionInfo> = stats
+                .conditions
+                .drain(saved..)
+                .filter(|c| c.kind == ConditionKind::Branch && c.action == "render")
+                .collect();
+            stats.conditions.extend(retained);
             stats.arith_ops.truncate(saved_arith);
             stats.selections.truncate(saved_sel);
             return;
@@ -1963,6 +2044,11 @@ fn scan_node_for_stats(
         }
         "catch_clause" => {
             if let Some(body) = node.child_by_field_name("body") {
+                let saved_promise_vars = ctx.promise_vars.clone();
+                let saved_promise_fns = ctx.promise_fns.clone();
+                if let Some(param) = node.child_by_field_name("parameter") {
+                    clear_pattern_promise_bindings(param, bytes, ctx);
+                }
                 let empty = first_non_comment_named_child(body).is_none();
                 let commented = has_comment_inside(body)
                     || has_comment_in_range(node, body.start_byte(), body.end_byte());
@@ -1977,7 +2063,68 @@ fn scan_node_for_stats(
                     stats.error_handler_count += 1;
                 }
                 scan_body_stats(body, bytes, in_test, stats, ctx, sem);
+                ctx.promise_vars = saved_promise_vars;
+                ctx.promise_fns = saved_promise_fns;
             }
+            return;
+        }
+        "statement_block" => {
+            let saved_promise_vars = ctx.promise_vars.clone();
+            let saved_promise_fns = ctx.promise_fns.clone();
+            scan_body_stats(node, bytes, in_test, stats, ctx, sem);
+            ctx.promise_vars = saved_promise_vars;
+            ctx.promise_fns = saved_promise_fns;
+            return;
+        }
+        "for_statement" | "for_in_statement" => {
+            let saved_promise_vars = ctx.promise_vars.clone();
+            let saved_promise_fns = ctx.promise_fns.clone();
+            if node.kind() == "for_in_statement" {
+                let left = node.child_by_field_name("left");
+                let body = node.child_by_field_name("body");
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    if is_comment_kind(child.kind()) {
+                        continue;
+                    }
+                    if left.is_some_and(|l| l.id() == child.id())
+                        || body.is_some_and(|b| b.id() == child.id())
+                    {
+                        continue;
+                    }
+                    scan_node_for_stats(child, bytes, in_test, stats, ctx, sem);
+                }
+                if let Some(l) = left {
+                    clear_pattern_promise_bindings(l, bytes, ctx);
+                    scan_node_for_stats(l, bytes, in_test, stats, ctx, sem);
+                }
+                if let Some(b) = body {
+                    scan_node_for_stats(b, bytes, in_test, stats, ctx, sem);
+                }
+            } else {
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    if !is_comment_kind(child.kind()) {
+                        scan_node_for_stats(child, bytes, in_test, stats, ctx, sem);
+                    }
+                }
+            }
+            ctx.promise_vars = saved_promise_vars;
+            ctx.promise_fns = saved_promise_fns;
+            return;
+        }
+        "class_declaration" | "class" => {
+            let saved_methods = std::mem::take(&mut ctx.promise_methods);
+            if let Some(b) = node.child_by_field_name("body") {
+                seed_class_promise_methods(b, bytes, &mut ctx.promise_methods);
+            }
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                if !is_comment_kind(child.kind()) {
+                    scan_node_for_stats(child, bytes, in_test, stats, ctx, sem);
+                }
+            }
+            ctx.promise_methods = saved_methods;
             return;
         }
         "if_statement" => {
@@ -2032,7 +2179,11 @@ fn scan_node_for_stats(
                             let (display_recv, fp_key) = func
                                 .child_by_field_name("object")
                                 .map_or((None, "empty .catch() handler".to_string()), |obj| {
-                                    extract_catch_receiver(obj, bytes)
+                                    extract_promise_handler_receiver(
+                                        obj,
+                                        "empty .catch() handler",
+                                        bytes,
+                                    )
                                 });
                             let detail = match display_recv {
                                 Some(r) => format!("empty .catch() handler on `{r}`"),
@@ -2048,6 +2199,51 @@ fn scan_node_for_stats(
                         } else {
                             stats.error_handler_count += 1;
                         }
+                    } else if prop_name == "then" {
+                        if let Some(args) = node.child_by_field_name("arguments")
+                            && let Some(on_rejected) = nth_non_comment_named_child(args, 1)
+                            && let Some(obj) = func.child_by_field_name("object")
+                            && is_promise_then_call(node, obj, bytes, ctx)
+                            && is_empty_uncommented_error_callback(on_rejected, bytes)
+                        {
+                            let prefix = "empty .then() onRejected handler";
+                            let (display_recv, fp_key) =
+                                extract_promise_handler_receiver(obj, prefix, bytes);
+                            let detail = match display_recv {
+                                Some(r) => format!("{prefix} on `{r}`"),
+                                None => prefix.to_string(),
+                            };
+                            sem.primitives.push(make_primitive_with_fp_key(
+                                PrimitiveKind::EmptyErrorSwallow,
+                                node_span(node),
+                                in_test,
+                                &fp_key,
+                                detail,
+                            ));
+                        }
+                    } else if !in_test
+                        && is_predicate_array_method(prop_name)
+                        && let Some(args) = node.child_by_field_name("arguments")
+                        && let Some(first_arg) = nth_non_comment_named_child(args, 0)
+                        && is_ts_fn_value(unwrap_ts_fn_value(first_arg))
+                    {
+                        scan_node_for_stats(func, bytes, in_test, stats, ctx, sem);
+                        scan_predicate_callback(
+                            prop_name, first_arg, bytes, in_test, stats, ctx, sem,
+                        );
+                        let mut ac = args.walk();
+                        let mut seen_first = false;
+                        for arg in args.named_children(&mut ac) {
+                            if is_comment_kind(arg.kind()) {
+                                continue;
+                            }
+                            if !seen_first {
+                                seen_first = true;
+                                continue;
+                            }
+                            scan_node_for_stats(arg, bytes, in_test, stats, ctx, sem);
+                        }
+                        return;
                     } else if let Some(obj) = func.child_by_field_name("object") {
                         let obj_text = normalize_ws(node_text(obj, bytes));
                         let is_weak_matcher = matches!(prop_name, "toBeDefined" | "toBeTruthy")
@@ -2124,43 +2320,550 @@ fn is_assertion_callee(callee: &str) -> bool {
         || callee.starts_with("chai.")
 }
 
-fn is_empty_promise_catch(call: Node<'_>, bytes: &[u8]) -> bool {
-    let Some(args) = call.child_by_field_name("arguments") else {
+fn nth_non_comment_named_child<'a>(node: Node<'a>, idx: usize) -> Option<Node<'a>> {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .filter(|c| !is_comment_kind(c.kind()))
+        .nth(idx)
+}
+
+fn is_jsx_render_node(node: Node<'_>) -> bool {
+    matches!(
+        unwrap_ts_parens(node).kind(),
+        "jsx_element" | "jsx_self_closing_element" | "jsx_fragment"
+    )
+}
+
+fn contains_jsx_node(node: Node<'_>) -> bool {
+    contains_jsx_node_bounded(node, 0)
+}
+
+fn contains_jsx_node_bounded(node: Node<'_>, depth: u16) -> bool {
+    if depth > 64 {
         return false;
+    }
+    if matches!(
+        node.kind(),
+        "jsx_element" | "jsx_self_closing_element" | "jsx_fragment"
+    ) {
+        return true;
+    }
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .any(|c| contains_jsx_node_bounded(c, depth + 1))
+}
+
+fn is_jsx_display_literal(node: Node<'_>) -> bool {
+    matches!(
+        unwrap_ts_parens(node).kind(),
+        "string"
+            | "template_string"
+            | "number"
+            | "object"
+            | "array"
+            | "null"
+            | "undefined"
+            | "arrow_function"
+            | "function_expression"
+    )
+}
+
+fn jsx_root_tag_hash(node: Node<'_>, bytes: &[u8]) -> u64 {
+    let n = unwrap_ts_parens(node);
+    let tag_text = match n.kind() {
+        "jsx_self_closing_element" => n
+            .child_by_field_name("name")
+            .map(|t| normalize_ws(node_text(t, bytes))),
+        "jsx_element" => n
+            .child_by_field_name("open_tag")
+            .and_then(|o| o.child_by_field_name("name"))
+            .map(|t| normalize_ws(node_text(t, bytes))),
+        _ => None,
     };
-    let Some(cb) = args.named_child(0) else {
-        return false;
+    let key = tag_text
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| normalize_ws(node_text(n, bytes)));
+    fnv1a_64_str(&key)
+}
+
+fn peel_jsx_logical_cond<'a>(
+    node: Node<'a>,
+    bytes: &[u8],
+) -> Option<(ConditionExpr, String, Node<'a>)> {
+    let n = unwrap_ts_parens(node);
+    if n.kind() != "binary_expression" {
+        return None;
+    }
+    let (Some(op_n), Some(left), Some(right)) = (
+        n.child_by_field_name("operator"),
+        n.child_by_field_name("left"),
+        n.child_by_field_name("right"),
+    ) else {
+        return None;
     };
+    let op = node_text(op_n, bytes).trim();
+    if op == "&&" && is_jsx_render_node(right) {
+        if contains_jsx_node(left) || is_jsx_display_literal(left) {
+            return None;
+        }
+        let raw = strip_outer_parens(&normalize_ws(node_text(left, bytes))).to_string();
+        return Some((parse_condition_expr(left, bytes), raw, right));
+    }
+    if matches!(op, "&&" | "||")
+        && let Some((rhs_expr, rhs_raw, jsx_leaf)) = peel_jsx_logical_cond(right, bytes)
+    {
+        if contains_jsx_node(left) || is_jsx_display_literal(left) {
+            return None;
+        }
+        let left_norm = normalize_ws(node_text(left, bytes));
+        let left_raw = strip_outer_parens(&left_norm);
+        let logical_op = if op == "&&" {
+            LogicalOp::And
+        } else {
+            LogicalOp::Or
+        };
+        return Some((
+            ConditionExpr::Logical {
+                op: logical_op,
+                left: Box::new(parse_condition_expr(left, bytes)),
+                right: Box::new(rhs_expr),
+            },
+            format!("{left_raw} {op} {rhs_raw}"),
+            jsx_leaf,
+        ));
+    }
+    None
+}
+
+fn extract_jsx_render_condition(expr_node: Node<'_>, bytes: &[u8]) -> Option<ConditionInfo> {
+    let (expr, raw, jsx_leaf) = peel_jsx_logical_cond(expr_node, bytes)?;
+    Some(ConditionInfo {
+        line: expr_node.start_position().row + 1,
+        end_line: expr_node.end_position().row + 1,
+        kind: ConditionKind::Branch,
+        raw,
+        action: "render".to_string(),
+        consequence_hash: jsx_root_tag_hash(jsx_leaf, bytes),
+        alternative_hash: None,
+        fallthrough_hash: None,
+        expr,
+    })
+}
+
+fn is_predicate_array_method(name: &str) -> bool {
+    matches!(
+        name,
+        "filter" | "find" | "findLast" | "findIndex" | "findLastIndex" | "some" | "every"
+    )
+}
+
+fn scan_predicate_callback(
+    method: &str,
+    cb: Node<'_>,
+    bytes: &[u8],
+    in_test: bool,
+    stats: &mut BodyStats,
+    ctx: &TsCtx,
+    sem: &mut FileSemantics,
+) {
+    let fn_node = unwrap_ts_fn_value(cb);
+    if !is_ts_fn_value(fn_node) {
+        return;
+    }
+    let Some(body) = fn_node.child_by_field_name("body") else {
+        return;
+    };
+    let mut cb_ctx = ctx.clone();
+    cb_ctx.in_async = has_ts_async_modifier(fn_node);
+    seed_fn_params_promise_vars(fn_node, bytes, &mut cb_ctx);
+    let saved_conds = stats.conditions.len();
+    let saved_arith = stats.arith_ops.len();
+    let saved_sel = stats.selections.len();
+    let saved_guards = stats.guard_count;
+    if body.kind() == "statement_block" {
+        scan_body_stats(body, bytes, in_test, stats, &mut cb_ctx, sem);
+    } else {
+        if !in_test
+            && let Some(cond) = extract_return_condition_info(body, body, bytes)
+        {
+            stats.conditions.push(cond);
+        }
+        scan_node_for_stats(body, bytes, in_test, stats, &mut cb_ctx, sem);
+    }
+    let mut retained = Vec::new();
+    for mut cond in stats.conditions.drain(saved_conds..) {
+        if cond.kind == ConditionKind::Return {
+            if cond.action == "return" {
+                cond.action = method.to_string();
+            }
+            retained.push(cond);
+        }
+    }
+    stats.conditions.extend(retained);
+    stats.arith_ops.truncate(saved_arith);
+    stats.selections.truncate(saved_sel);
+    stats.guard_count = saved_guards;
+}
+
+fn is_empty_uncommented_error_callback(cb: Node<'_>, bytes: &[u8]) -> bool {
+    let node = unwrap_ts_fn_value(cb);
     if !matches!(
-        cb.kind(),
+        node.kind(),
         "arrow_function" | "function_expression" | "function"
     ) {
         return false;
     }
-    let Some(body) = cb.child_by_field_name("body") else {
+    let Some(body) = node.child_by_field_name("body") else {
         return false;
     };
     if body.kind() == "statement_block" {
         let empty = first_non_comment_named_child(body).is_none();
         let commented = has_comment_inside(body)
-            || has_comment_in_range(cb, body.start_byte(), body.end_byte());
+            || has_comment_in_range(node, body.start_byte(), body.end_byte());
         return empty && !commented;
     }
-    // `.catch(() => undefined)` / `.catch(() => void 0)`
+    let unwrapped_body = unwrap_ts_fn_value(body);
     matches!(
-        normalize_ws(node_text(body, bytes)).as_str(),
+        normalize_ws(node_text(unwrapped_body, bytes)).as_str(),
         "undefined" | "void 0"
     )
 }
 
-fn extract_catch_receiver(obj: Node<'_>, bytes: &[u8]) -> (Option<String>, String) {
+fn is_empty_promise_catch(call: Node<'_>, bytes: &[u8]) -> bool {
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return false;
+    };
+    let Some(cb) = nth_non_comment_named_child(args, 0) else {
+        return false;
+    };
+    is_empty_uncommented_error_callback(cb, bytes)
+}
+
+fn is_promise_type_annotation(type_ann: Node<'_>, bytes: &[u8]) -> bool {
+    let (_, inner_opt) = type_annotation_info(type_ann, bytes);
+    let Some(inner) = inner_opt else {
+        return false;
+    };
+    let ty = unwrap_ts_type_parens(inner);
+    let name_text = match ty.kind() {
+        "generic_type" => ty
+            .child_by_field_name("name")
+            .or_else(|| first_non_comment_named_child(ty))
+            .map(|n| normalize_ws(node_text(n, bytes)))
+            .unwrap_or_default(),
+        "type_identifier" | "nested_type_identifier" => normalize_ws(node_text(ty, bytes)),
+        _ => return false,
+    };
+    matches!(
+        name_text.as_str(),
+        "Promise" | "PromiseLike" | "globalThis.Promise" | "globalThis.PromiseLike"
+    )
+}
+
+fn is_ts_generator_node(node: Node<'_>) -> bool {
+    if matches!(
+        node.kind(),
+        "generator_function_declaration" | "generator_function"
+    ) {
+        return true;
+    }
+    if node.kind() == "method_definition" {
+        let mut cursor = node.walk();
+        return node.children(&mut cursor).any(|c| c.kind() == "*");
+    }
+    false
+}
+
+fn has_ts_static_modifier(node: Node<'_>) -> bool {
+    let mut cursor = node.walk();
+    node.children(&mut cursor).any(|c| c.kind() == "static")
+}
+
+fn is_promise_fn_node(fn_node: Node<'_>, bytes: &[u8]) -> bool {
+    if is_ts_generator_node(fn_node) {
+        return false;
+    }
+    if has_ts_async_modifier(fn_node) {
+        return true;
+    }
+    fn_node
+        .child_by_field_name("return_type")
+        .is_some_and(|rt| is_promise_type_annotation(rt, bytes))
+}
+
+fn seed_class_promise_methods(
+    class_body: Node<'_>,
+    bytes: &[u8],
+    out: &mut HashSet<String>,
+) {
+    let mut cursor = class_body.walk();
+    for child in class_body.named_children(&mut cursor) {
+        if has_ts_static_modifier(child) {
+            continue;
+        }
+        match child.kind() {
+            "method_definition" => {
+                if is_promise_fn_node(child, bytes)
+                    && let Some(name_node) = child.child_by_field_name("name")
+                {
+                    let name = normalize_ws(node_text(name_node, bytes));
+                    if !name.is_empty() {
+                        out.insert(name);
+                    }
+                }
+            }
+            "public_field_definition" | "field_definition" => {
+                if let (Some(name_node), Some(val)) = (
+                    child.child_by_field_name("name"),
+                    child.child_by_field_name("value"),
+                ) {
+                    let fn_node = unwrap_ts_fn_value(val);
+                    if is_ts_fn_value(fn_node) && is_promise_fn_node(fn_node, bytes) {
+                        let name = normalize_ws(node_text(name_node, bytes));
+                        if !name.is_empty() {
+                            out.insert(name);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn seed_scope_promise_fns(container: Node<'_>, bytes: &[u8], ctx: &mut TsCtx) {
+    let mut cursor = container.walk();
+    for child in container.named_children(&mut cursor) {
+        let target = if child.kind() == "export_statement" {
+            let mut ec = child.walk();
+            child.named_children(&mut ec).find(|c| {
+                matches!(
+                    c.kind(),
+                    "function_declaration"
+                        | "generator_function_declaration"
+                        | "lexical_declaration"
+                        | "variable_declaration"
+                )
+            })
+        } else {
+            Some(child)
+        };
+        let Some(decl) = target else {
+            continue;
+        };
+        match decl.kind() {
+            "function_declaration" | "generator_function_declaration" => {
+                if let Some(name_node) = decl.child_by_field_name("name") {
+                    let name = node_text(name_node, bytes).to_string();
+                    if is_promise_fn_node(decl, bytes) {
+                        ctx.promise_fns.insert(name);
+                    } else {
+                        ctx.promise_fns.remove(&name);
+                    }
+                }
+            }
+            "lexical_declaration" | "variable_declaration" => {
+                let mut dc = decl.walk();
+                for item in decl.named_children(&mut dc) {
+                    if item.kind() != "variable_declarator" {
+                        continue;
+                    }
+                    let (Some(name_node), Some(val)) = (
+                        item.child_by_field_name("name"),
+                        item.child_by_field_name("value"),
+                    ) else {
+                        continue;
+                    };
+                    if name_node.kind() != "identifier" {
+                        continue;
+                    }
+                    let fn_node = unwrap_ts_fn_value(val);
+                    if is_ts_fn_value(fn_node) {
+                        let name = node_text(name_node, bytes).to_string();
+                        if is_promise_fn_node(fn_node, bytes) {
+                            ctx.promise_fns.insert(name);
+                        } else {
+                            ctx.promise_fns.remove(&name);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn clear_pattern_promise_bindings(node: Node<'_>, bytes: &[u8], ctx: &mut TsCtx) {
+    match node.kind() {
+        "identifier" | "shorthand_property_identifier_pattern" => {
+            let name = node_text(node, bytes);
+            ctx.promise_vars.remove(name);
+            ctx.promise_fns.remove(name);
+        }
+        "pair_pattern" => {
+            if let Some(val) = node.child_by_field_name("value") {
+                clear_pattern_promise_bindings(val, bytes, ctx);
+            }
+        }
+        "assignment_pattern" | "object_assignment_pattern" => {
+            if let Some(left) = node.child_by_field_name("left") {
+                clear_pattern_promise_bindings(left, bytes, ctx);
+            }
+        }
+        "required_parameter" | "optional_parameter" => {
+            if let Some(pat) = node.child_by_field_name("pattern") {
+                clear_pattern_promise_bindings(pat, bytes, ctx);
+            }
+        }
+        "object_pattern" | "array_pattern" | "rest_pattern" => {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                if !is_comment_kind(child.kind()) {
+                    clear_pattern_promise_bindings(child, bytes, ctx);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn seed_fn_params_promise_vars(fn_node: Node<'_>, bytes: &[u8], ctx: &mut TsCtx) {
+    if let Some(param) = fn_node.child_by_field_name("parameter") {
+        clear_pattern_promise_bindings(param, bytes, ctx);
+    }
+    let Some(params) = fn_node.child_by_field_name("parameters") else {
+        return;
+    };
+    let mut cursor = params.walk();
+    for param in params.named_children(&mut cursor) {
+        if is_comment_kind(param.kind()) {
+            continue;
+        }
+        let pat = param.child_by_field_name("pattern").unwrap_or(param);
+        if pat.kind() != "identifier" {
+            clear_pattern_promise_bindings(pat, bytes, ctx);
+            continue;
+        }
+        let name = node_text(pat, bytes).to_string();
+        let is_promise = param
+            .child_by_field_name("type")
+            .is_some_and(|t| is_promise_type_annotation(t, bytes));
+        if is_promise {
+            ctx.promise_vars.insert(name.clone());
+        } else {
+            ctx.promise_vars.remove(&name);
+        }
+        ctx.promise_fns.remove(&name);
+    }
+}
+
+fn parent_proves_promise(call: Node<'_>, bytes: &[u8]) -> bool {
+    let mut cur = call;
+    while let Some(parent) = cur.parent() {
+        match parent.kind() {
+            "parenthesized_expression"
+            | "as_expression"
+            | "satisfies_expression"
+            | "non_null_expression"
+            | "type_assertion" => {
+                cur = parent;
+            }
+            "await_expression" => return true,
+            "member_expression" => {
+                return parent
+                    .child_by_field_name("object")
+                    .is_some_and(|o| o.id() == cur.id())
+                    && parent
+                        .child_by_field_name("property")
+                        .is_some_and(|p| matches!(node_text(p, bytes), "catch" | "finally"));
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn is_promise_expr(node: Node<'_>, bytes: &[u8], ctx: &TsCtx, depth: u8) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    let n = unwrap_ts_fn_value(node);
+    match n.kind() {
+        "identifier" => ctx.promise_vars.contains(node_text(n, bytes)),
+        "new_expression" => n.child_by_field_name("constructor").is_some_and(|ctor| {
+            let text = normalize_ws(node_text(unwrap_ts_fn_value(ctor), bytes));
+            matches!(text.as_str(), "Promise" | "globalThis.Promise")
+        }),
+        "call_expression" => {
+            let Some(func) = n.child_by_field_name("function") else {
+                return false;
+            };
+            let uf = unwrap_ts_fn_value(func);
+            if is_ts_fn_value(uf) {
+                return is_promise_fn_node(uf, bytes);
+            }
+            match uf.kind() {
+                "identifier" => {
+                    let name = node_text(uf, bytes);
+                    name == "fetch" || ctx.promise_fns.contains(name)
+                }
+                "member_expression" => {
+                    let (Some(obj), Some(prop)) = (
+                        uf.child_by_field_name("object"),
+                        uf.child_by_field_name("property"),
+                    ) else {
+                        return false;
+                    };
+                    let uobj = unwrap_ts_fn_value(obj);
+                    let obj_text = normalize_ws(node_text(uobj, bytes));
+                    let prop_name = node_text(prop, bytes);
+                    if matches!(obj_text.as_str(), "Promise" | "globalThis.Promise")
+                        && matches!(
+                            prop_name,
+                            "resolve" | "reject" | "all" | "allSettled" | "any" | "race" | "try"
+                        )
+                    {
+                        return true;
+                    }
+                    if matches!(obj_text.as_str(), "globalThis" | "window" | "self")
+                        && prop_name == "fetch"
+                    {
+                        return true;
+                    }
+                    if uobj.kind() == "this" && ctx.promise_methods.contains(prop_name) {
+                        return true;
+                    }
+                    if matches!(prop_name, "catch" | "finally") {
+                        return true;
+                    }
+                    if prop_name == "then" {
+                        return is_promise_expr(uobj, bytes, ctx, depth + 1);
+                    }
+                    false
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn is_promise_then_call(call: Node<'_>, obj: Node<'_>, bytes: &[u8], ctx: &TsCtx) -> bool {
+    parent_proves_promise(call, bytes) || is_promise_expr(obj, bytes, ctx, 0)
+}
+
+fn extract_promise_handler_receiver(
+    obj: Node<'_>,
+    prefix: &str,
+    bytes: &[u8],
+) -> (Option<String>, String) {
     let unwrapped = unwrap_ts_parens(obj);
     let mut parts = Vec::new();
     collect_catch_callee_chain(unwrapped, bytes, &mut parts);
     let fp_key = if parts.is_empty() || parts.as_slice() == ["<iife>"] {
-        "empty .catch() handler".to_string()
+        prefix.to_string()
     } else {
-        format!("empty .catch() handler:{}", parts.join("."))
+        format!("{prefix}:{}", parts.join("."))
     };
     let is_anon_iife = unwrapped.kind() == "call_expression"
         && unwrapped.child_by_field_name("function").is_some_and(|f| {
@@ -2428,12 +3131,8 @@ fn ts_static_sql_text(node: Node<'_>, bytes: &[u8]) -> Option<String> {
     }
 }
 
-fn seed_scope_vars(
-    container: Node<'_>,
-    bytes: &[u8],
-    vars: &mut HashMap<String, LocalVarKind>,
-    sql_vars: &mut std::collections::HashSet<String>,
-) {
+fn seed_scope_vars(container: Node<'_>, bytes: &[u8], ctx: &mut TsCtx) {
+    seed_scope_promise_fns(container, bytes, ctx);
     let mut cursor = container.walk();
     for child in container.named_children(&mut cursor) {
         let decl = match child.kind() {
@@ -2450,36 +3149,52 @@ fn seed_scope_vars(
             let mut dc = d.walk();
             for item in d.named_children(&mut dc) {
                 if item.kind() == "variable_declarator" {
-                    record_ts_var(item, bytes, vars, sql_vars);
+                    record_ts_var(item, bytes, ctx);
                 }
             }
         }
     }
 }
 
-fn record_ts_var(
-    declarator: Node<'_>,
-    bytes: &[u8],
-    vars: &mut HashMap<String, LocalVarKind>,
-    sql_vars: &mut std::collections::HashSet<String>,
-) {
-    let (Some(name_node), Some(val)) = (
-        declarator.child_by_field_name("name"),
-        declarator.child_by_field_name("value"),
-    ) else {
+fn record_ts_var(declarator: Node<'_>, bytes: &[u8], ctx: &mut TsCtx) {
+    let Some(name_node) = declarator.child_by_field_name("name") else {
         return;
     };
     if name_node.kind() != "identifier" {
+        clear_pattern_promise_bindings(name_node, bytes, ctx);
         return;
     }
     let name = node_text(name_node, bytes).to_string();
-    let kind = classify_ts_expr(val, bytes, vars);
+    let typed_promise = declarator
+        .child_by_field_name("type")
+        .is_some_and(|t| is_promise_type_annotation(t, bytes));
+    let Some(val) = declarator.child_by_field_name("value") else {
+        if typed_promise {
+            ctx.promise_vars.insert(name.clone());
+        } else {
+            ctx.promise_vars.remove(&name);
+        }
+        ctx.promise_fns.remove(&name);
+        return;
+    };
+    let kind = classify_ts_expr(val, bytes, &ctx.vars);
     if ts_static_sql_text(val, bytes).is_some() {
-        sql_vars.insert(name.clone());
+        ctx.sql_vars.insert(name.clone());
     } else {
-        sql_vars.remove(&name);
+        ctx.sql_vars.remove(&name);
     }
-    vars.insert(name, kind);
+    if typed_promise || is_promise_expr(val, bytes, ctx, 0) {
+        ctx.promise_vars.insert(name.clone());
+    } else {
+        ctx.promise_vars.remove(&name);
+    }
+    let fn_node = unwrap_ts_fn_value(val);
+    if is_ts_fn_value(fn_node) && is_promise_fn_node(fn_node, bytes) {
+        ctx.promise_fns.insert(name.clone());
+    } else {
+        ctx.promise_fns.remove(&name);
+    }
+    ctx.vars.insert(name, kind);
 }
 
 fn is_ts_static_or_placeholder(

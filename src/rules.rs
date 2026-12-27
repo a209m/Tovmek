@@ -9,7 +9,9 @@ use crate::ir::{
     ArithOp, ConditionExpr, ConditionInfo, ConditionKind, ExprSlot, IgnoreDirective, LogicalOp,
     PrimitiveKind, Visibility,
 };
-use crate::lang::cond::{InversionKind, detect_literal_changing_range_inversion, expr_refs};
+use crate::lang::cond::{
+    InversionKind, detect_literal_changing_range_inversion, expr_refs, find_boolean_witness,
+};
 use crate::lang::expr::{has_any_word, has_domain_arith_word};
 use crate::line_diff::LineDiffSummary;
 
@@ -441,7 +443,14 @@ fn error_handler_moved_to_helper(
 fn format_condition_snippet(c: &ConditionInfo) -> String {
     match c.kind {
         ConditionKind::Guard => format!("if ({}) -> {}", c.raw, c.action),
+        ConditionKind::Branch if c.action == "render" && c.alternative_hash.is_some() => {
+            format!("{} ? <JSX> : ...", c.raw)
+        }
+        ConditionKind::Branch if c.action == "render" => format!("{} && <JSX>", c.raw),
         ConditionKind::Branch => format!("if ({})", c.raw),
+        ConditionKind::Return if c.action != "return" => {
+            format!(".{}(... => {})", c.action, c.raw)
+        }
         ConditionKind::Return => format!("return {}", c.raw),
     }
 }
@@ -449,9 +458,46 @@ fn format_condition_snippet(c: &ConditionInfo) -> String {
 fn format_guard_context(c: &ConditionInfo, sym_name: &str) -> String {
     match c.kind {
         ConditionKind::Guard => format!("early-exit guard (`{}`) in `{sym_name}`", c.action),
+        ConditionKind::Branch if c.action == "render" => {
+            format!("JSX conditional render in `{sym_name}`")
+        }
         ConditionKind::Branch => format!("conditional branch in `{sym_name}`"),
+        ConditionKind::Return if c.action != "return" => {
+            format!(".{}() callback predicate in `{sym_name}`", c.action)
+        }
         ConditionKind::Return => format!("return predicate in `{sym_name}`"),
     }
+}
+
+fn format_inversion_check(sym_name: &str, old: &ConditionInfo, new: &ConditionInfo) -> String {
+    if let Some(w) = find_boolean_witness(&old.expr, &new.expr) {
+        let parts: Vec<String> = w
+            .assignments
+            .iter()
+            .map(|(atom, val)| {
+                if atom.contains(['=', '<', '>', ' ']) {
+                    format!("`{atom}` is {val}")
+                } else {
+                    format!("{atom}={val}")
+                }
+            })
+            .collect();
+        let subject = if new.kind == ConditionKind::Return {
+            "result"
+        } else {
+            "condition"
+        };
+        return format!(
+            "Try {} — {subject} changes from {} to {}.",
+            parts.join(", "),
+            w.old_result,
+            w.new_result
+        );
+    }
+    format!(
+        "Test `{sym_name}` with both truthy and falsy cases of `{}` to verify the inverted polarity.",
+        new.raw
+    )
 }
 
 pub struct RuleFileInput<'a> {
@@ -1196,9 +1242,10 @@ pub fn evaluate_file_rules_with_config(
                                     &sym.qualified_name,
                                 )),
                                 rationale,
-                                suggested_check: format!(
-                                    "Test `{}` with both truthy and falsy cases of `{}` to verify the inverted polarity.",
-                                    sym.qualified_name, cc.new.raw
+                                suggested_check: format_inversion_check(
+                                    &sym.qualified_name,
+                                    &cc.old,
+                                    &cc.new,
                                 ),
                             };
                             push_if_allowed(

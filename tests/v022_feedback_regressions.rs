@@ -497,8 +497,8 @@ fn boolean_return_expressions_across_languages() {
         (
             "src/cb.ts",
             Lang::TypeScript,
-            "export function f(items: any[]) {\n  return items.filter(x => x.a && x.b);\n}\n",
-            "export function f(items: any[]) {\n  return items.filter(x => x.a || x.b);\n}\n",
+            "export function f(items: any[]) {\n  return items.map(x => x.name || \"anon\");\n}\n",
+            "export function f(items: any[]) {\n  return items.map(x => x.name || \"guest\");\n}\n",
         ),
     ];
     for (path, lang, old_src, new_src) in neg_cases {
