@@ -1923,8 +1923,7 @@ fn scan_node_for_stats(
                 node.child_by_field_name("consequence"),
                 node.child_by_field_name("alternative"),
             ) {
-                let mut info =
-                    extract_condition_info(node, cond, cons, Some(alt), false, bytes);
+                let mut info = extract_condition_info(node, cond, cons, Some(alt), false, bytes);
                 if contains_jsx_node(cons) || contains_jsx_node(alt) {
                     info.action = "render".to_string();
                 }
@@ -2176,15 +2175,16 @@ fn scan_node_for_stats(
                     let prop_name = node_text(prop, bytes);
                     if prop_name == "catch" {
                         if is_empty_promise_catch(node, bytes) {
-                            let (display_recv, fp_key) = func
-                                .child_by_field_name("object")
-                                .map_or((None, "empty .catch() handler".to_string()), |obj| {
+                            let (display_recv, fp_key) = func.child_by_field_name("object").map_or(
+                                (None, "empty .catch() handler".to_string()),
+                                |obj| {
                                     extract_promise_handler_receiver(
                                         obj,
                                         "empty .catch() handler",
                                         bytes,
                                     )
-                                });
+                                },
+                            );
                             let detail = match display_recv {
                                 Some(r) => format!("empty .catch() handler on `{r}`"),
                                 None => "empty .catch() handler".to_string(),
@@ -2483,9 +2483,7 @@ fn scan_predicate_callback(
     if body.kind() == "statement_block" {
         scan_body_stats(body, bytes, in_test, stats, &mut cb_ctx, sem);
     } else {
-        if !in_test
-            && let Some(cond) = extract_return_condition_info(body, body, bytes)
-        {
+        if !in_test && let Some(cond) = extract_return_condition_info(body, body, bytes) {
             stats.conditions.push(cond);
         }
         scan_node_for_stats(body, bytes, in_test, stats, &mut cb_ctx, sem);
@@ -2591,11 +2589,7 @@ fn is_promise_fn_node(fn_node: Node<'_>, bytes: &[u8]) -> bool {
         .is_some_and(|rt| is_promise_type_annotation(rt, bytes))
 }
 
-fn seed_class_promise_methods(
-    class_body: Node<'_>,
-    bytes: &[u8],
-    out: &mut HashSet<String>,
-) {
+fn seed_class_promise_methods(class_body: Node<'_>, bytes: &[u8], out: &mut HashSet<String>) {
     let mut cursor = class_body.walk();
     for child in class_body.named_children(&mut cursor) {
         if has_ts_static_modifier(child) {

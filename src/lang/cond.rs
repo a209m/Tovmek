@@ -2199,10 +2199,9 @@ fn format_witness_subexpr(expr: &ConditionExpr) -> Option<String> {
         ConditionExpr::MemberOrIdent(s) => (!s.contains('\n')).then(|| s.clone()),
         ConditionExpr::Number { raw, .. } => Some(raw.clone()),
         ConditionExpr::Bool(b) => Some(b.to_string()),
-        ConditionExpr::Other { normalized, .. } => {
-            (!normalized.contains('\n') && normalized.chars().count() <= MAX_WITNESS_ATOM_CHARS)
-                .then(|| normalized.clone())
-        }
+        ConditionExpr::Other { normalized, .. } => (!normalized.contains('\n')
+            && normalized.chars().count() <= MAX_WITNESS_ATOM_CHARS)
+            .then(|| normalized.clone()),
         ConditionExpr::Compare { op, left, right } => {
             let l = format_witness_subexpr(left)?;
             let r = format_witness_subexpr(right)?;
@@ -2219,10 +2218,9 @@ fn format_witness_atom(expr: &ConditionExpr) -> Option<String> {
     }
     match expr {
         ConditionExpr::MemberOrIdent(s) => (!s.contains('\n')).then(|| s.clone()),
-        ConditionExpr::Other { normalized, .. } => {
-            (!normalized.contains('\n') && normalized.chars().count() <= MAX_WITNESS_ATOM_CHARS)
-                .then(|| normalized.clone())
-        }
+        ConditionExpr::Other { normalized, .. } => (!normalized.contains('\n')
+            && normalized.chars().count() <= MAX_WITNESS_ATOM_CHARS)
+            .then(|| normalized.clone()),
         ConditionExpr::Compare { .. } => format_witness_subexpr(expr),
         _ => None,
     }
@@ -2356,14 +2354,10 @@ pub fn find_boolean_witness(old: &ConditionExpr, new: &ConditionExpr) -> Option<
         for atom_j in atoms.iter().skip(i + 1) {
             let conflicts = match (atom_i, atom_j) {
                 (ConditionExpr::Compare { .. }, ConditionExpr::Compare { .. }) => true,
-                (
-                    ConditionExpr::MemberOrIdent(_),
-                    ConditionExpr::Compare { left, right, .. },
-                )
-                | (
-                    ConditionExpr::Compare { left, right, .. },
-                    ConditionExpr::MemberOrIdent(_),
-                ) => is_nullish_expr(left) || is_nullish_expr(right),
+                (ConditionExpr::MemberOrIdent(_), ConditionExpr::Compare { left, right, .. })
+                | (ConditionExpr::Compare { left, right, .. }, ConditionExpr::MemberOrIdent(_)) => {
+                    is_nullish_expr(left) || is_nullish_expr(right)
+                }
                 _ => false,
             };
             if conflicts && !refs_i.is_disjoint(&expr_refs(atom_j)) {

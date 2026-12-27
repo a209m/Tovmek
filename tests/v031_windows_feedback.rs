@@ -363,7 +363,9 @@ fn promise_then_empty_rejection_handler_positives() {
         );
         assert_eq!(swallows[0].severity, Severity::High, "{label}");
         assert!(
-            !findings.iter().any(|f| f.rule_id == "error-handling-weakened"),
+            !findings
+                .iter()
+                .any(|f| f.rule_id == "error-handling-weakened"),
             "{label}: should not double-fire error-handling-weakened: {findings:?}"
         );
     }
@@ -696,7 +698,10 @@ fn condition_inverted_suggested_check_emits_concrete_witnesses_and_fallbacks() {
         "export function gate(a: boolean, b: boolean, c: boolean, d: boolean, e: boolean, g: boolean) {\n  if (a && b && c && d && e && g) { return 1; }\n  return 0;\n}\n",
         "export function gate(a: boolean, b: boolean, c: boolean, d: boolean, e: boolean, g: boolean) {\n  if (!(a && b && c && d && e && g)) { return 1; }\n  return 0;\n}\n",
     );
-    assert!(six.starts_with("Try "), "expected 6-atom witness, got {six:?}");
+    assert!(
+        six.starts_with("Try "),
+        "expected 6-atom witness, got {six:?}"
+    );
 
     // Fallbacks: > 6 atoms, overlapping compare refs, member+null compare, nullish atom, pure compare.
     let fallbacks = [
