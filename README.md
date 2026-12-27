@@ -177,7 +177,7 @@ If `tovmek` is on your `PATH`, add this to `.pre-commit-config.yaml` to run `tov
 ```yaml
 repos:
   - repo: https://github.com/a209m/Tovmek
-    rev: v0.3.0
+    rev: v0.3.1
     hooks:
       - id: tovmek-check
 ```
@@ -210,9 +210,9 @@ Minimal GitHub Actions PR gate (using the root [action.yml](action.yml)):
 - uses: actions/checkout@v4
   with:
     fetch-depth: 0
-- uses: a209m/Tovmek@v0.3.0
+- uses: a209m/Tovmek@v0.3.1
   with:
-    version: v0.3.0
+    version: v0.3.1
     range: origin/${{ github.base_ref }}..HEAD
     fail-on: high
     sarif-file: tovmek.sarif

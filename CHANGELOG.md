@@ -2,6 +2,15 @@
 
 All notable changes to `tovmek` are documented in this file.
 
+## [0.3.1] - 2026-12-27
+
+Release performance optimizations (~35% faster release parse/extract) and macOS Intel CI benchmark budget calibration.
+
+### Changed
+- **Release optimization & parse throughput (`Cargo.toml`, `src/parse.rs`, `src/lib.rs`):** switched `[profile.release]` from `opt-level = "z"` to `opt-level = 2` (binary remains under 20 MB vs. 25 MB cap), flattened `parallel_parse_extract` old/new parse tasks with per-worker cached `Lang` and `parser.reset()` on aborted `None` parses, and dropped `FileSemantics` buffers in parallel immediately after clustering.
+- **Lossless extraction & delta fast paths (`src/lang/{mod,cond,ts,py,go,java,csharp,php,ruby,c_cpp}.rs`, `src/delta.rs`):** replaced `collect_normalized_tokens` stack traversal with in-place `TreeCursor` DFS, added zero-allocation `contains_ascii_ci` and lossless comment/directive/import early-return guards, added O(1) `extract_return_condition_info` pre-checks, and computed `call_targets_from_tokens` lazily only for files with negative guard/error-handler deltas (with exact-index Stage-B backfill).
+- **CI benchmark budget (`examples/bench_spike.rs`):** raised `macos` + `x86_64` (`macos-15-intel`) median wall-time budget to `450 ms` while keeping `arm64` macOS at `350 ms`.
+
 ## [0.3.0] - 2026-12-27
 
 End-to-end QA audit release resolving `B01`–`B30` across extraction parity, diff-delta accuracy, security/SQL/CI-gate precision, output format parity, ingest safety, and TUI reliability.
