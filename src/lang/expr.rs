@@ -256,6 +256,11 @@ fn is_string_like_kind(kind: &str) -> bool {
             | "char_literal"
             | "rune_literal"
             | "concatenated_string"
+            | "encapsed_string"
+            | "heredoc"
+            | "nowdoc"
+            | "verbatim_string_literal"
+            | "interpolated_string_expression"
     )
 }
 
@@ -314,13 +319,38 @@ fn is_string_producing_call(node: Node<'_>, bytes: &[u8]) -> bool {
         return matches!(node_text(f, bytes).trim(), "String" | "str");
     }
     if let Some((_, method)) = member_parts(f, bytes) {
-        return matches!(method, "toString" | "to_string");
+        return matches!(
+            method,
+            "toString"
+                | "to_string"
+                | "join"
+                | "trim"
+                | "trimStart"
+                | "trimEnd"
+                | "toLowerCase"
+                | "toUpperCase"
+                | "substring"
+                | "substr"
+                | "padStart"
+                | "padEnd"
+                | "lower"
+                | "upper"
+                | "strip"
+                | "lstrip"
+                | "rstrip"
+                | "format"
+                | "to_lowercase"
+                | "to_uppercase"
+        );
     }
     false
 }
 
 fn binary_parts<'a, 'b>(node: Node<'a>, bytes: &'b [u8]) -> Option<(Node<'a>, &'b str, Node<'a>)> {
-    if !matches!(node.kind(), "binary_expression" | "binary_operator") {
+    if !matches!(
+        node.kind(),
+        "binary_expression" | "binary_operator" | "binary"
+    ) {
         return None;
     }
     let left = node.child_by_field_name("left")?;
@@ -338,6 +368,74 @@ fn is_string_like_expr(node: Node<'_>, bytes: &[u8]) -> bool {
         return is_string_like_expr(left, bytes) || is_string_like_expr(right, bytes);
     }
     false
+}
+
+fn last_ident_word(text: &str) -> Option<String> {
+    let mut word = String::new();
+    let mut last = None;
+    let chars: Vec<char> = text.chars().collect();
+    for (i, &ch) in chars.iter().enumerate() {
+        if !ch.is_ascii_alphanumeric() {
+            if !word.is_empty() {
+                last = Some(std::mem::take(&mut word));
+            }
+            continue;
+        }
+        if ch.is_ascii_uppercase() && i > 0 {
+            let prev = chars[i - 1];
+            let next_lower = chars.get(i + 1).is_some_and(|c| c.is_ascii_lowercase());
+            if (prev.is_ascii_lowercase()
+                || prev.is_ascii_digit()
+                || (prev.is_ascii_uppercase() && next_lower))
+                && !word.is_empty()
+            {
+                last = Some(std::mem::take(&mut word));
+            }
+        }
+        word.push(ch.to_ascii_lowercase());
+    }
+    if !word.is_empty() {
+        last = Some(word);
+    }
+    last
+}
+
+fn is_path_div(left: Node<'_>, right: Node<'_>, bytes: &[u8]) -> bool {
+    if is_path_expr(left, bytes) {
+        return true;
+    }
+    let left_txt = node_text(unwrap_parens(left), bytes);
+    let left_ok = last_ident_word(left_txt).is_some_and(|w| {
+        matches!(
+            w.as_str(),
+            "path"
+                | "dir"
+                | "root"
+                | "folder"
+                | "basedir"
+                | "workdir"
+                | "tmpdir"
+                | "homedir"
+                | "parent"
+        )
+    }) || matches!(
+        left_txt.trim().to_ascii_lowercase().as_str(),
+        "basedir" | "workdir" | "tmpdir" | "homedir"
+    );
+    if !left_ok {
+        return false;
+    }
+    let r = unwrap_parens(right);
+    if is_string_like_expr(r, bytes) {
+        return true;
+    }
+    let right_txt = node_text(r, bytes);
+    last_ident_word(right_txt).is_some_and(|w| {
+        matches!(
+            w.as_str(),
+            "path" | "dir" | "file" | "filename" | "name" | "ext" | "subdir" | "segment"
+        )
+    })
 }
 
 fn is_path_expr(node: Node<'_>, bytes: &[u8]) -> bool {
@@ -667,7 +765,7 @@ fn extract_slot_and_stmt(
 
 pub fn scan_arith_node(node: Node<'_>, bytes: &[u8], out: &mut Vec<ArithOpInfo>) {
     match node.kind() {
-        "binary_expression" | "binary_operator" => {
+        "binary_expression" | "binary_operator" | "binary" => {
             let Some(op_n) = node.child_by_field_name("operator") else {
                 return;
             };
@@ -683,7 +781,13 @@ pub fn scan_arith_node(node: Node<'_>, bytes: &[u8], out: &mut Vec<ArithOpInfo>)
             if is_string_like_expr(left, bytes) || is_string_like_expr(right, bytes) {
                 return;
             }
-            if op == ArithOp::Div && is_path_expr(left, bytes) {
+            if op == ArithOp::Mul
+                && (matches!(unwrap_parens(left).kind(), "list" | "tuple")
+                    || matches!(unwrap_parens(right).kind(), "list" | "tuple"))
+            {
+                return;
+            }
+            if op == ArithOp::Div && is_path_div(left, right, bytes) {
                 return;
             }
             let (canon_op, left_s, right_s) = canonicalize_arith_pair(op, left, right, bytes);
@@ -1292,20 +1396,22 @@ pub fn scan_selection_node(
 
     // Collection method calls.
     let kind = match method {
-        "at" if pos_args.len() == 1 => {
+        "at" | "get" if pos_args.len() == 1 => {
             let idx = unwrap_parens(pos_args[0]);
             if is_string_like_kind(idx.kind()) {
                 return;
             }
+            let col = normalize_collection_text(obj, bytes);
             if is_index_zero(idx, bytes) {
                 SelectionKind::First
-            } else if is_index_neg_one(idx, bytes) {
+            } else if is_index_last(idx, &col, bytes) {
                 SelectionKind::Last
-            } else {
+            } else if method == "at" || const_int_index(&norm_expr_text(node, bytes)).is_some() {
                 SelectionKind::Index
+            } else {
+                return;
             }
         }
-        "get" if pos_args.len() == 1 && is_index_zero(pos_args[0], bytes) => SelectionKind::First,
         "first" | "next" if pos_args.is_empty() => SelectionKind::First,
         "last" | "next_back" if pos_args.is_empty() => SelectionKind::Last,
         "min" if pos_args.is_empty() => SelectionKind::Min,
@@ -1524,6 +1630,49 @@ fn selection_slots_compatible(old: &SelectionInfo, new: &SelectionInfo) -> bool 
     }
 }
 
+fn const_int_index(raw: &str) -> Option<usize> {
+    let s = raw.trim();
+    let inner = if s.ends_with(']')
+        && let Some(pos) = s.rfind('[')
+    {
+        s.strip_suffix(']')?.get(pos + 1..)?
+    } else {
+        let pos = s.rfind(".at(").or_else(|| s.rfind(".get("))?;
+        let paren = s[pos..].find('(')? + pos;
+        s.strip_suffix(')')?.get(paren + 1..)?
+    };
+    let trimmed = inner.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    trimmed.parse::<usize>().ok()
+}
+
+fn selection_exact_match(a: &SelectionInfo, b: &SelectionInfo) -> bool {
+    if a.collection != b.collection || a.kind != b.kind {
+        return false;
+    }
+    if a.kind == SelectionKind::Index
+        && let (Some(ia), Some(ib)) = (const_int_index(&a.raw), const_int_index(&b.raw))
+    {
+        return ia == ib;
+    }
+    true
+}
+
+fn selection_pairable_info(old: &SelectionInfo, new: &SelectionInfo) -> bool {
+    if old.collection != new.collection {
+        return false;
+    }
+    if matches!(old.kind, SelectionKind::First | SelectionKind::Index)
+        && matches!(new.kind, SelectionKind::First | SelectionKind::Index)
+        && let (Some(oi), Some(ni)) = (const_int_index(&old.raw), const_int_index(&new.raw))
+    {
+        return oi != ni;
+    }
+    selection_kinds_pairable(old.kind, new.kind)
+}
+
 fn selection_kinds_pairable(a: SelectionKind, b: SelectionKind) -> bool {
     if a == b {
         return false;
@@ -1548,10 +1697,10 @@ pub fn diff_selections(old: &[SelectionInfo], new: &[SelectionInfo]) -> Vec<Sele
         let o = &old[0];
         let n = &new[0];
         if o.collection == n.collection {
-            if o.kind == n.kind {
+            if selection_exact_match(o, n) {
                 return Vec::new();
             }
-            if selection_kinds_pairable(o.kind, n.kind) && selection_slots_compatible(o, n) {
+            if selection_pairable_info(o, n) && selection_slots_compatible(o, n) {
                 return vec![SelectionChange {
                     old: o.clone(),
                     new: n.clone(),
@@ -1563,12 +1712,11 @@ pub fn diff_selections(old: &[SelectionInfo], new: &[SelectionInfo]) -> Vec<Sele
     let mut old_used = vec![false; old.len()];
     let mut new_used = vec![false; new.len()];
 
-    // Pass 1a: exact (collection, kind) with same slot.
+    // Pass 1a: exact (collection, kind[, const index]) with same slot.
     for (oi, o) in old.iter().enumerate() {
         for (ni, n) in new.iter().enumerate() {
             if !new_used[ni]
-                && o.collection == n.collection
-                && o.kind == n.kind
+                && selection_exact_match(o, n)
                 && selection_slot_exact(&o.slot, &n.slot)
             {
                 old_used[oi] = true;
@@ -1577,13 +1725,13 @@ pub fn diff_selections(old: &[SelectionInfo], new: &[SelectionInfo]) -> Vec<Sele
             }
         }
     }
-    // Pass 1b: exact (collection, kind) across any slot.
+    // Pass 1b: exact (collection, kind[, const index]) across any slot.
     for (oi, o) in old.iter().enumerate() {
         if old_used[oi] {
             continue;
         }
         for (ni, n) in new.iter().enumerate() {
-            if !new_used[ni] && o.collection == n.collection && o.kind == n.kind {
+            if !new_used[ni] && selection_exact_match(o, n) {
                 old_used[oi] = true;
                 new_used[ni] = true;
                 break;
@@ -1603,11 +1751,7 @@ pub fn diff_selections(old: &[SelectionInfo], new: &[SelectionInfo]) -> Vec<Sele
             continue;
         }
         for (ni, n) in new.iter().enumerate() {
-            if new_used[ni]
-                || o.collection != n.collection
-                || !selection_kinds_pairable(o.kind, n.kind)
-                || !selection_slots_compatible(o, n)
-            {
+            if new_used[ni] || !selection_pairable_info(o, n) || !selection_slots_compatible(o, n) {
                 continue;
             }
             let mut score = 0.0;

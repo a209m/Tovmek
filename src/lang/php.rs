@@ -3,15 +3,17 @@ use std::collections::HashMap;
 use tree_sitter::{Node, Tree};
 
 use crate::ir::{
-    Export, FileSemantics, Import, PrimitiveKind, Symbol, SymbolKind, Visibility, fnv1a_64_str,
-    fnv1a_64_tokens,
+    ArithOpInfo, ConditionInfo, Export, FileSemantics, Import, PrimitiveKind, Symbol, SymbolKind,
+    Visibility, fnv1a_64_str, fnv1a_64_tokens,
 };
 
 use super::{
-    LocalVarKind, collect_normalized_tokens, comment_directive_body, extract_signature,
-    first_non_comment_named_child, has_comment_in_range, has_comment_inside, is_comment_kind,
-    is_placeholder_expr, is_sql_sink_method, is_statically_falsy_condition, is_stub_message,
-    looks_like_sql_text, make_primitive, node_span, node_text, normalize_ws,
+    LocalVarKind, collect_normalized_tokens, comment_directive_body,
+    cond::{extract_condition_info, extract_return_condition_info},
+    expr, extract_signature, first_non_comment_named_child, has_comment_in_range,
+    has_comment_inside, is_comment_kind, is_placeholder_expr, is_sql_sink_method,
+    is_statically_falsy_condition, is_stub_message, looks_like_sql_text, make_primitive, node_span,
+    node_text, normalize_ws,
 };
 
 #[derive(Default)]
@@ -20,11 +22,14 @@ struct BodyStats {
     weak_assertion_count: u32,
     guard_count: u32,
     error_handler_count: u32,
+    conditions: Vec<ConditionInfo>,
+    arith_ops: Vec<ArithOpInfo>,
 }
 
 #[derive(Clone, Default)]
 struct PhpCtx {
     vars: HashMap<String, LocalVarKind>,
+    sql_vars: std::collections::HashSet<String>,
     class_auth_guards: u16,
 }
 
@@ -98,7 +103,7 @@ fn walk_statements(
             }
             "namespace_use_declaration" => parse_use(child, bytes, sem),
             "const_declaration" => {
-                record_php_consts(child, bytes, &mut ctx.vars);
+                record_php_consts(child, bytes, ctx);
                 let mut dummy = BodyStats::default();
                 scan_node_for_stats(child, bytes, in_test, &mut dummy, ctx, sem);
             }
@@ -267,8 +272,8 @@ fn extract_function(
         guard_count: stats.guard_count,
         auth_guard_count: auth_guards,
         error_handler_count: stats.error_handler_count,
-        conditions: Vec::new(),
-        arith_ops: Vec::new(),
+        conditions: stats.conditions,
+        arith_ops: stats.arith_ops,
         selections: Vec::new(),
         api_surface: None,
     });
@@ -339,8 +344,8 @@ fn extract_method(
         guard_count: stats.guard_count,
         auth_guard_count: auth_guards,
         error_handler_count: stats.error_handler_count,
-        conditions: Vec::new(),
-        arith_ops: Vec::new(),
+        conditions: stats.conditions,
+        arith_ops: stats.arith_ops,
         selections: Vec::new(),
         api_surface: None,
     });
@@ -435,8 +440,8 @@ fn try_extract_pest_test(
         guard_count: stats.guard_count,
         auth_guard_count: 0,
         error_handler_count: stats.error_handler_count,
-        conditions: Vec::new(),
-        arith_ops: Vec::new(),
+        conditions: stats.conditions,
+        arith_ops: stats.arith_ops,
         selections: Vec::new(),
         api_surface: None,
     });
@@ -542,9 +547,66 @@ fn scan_node_for_stats(
     ctx: &mut PhpCtx,
     sem: &mut FileSemantics,
 ) {
+    if !in_test {
+        expr::scan_arith_node(node, bytes, &mut stats.arith_ops);
+    }
     match node.kind() {
+        "anonymous_function" | "arrow_function" => {
+            let saved_guards = stats.guard_count;
+            let saved_conds = stats.conditions.len();
+            let saved_arith = stats.arith_ops.len();
+            let mut inner_ctx = ctx.clone();
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                if !is_comment_kind(child.kind()) {
+                    scan_node_for_stats(child, bytes, in_test, stats, &mut inner_ctx, sem);
+                }
+            }
+            stats.guard_count = saved_guards;
+            stats.conditions.truncate(saved_conds);
+            stats.arith_ops.truncate(saved_arith);
+            return;
+        }
         "assignment_expression" => {
-            record_php_assign(node, bytes, &mut ctx.vars);
+            record_php_assign(node, bytes, ctx);
+        }
+        "augmented_assignment_expression" => {
+            if let (Some(left), Some(op), Some(right)) = (
+                node.child_by_field_name("left"),
+                node.child_by_field_name("operator"),
+                node.child_by_field_name("right"),
+            ) && left.kind() == "variable_name"
+                && node_text(op, bytes).trim() == ".="
+            {
+                let name = node_text(left, bytes).trim().to_string();
+                let lhs_kind = ctx
+                    .vars
+                    .get(&name)
+                    .copied()
+                    .unwrap_or(LocalVarKind::DynamicString);
+                let rhs_dynamic = !is_php_static_or_placeholder(right, bytes, &ctx.vars);
+                let rhs_kind = classify_php_expr(right, bytes, &ctx.vars);
+                let merged = if rhs_kind == LocalVarKind::DynamicSql
+                    || lhs_kind == LocalVarKind::DynamicSql
+                    || (ctx.sql_vars.contains(&name) && rhs_dynamic)
+                {
+                    LocalVarKind::DynamicSql
+                } else if ctx.sql_vars.contains(&name) {
+                    LocalVarKind::StaticLiteral
+                } else if rhs_dynamic {
+                    LocalVarKind::DynamicString
+                } else {
+                    lhs_kind
+                };
+                if merged == LocalVarKind::DynamicSql
+                    || (!ctx.sql_vars.contains(&name)
+                        && php_static_string_text(right, bytes)
+                            .is_some_and(|t| looks_like_sql_text(&t)))
+                {
+                    ctx.sql_vars.insert(name.clone());
+                }
+                ctx.vars.insert(name, merged);
+            }
         }
         "array_creation_expression" => {
             check_php_array(node, bytes, in_test, sem);
@@ -568,15 +630,53 @@ fn scan_node_for_stats(
             }
             return;
         }
-        "if_statement" => {
-            let falsy = node
-                .child_by_field_name("condition")
-                .is_some_and(|c| is_statically_falsy_condition(node_text(c, bytes)));
-            if !falsy
-                && let Some(cons) = node.child_by_field_name("body")
-                && block_directly_exits(cons)
+        "while_statement" => {
+            if let (Some(cd), Some(cs)) = (
+                node.child_by_field_name("condition"),
+                node.child_by_field_name("body"),
+            ) {
+                stats
+                    .conditions
+                    .push(extract_condition_info(node, cd, cs, None, false, bytes));
+            }
+        }
+        "conditional_expression" => {
+            if let (Some(cd), Some(cs), Some(alt)) = (
+                node.child_by_field_name("condition"),
+                node.child_by_field_name("body"),
+                node.child_by_field_name("alternative"),
+            ) {
+                stats.conditions.push(extract_condition_info(
+                    node,
+                    cd,
+                    cs,
+                    Some(alt),
+                    false,
+                    bytes,
+                ));
+            }
+        }
+        "return_statement" => {
+            if !in_test
+                && let Some(arg) = first_non_comment_named_child(node)
+                && let Some(cond) = extract_return_condition_info(node, arg, bytes)
             {
+                stats.conditions.push(cond);
+            }
+        }
+        "if_statement" => {
+            let cond = node.child_by_field_name("condition");
+            let cons = node.child_by_field_name("body");
+            let falsy = cond.is_some_and(|c| is_statically_falsy_condition(node_text(c, bytes)));
+            let is_guard = !falsy && cons.is_some_and(block_directly_exits);
+            if is_guard {
                 stats.guard_count += 1;
+            }
+            if let (Some(cd), Some(cs)) = (cond, cons) {
+                let alt = node.child_by_field_name("alternative");
+                stats
+                    .conditions
+                    .push(extract_condition_info(node, cd, cs, alt, is_guard, bytes));
             }
         }
         "throw_expression" => {
@@ -721,7 +821,7 @@ fn is_php_true(node: Node<'_>, bytes: &[u8]) -> bool {
 }
 
 fn is_php_string_node(node: Node<'_>) -> bool {
-    matches!(node.kind(), "string" | "heredoc" | "nowdoc")
+    matches!(node.kind(), "string" | "nowdoc")
 }
 
 fn php_static_string_text(node: Node<'_>, bytes: &[u8]) -> Option<String> {
@@ -734,23 +834,38 @@ fn php_static_string_text(node: Node<'_>, bytes: &[u8]) -> Option<String> {
             return Some(static_text);
         }
     }
+    if node.kind() == "heredoc" {
+        let (static_text, interps) = split_php_heredoc(node, bytes);
+        if interps.is_empty() {
+            return Some(static_text);
+        }
+    }
     None
 }
 
-fn record_php_consts(node: Node<'_>, bytes: &[u8], vars: &mut HashMap<String, LocalVarKind>) {
+fn update_php_sql_var(name: &str, val_n: Node<'_>, bytes: &[u8], ctx: &mut PhpCtx) {
+    if php_static_string_text(val_n, bytes).is_some_and(|t| looks_like_sql_text(&t)) {
+        ctx.sql_vars.insert(name.to_string());
+    } else {
+        ctx.sql_vars.remove(name);
+    }
+}
+
+fn record_php_consts(node: Node<'_>, bytes: &[u8], ctx: &mut PhpCtx) {
     let mut cursor = node.walk();
     for ch in node.named_children(&mut cursor) {
         if ch.kind() == "const_element"
             && let (Some(name_n), Some(val_n)) = (ch.named_child(0), ch.named_child(1))
         {
             let name = node_text(name_n, bytes).trim().to_string();
-            let kind = classify_php_expr(val_n, bytes, vars);
-            vars.insert(name, kind);
+            let kind = classify_php_expr(val_n, bytes, &ctx.vars);
+            update_php_sql_var(&name, val_n, bytes, ctx);
+            ctx.vars.insert(name, kind);
         }
     }
 }
 
-fn record_php_assign(node: Node<'_>, bytes: &[u8], vars: &mut HashMap<String, LocalVarKind>) {
+fn record_php_assign(node: Node<'_>, bytes: &[u8], ctx: &mut PhpCtx) {
     let (Some(left), Some(right)) = (
         node.child_by_field_name("left"),
         node.child_by_field_name("right"),
@@ -759,9 +874,37 @@ fn record_php_assign(node: Node<'_>, bytes: &[u8], vars: &mut HashMap<String, Lo
     };
     if left.kind() == "variable_name" {
         let name = node_text(left, bytes).trim().to_string();
-        let kind = classify_php_expr(right, bytes, vars);
-        vars.insert(name, kind);
+        let kind = classify_php_expr(right, bytes, &ctx.vars);
+        update_php_sql_var(&name, right, bytes, ctx);
+        ctx.vars.insert(name, kind);
     }
+}
+
+fn split_php_heredoc<'a>(node: Node<'a>, bytes: &'a [u8]) -> (String, Vec<Node<'a>>) {
+    let mut static_text = String::new();
+    let mut interps = Vec::new();
+    let mut bc = node.walk();
+    let body = node
+        .child_by_field_name("value")
+        .or_else(|| {
+            node.named_children(&mut bc)
+                .find(|c| c.kind() == "heredoc_body")
+        })
+        .unwrap_or(node);
+    let mut cursor = body.walk();
+    for child in body.named_children(&mut cursor) {
+        match child.kind() {
+            "string_content" | "escape_sequence" => {
+                static_text.push_str(node_text(child, bytes));
+            }
+            "heredoc_start" | "heredoc_end" => {}
+            _ => {
+                interps.push(child);
+                static_text.push(' ');
+            }
+        }
+    }
+    (static_text, interps)
 }
 
 fn split_php_encapsed<'a>(node: Node<'a>, bytes: &'a [u8]) -> (String, Vec<Node<'a>>) {
@@ -832,8 +975,12 @@ fn classify_php_expr(
         "string" | "nowdoc" | "integer" | "float" | "boolean" | "null" => {
             LocalVarKind::StaticLiteral
         }
-        "encapsed_string" => {
-            let (static_text, interps) = split_php_encapsed(n, bytes);
+        "encapsed_string" | "heredoc" => {
+            let (static_text, interps) = if n.kind() == "heredoc" {
+                split_php_heredoc(n, bytes)
+            } else {
+                split_php_encapsed(n, bytes)
+            };
             if interps.is_empty() {
                 return LocalVarKind::StaticLiteral;
             }

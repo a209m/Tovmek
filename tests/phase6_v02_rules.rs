@@ -3085,9 +3085,12 @@ fn sarif_format_schema_levels_redaction_paths_empty_and_exit_codes() {
         res[1]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
         "src/auth/policy.ts"
     );
-    assert_eq!(
-        res[1]["locations"][0]["physicalLocation"]["region"]["startLine"],
-        1
+    assert!(
+        res[1]["locations"][0]["physicalLocation"]
+            .get("region")
+            .is_none(),
+        "line-less finding should omit SARIF region: {}",
+        res[1]
     );
     assert_eq!(res[2]["level"], "note");
 
@@ -3153,10 +3156,10 @@ fn sarif_format_schema_levels_redaction_paths_empty_and_exit_codes() {
         "{parsed:#}"
     );
     for r in findings {
-        let sl = r["locations"][0]["physicalLocation"]["region"]["startLine"]
-            .as_u64()
-            .unwrap();
-        assert!(sl >= 1, "startLine must be >= 1: {r}");
+        if let Some(region) = r["locations"][0]["physicalLocation"].get("region") {
+            let sl = region["startLine"].as_u64().unwrap();
+            assert!(sl >= 1, "startLine must be >= 1: {r}");
+        }
         let uri = r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
             .as_str()
             .unwrap();

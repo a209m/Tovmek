@@ -1,5 +1,5 @@
 use std::env;
-use std::io::IsTerminal;
+use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -194,7 +194,13 @@ fn main() -> ExitCode {
         OutputFormat::Prompt => render_prompt(&report),
         OutputFormat::Sarif => format!("{}\n", render_sarif(&report)),
     };
-    print!("{rendered}");
+    if let Err(e) = io::stdout().write_all(rendered.as_bytes()) {
+        if e.kind() == io::ErrorKind::BrokenPipe {
+            return ExitCode::SUCCESS;
+        }
+        eprintln!("error: failed to write output: {e}");
+        return ExitCode::from(2);
+    }
 
     let exceeded = match fail_on {
         FailOn::None => false,

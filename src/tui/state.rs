@@ -167,6 +167,9 @@ impl AppState {
             self.cursor = self.items.len().saturating_sub(1);
         }
         self.sync_active_file();
+        if self.active_file_path.is_some() {
+            self.rebuild_active_diff();
+        }
     }
 
     fn reindex(&mut self) {
@@ -305,10 +308,8 @@ impl AppState {
             } else if self.active_diff.rows.is_empty() {
                 self.rebuild_active_diff();
             }
-        } else if self.items.is_empty() {
+        } else {
             self.active_file_path = None;
-            self.active_diff = FileDiffView::default();
-        } else if self.active_file_path.is_none() {
             self.active_diff = FileDiffView::default();
         }
     }
@@ -326,15 +327,28 @@ impl AppState {
             .file_report(&path)
             .is_some_and(|f| f.ast_skipped == Some(crate::classify::SkipReason::Binary));
 
+        let ast_skipped = self
+            .file_report(&path)
+            .is_some_and(|f| f.ast_skipped.is_some());
+
         self.active_diff = build_file_diff(old_bytes, new_bytes, &findings, is_binary);
 
         // Lazily parse ONLY the currently selected file for viewport highlighting.
-        if !is_binary && let Some(lang) = self.file_report(&path).and_then(|f| f.lang) {
+        if !is_binary
+            && !ast_skipped
+            && let Some(lang) = self.file_report(&path).and_then(|f| f.lang)
+        {
             if let Some(nb) = new_bytes {
-                let _ = self.syntax_cache.ensure(&path, lang, nb, false);
+                let lossy = String::from_utf8_lossy(nb);
+                let _ = self
+                    .syntax_cache
+                    .ensure(&path, lang, lossy.as_bytes(), false);
             }
             if let Some(ob) = old_bytes {
-                let _ = self.syntax_cache.ensure(&path, lang, ob, true);
+                let lossy = String::from_utf8_lossy(ob);
+                let _ = self
+                    .syntax_cache
+                    .ensure(&path, lang, lossy.as_bytes(), true);
             }
         }
     }
@@ -531,6 +545,10 @@ impl AppState {
                 }
             }
             KeyCode::Char('s') => {
+                if !matches!(self.target, DiffTarget::WorkingTree) {
+                    self.set_toast("Staging only supported in working-tree diff mode");
+                    return ActionRequest::None;
+                }
                 let Some(path) = self.active_file_path.clone() else {
                     return ActionRequest::None;
                 };
@@ -664,6 +682,9 @@ impl AppState {
             self.set_toast(format!("Unreviewed {path}"));
         }
         self.sync_active_file();
+        if self.active_file_path.is_some() {
+            self.rebuild_active_diff();
+        }
     }
 
     fn jump_hunk(&mut self, forward: bool) {
@@ -754,10 +775,21 @@ impl AppState {
     pub fn build_prompt_for_active(&self) -> Option<String> {
         let path = self.active_file_path.as_deref()?;
         let findings = self.findings_for_file(path);
-        let source = self
-            .sources
-            .get(path)
-            .and_then(|s| s.new_bytes.as_deref().or(s.old_bytes.as_deref()));
+        let src = self.sources.get(path);
+        let has_removed = findings.iter().any(|f| {
+            f.message.contains("removed")
+                && f.line.is_some_and(|l| {
+                    src.and_then(|s| s.new_bytes.as_deref())
+                        .is_none_or(|nb| nb.split(|&b| b == b'\n').count() < l)
+                })
+        });
+        let source = src.and_then(|s| {
+            if has_removed {
+                s.old_bytes.as_deref().or(s.new_bytes.as_deref())
+            } else {
+                s.new_bytes.as_deref().or(s.old_bytes.as_deref())
+            }
+        });
         let focus_line = Some(self.focused_line());
         Some(crate::tui::actions::format_agent_prompt(
             path, &findings, source, focus_line,

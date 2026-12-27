@@ -24,7 +24,7 @@ use crate::delta::{DeltaKind, compute_diff_deltas};
 use crate::group::{GroupFileInput, ReviewBucket, cluster_files};
 use crate::ingest::{ChangeKind, DiffTarget, IngestError, ingest};
 use crate::ir::{FileSemantics, SymbolKind};
-use crate::line_diff::{LineDiffSummary, diff_lines};
+use crate::line_diff::{LineDiffSummary, diff_lines_for_path};
 use crate::parse::{Lang, ParseExtractJob, parallel_parse_extract};
 use crate::report::{
     CoverageSummary, FileReport, ReportSummary, ReviewReport, SCHEMA_VERSION, Timings, UnmappedFile,
@@ -109,7 +109,7 @@ fn run_analysis(
             let line_diff = if skip_diff {
                 LineDiffSummary::default()
             } else {
-                diff_lines(old_b.unwrap_or(&[]), new_b.unwrap_or(&[]))
+                diff_lines_for_path(&file.path, old_b.unwrap_or(&[]), new_b.unwrap_or(&[]))
             };
             PreparedFile {
                 path: file.path.clone(),

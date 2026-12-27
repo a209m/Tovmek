@@ -3,15 +3,16 @@ use std::collections::HashMap;
 use tree_sitter::{Node, Tree};
 
 use crate::ir::{
-    Export, FileSemantics, Import, PrimitiveKind, Symbol, SymbolKind, Visibility, fnv1a_64_str,
-    fnv1a_64_tokens,
+    ArithOpInfo, ConditionExpr, ConditionInfo, Export, FileSemantics, Import, PrimitiveKind,
+    Symbol, SymbolKind, Visibility, fnv1a_64_str, fnv1a_64_tokens,
 };
 
 use super::{
-    LocalVarKind, collect_normalized_tokens, comment_directive_body, extract_signature,
-    has_comment_in_range, has_comment_inside, is_comment_kind, is_placeholder_expr,
-    is_sql_sink_method, is_stub_message, looks_like_sql_text, make_primitive, node_span, node_text,
-    normalize_ws,
+    LocalVarKind, collect_normalized_tokens, comment_directive_body,
+    cond::{extract_condition_info, extract_return_condition_info},
+    expr, extract_signature, first_non_comment_named_child, has_comment_in_range,
+    has_comment_inside, is_comment_kind, is_placeholder_expr, is_sql_sink_method, is_stub_message,
+    looks_like_sql_text, make_primitive, node_span, node_text, normalize_ws,
 };
 
 #[derive(Default)]
@@ -21,6 +22,8 @@ struct BodyStats {
     guard_count: u32,
     auth_guard_count: u16,
     error_handler_count: u32,
+    conditions: Vec<ConditionInfo>,
+    arith_ops: Vec<ArithOpInfo>,
 }
 
 #[derive(Clone, Default)]
@@ -225,8 +228,8 @@ fn extract_method(
         guard_count: stats.guard_count,
         auth_guard_count: stats.auth_guard_count,
         error_handler_count: stats.error_handler_count,
-        conditions: Vec::new(),
-        arith_ops: Vec::new(),
+        conditions: stats.conditions,
+        arith_ops: stats.arith_ops,
         selections: Vec::new(),
         api_surface: None,
     });
@@ -362,8 +365,8 @@ fn handle_call_statement(
             guard_count: stats.guard_count,
             auth_guard_count: 0,
             error_handler_count: stats.error_handler_count,
-            conditions: Vec::new(),
-            arith_ops: Vec::new(),
+            conditions: stats.conditions,
+            arith_ops: stats.arith_ops,
             selections: Vec::new(),
             api_surface: None,
         });
@@ -382,7 +385,26 @@ fn scan_node_for_stats(
     ctx: &mut RbCtx,
     sem: &mut FileSemantics,
 ) {
+    if !in_test {
+        expr::scan_arith_node(node, bytes, &mut stats.arith_ops);
+    }
     match node.kind() {
+        "lambda" => {
+            let saved_guards = stats.guard_count;
+            let saved_conds = stats.conditions.len();
+            let saved_arith = stats.arith_ops.len();
+            let mut inner_ctx = ctx.clone();
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                if !is_comment_kind(child.kind()) {
+                    scan_node_for_stats(child, bytes, in_test, stats, &mut inner_ctx, sem);
+                }
+            }
+            stats.guard_count = saved_guards;
+            stats.conditions.truncate(saved_conds);
+            stats.arith_ops.truncate(saved_arith);
+            return;
+        }
         "assignment" => {
             record_rb_assign(node, bytes, &mut ctx.vars);
         }
@@ -420,8 +442,22 @@ fn scan_node_for_stats(
                 ));
             }
         }
-        "do_block" | "brace_block" => {
+        "do_block" | "block" => {
             check_rb_cors_block(node, bytes, in_test, sem);
+            let saved_guards = stats.guard_count;
+            let saved_conds = stats.conditions.len();
+            let saved_arith = stats.arith_ops.len();
+            let mut inner_ctx = ctx.clone();
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                if !is_comment_kind(child.kind()) {
+                    scan_node_for_stats(child, bytes, in_test, stats, &mut inner_ctx, sem);
+                }
+            }
+            stats.guard_count = saved_guards;
+            stats.conditions.truncate(saved_conds);
+            stats.arith_ops.truncate(saved_arith);
+            return;
         }
         "rescue" => {
             let body = node.child_by_field_name("body");
@@ -468,28 +504,77 @@ fn scan_node_for_stats(
                 }
             }
         }
+        "while" | "while_modifier" => {
+            if let (Some(cd), Some(cs)) = (
+                node.child_by_field_name("condition"),
+                node.child_by_field_name("body"),
+            ) {
+                stats
+                    .conditions
+                    .push(extract_condition_info(node, cd, cs, None, false, bytes));
+            }
+        }
+        "conditional" => {
+            if let (Some(cd), Some(cs), Some(alt)) = (
+                node.child_by_field_name("condition"),
+                node.child_by_field_name("consequence"),
+                node.child_by_field_name("alternative"),
+            ) {
+                stats.conditions.push(extract_condition_info(
+                    node,
+                    cd,
+                    cs,
+                    Some(alt),
+                    false,
+                    bytes,
+                ));
+            }
+        }
+        "return" => {
+            if !in_test
+                && let Some(arg_list) = first_non_comment_named_child(node)
+                && let Some(arg) = if arg_list.kind() == "argument_list" {
+                    first_non_comment_named_child(arg_list)
+                } else {
+                    Some(arg_list)
+                }
+                && let Some(cond) = extract_return_condition_info(node, arg, bytes)
+            {
+                stats.conditions.push(cond);
+            }
+        }
         "if" | "if_modifier" => {
-            let falsy = node
-                .child_by_field_name("condition")
-                .is_some_and(|c| is_ruby_falsy_cond(node_text(c, bytes)));
-            let exits = node
+            let cond = node.child_by_field_name("condition");
+            let cons = node
                 .child_by_field_name("consequence")
-                .or_else(|| node.child_by_field_name("body"))
-                .is_some_and(|c| ruby_node_exits(c, bytes));
-            if !falsy && exits {
+                .or_else(|| node.child_by_field_name("body"));
+            let falsy = cond.is_some_and(|c| is_ruby_falsy_cond(node_text(c, bytes)));
+            let is_guard = !falsy && cons.is_some_and(|c| ruby_node_exits(c, bytes));
+            if is_guard {
                 stats.guard_count += 1;
+            }
+            if let (Some(cd), Some(cs)) = (cond, cons) {
+                let alt = node.child_by_field_name("alternative");
+                stats
+                    .conditions
+                    .push(extract_condition_info(node, cd, cs, alt, is_guard, bytes));
             }
         }
         "unless" | "unless_modifier" => {
-            let always_truthy = node
-                .child_by_field_name("condition")
-                .is_some_and(|c| is_ruby_truthy_cond(node_text(c, bytes)));
-            let exits = node
+            let cond = node.child_by_field_name("condition");
+            let cons = node
                 .child_by_field_name("consequence")
-                .or_else(|| node.child_by_field_name("body"))
-                .is_some_and(|c| ruby_node_exits(c, bytes));
-            if !always_truthy && exits {
+                .or_else(|| node.child_by_field_name("body"));
+            let always_truthy = cond.is_some_and(|c| is_ruby_truthy_cond(node_text(c, bytes)));
+            let is_guard = !always_truthy && cons.is_some_and(|c| ruby_node_exits(c, bytes));
+            if is_guard {
                 stats.guard_count += 1;
+            }
+            if let (Some(cd), Some(cs)) = (cond, cons) {
+                let alt = node.child_by_field_name("alternative");
+                let mut info = extract_condition_info(node, cd, cs, alt, is_guard, bytes);
+                info.expr = ConditionExpr::Not(Box::new(info.expr));
+                stats.conditions.push(info);
             }
         }
         "call" => {

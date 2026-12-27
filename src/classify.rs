@@ -98,7 +98,15 @@ pub fn classify(
         };
     }
 
-    if primary.is_some_and(is_generated_header) {
+    // Require both old and new to carry a generated header on modified files so adding
+    // `// do not edit` to an existing production file cannot hide secrets or regressions.
+    let is_gen_header = match (old_bytes, new_bytes) {
+        (Some(o), Some(n)) => is_generated_header(o) && is_generated_header(n),
+        (None, Some(n)) => is_generated_header(n),
+        (Some(o), None) => is_generated_header(o),
+        (None, None) => false,
+    };
+    if is_gen_header {
         return Classification {
             tier: FileTier::Generated,
             ast_skipped: Some(SkipReason::Generated),
@@ -196,6 +204,10 @@ fn classify_path(path: &str) -> FileTier {
         return FileTier::Generated;
     }
 
+    if name.starts_with("requirements") && name.ends_with(".txt") {
+        return FileTier::Config;
+    }
+
     if name.ends_with(".md")
         || name.ends_with(".mdx")
         || name.ends_with(".rst")
@@ -214,6 +226,19 @@ fn classify_path(path: &str) -> FileTier {
     }
 
     FileTier::Prod
+}
+
+fn has_pascal_or_delim_test_suffix(orig_name: &str, suffix: &str) -> bool {
+    if let Some(stem) = orig_name.strip_suffix(suffix) {
+        return stem.is_empty()
+            || stem.ends_with(['_', '-', '.'])
+            || suffix.starts_with(|c: char| c.is_ascii_uppercase());
+    }
+    let lower_orig = orig_name.to_ascii_lowercase();
+    let lower_suf = suffix.to_ascii_lowercase();
+    lower_orig
+        .strip_suffix(&lower_suf)
+        .is_some_and(|stem| stem.ends_with(['_', '-', '.']))
 }
 
 fn is_test_path(norm: &str, name: &str, orig_name: &str) -> bool {
@@ -236,16 +261,16 @@ fn is_test_path(norm: &str, name: &str, orig_name: &str) -> bool {
         || name.ends_with("_test.cc")
         || name.ends_with("_unittest.cc")
         || name.ends_with("_unittest.cpp")
-        || name.ends_with("test.php")
-        || name.ends_with("test.java")
-        || name.ends_with("tests.java")
+        || has_pascal_or_delim_test_suffix(orig_name, "Test.php")
+        || has_pascal_or_delim_test_suffix(orig_name, "Test.java")
+        || has_pascal_or_delim_test_suffix(orig_name, "Tests.java")
         || orig_name.ends_with("IT.java")
         || orig_name.ends_with("ITCase.java")
-        || name.ends_with("test.cs")
-        || name.ends_with("tests.cs")
-        || name.ends_with("spec.cs")
-        || name.ends_with("specs.cs")
-        || name.ends_with("test.cpp")
+        || has_pascal_or_delim_test_suffix(orig_name, "Test.cs")
+        || has_pascal_or_delim_test_suffix(orig_name, "Tests.cs")
+        || has_pascal_or_delim_test_suffix(orig_name, "Spec.cs")
+        || has_pascal_or_delim_test_suffix(orig_name, "Specs.cs")
+        || has_pascal_or_delim_test_suffix(orig_name, "Test.cpp")
         || name.contains(".test.")
         || name.contains(".spec.")
 }

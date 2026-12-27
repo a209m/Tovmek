@@ -7,10 +7,11 @@ use crate::ir::{
     Symbol, SymbolKind, Visibility, fnv1a_64_str, fnv1a_64_tokens,
 };
 use crate::lang::{
-    LocalVarKind, collect_normalized_tokens, cond::extract_condition_info, expr, extract_signature,
-    first_non_comment_named_child, has_comment_in_range, has_comment_inside, is_comment_kind,
-    is_placeholder_expr, is_sql_sink_method, looks_like_sql_text, make_primitive, node_span,
-    node_text, normalize_ws,
+    LocalVarKind, collect_normalized_tokens,
+    cond::{extract_condition_info, extract_return_condition_info},
+    expr, extract_signature, first_non_comment_named_child, has_comment_in_range,
+    has_comment_inside, is_comment_kind, is_placeholder_expr, is_sql_sink_method,
+    looks_like_sql_text, make_primitive, node_span, node_text, normalize_ws,
 };
 
 #[derive(Default)]
@@ -275,6 +276,34 @@ fn extract_function(
         let mut fn_ctx = ctx.clone();
         fn_ctx.in_async = has_rs_async_modifier(node, bytes);
         scan_body_stats(b, bytes, is_test, &mut stats, &mut fn_ctx, sem);
+        if !is_test
+            && let Some(last) = {
+                let mut cursor = b.walk();
+                b.named_children(&mut cursor)
+                    .filter(|c| !is_comment_kind(c.kind()))
+                    .last()
+            }
+            && !matches!(
+                last.kind(),
+                "expression_statement"
+                    | "let_declaration"
+                    | "return_expression"
+                    | "if_expression"
+                    | "match_expression"
+                    | "for_expression"
+                    | "while_expression"
+                    | "loop_expression"
+                    | "assignment_expression"
+                    | "compound_assignment_expr"
+                    | "macro_invocation"
+                    | "use_declaration"
+                    | "mod_item"
+            )
+            && !last.kind().ends_with("_item")
+            && let Some(cond) = extract_return_condition_info(last, last, bytes)
+        {
+            stats.conditions.push(cond);
+        }
         let t = collect_normalized_tokens(b, bytes);
         let h = fnv1a_64_tokens(&t);
         (t, h)
@@ -517,6 +546,16 @@ fn scan_node_for_stats(
             stats.selections.truncate(saved_sel);
             return;
         }
+        "while_expression" => {
+            if let Some(cond) = node.child_by_field_name("condition")
+                && cond.kind() != "let_condition"
+                && let Some(body) = node.child_by_field_name("body")
+            {
+                stats
+                    .conditions
+                    .push(extract_condition_info(node, cond, body, None, false, bytes));
+            }
+        }
         "if_expression" => {
             let cond = node.child_by_field_name("condition");
             if let Some(cons) = node.child_by_field_name("consequence") {
@@ -547,6 +586,14 @@ fn scan_node_for_stats(
                         stats.error_handler_count += 1;
                     }
                 }
+            }
+        }
+        "return_expression" => {
+            if !in_test
+                && let Some(arg) = first_non_comment_named_child(node)
+                && let Some(cond) = extract_return_condition_info(node, arg, bytes)
+            {
+                stats.conditions.push(cond);
             }
         }
         "let_declaration" => {
@@ -840,25 +887,39 @@ fn classify_rs_format_macro(
     if !looks_like_sql_text(fmt_text) {
         return LocalVarKind::DynamicString;
     }
-    // Check inline named/captured format args like `{user_id}` when no extra args exist.
-    if args.len() == 1 {
-        let mut rest = fmt_text;
-        while let Some(open) = rest.find('{') {
-            rest = &rest[open + 1..];
-            if rest.starts_with('{') {
-                rest = &rest[1..];
-                continue;
+    // Check inline named/captured format args like `{user_id}` across both 1-arg and multi-arg calls.
+    let named_args: Vec<&str> = args[1..]
+        .iter()
+        .filter_map(|a| {
+            let (lhs, _) = a.split_once('=')?;
+            if lhs.ends_with(['!', '<', '>']) {
+                return None;
             }
-            if let Some(close) = rest.find('}') {
-                let captured = rest[..close].split(':').next().unwrap_or("").trim();
-                if !captured.is_empty() && !is_rs_static_or_placeholder_text(captured, vars) {
-                    return LocalVarKind::DynamicSql;
-                }
-                rest = &rest[close + 1..];
-            } else {
-                break;
-            }
+            Some(lhs.trim())
+        })
+        .collect();
+    let mut rest = fmt_text;
+    while let Some(open) = rest.find('{') {
+        rest = &rest[open + 1..];
+        if rest.starts_with('{') {
+            rest = &rest[1..];
+            continue;
         }
+        if let Some(close) = rest.find('}') {
+            let captured = rest[..close].split(':').next().unwrap_or("").trim();
+            let is_positional = captured.is_empty() || captured.bytes().all(|b| b.is_ascii_digit());
+            if !is_positional
+                && !named_args.contains(&captured)
+                && !is_rs_static_or_placeholder_text(captured, vars)
+            {
+                return LocalVarKind::DynamicSql;
+            }
+            rest = &rest[close + 1..];
+        } else {
+            break;
+        }
+    }
+    if args.len() == 1 {
         return LocalVarKind::StaticLiteral;
     }
     let any_dynamic = args[1..]

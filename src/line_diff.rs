@@ -20,6 +20,19 @@ pub struct LineDiffSummary {
 }
 
 pub fn diff_lines(old_bytes: &[u8], new_bytes: &[u8]) -> LineDiffSummary {
+    diff_lines_inner(old_bytes, new_bytes, false)
+}
+
+pub fn diff_lines_for_path(path: &str, old_bytes: &[u8], new_bytes: &[u8]) -> LineDiffSummary {
+    let lower = path.to_ascii_lowercase();
+    let indent_sensitive = lower.ends_with(".py")
+        || lower.ends_with(".pyw")
+        || lower.ends_with(".yml")
+        || lower.ends_with(".yaml");
+    diff_lines_inner(old_bytes, new_bytes, indent_sensitive)
+}
+
+fn diff_lines_inner(old_bytes: &[u8], new_bytes: &[u8], indent_sensitive: bool) -> LineDiffSummary {
     if old_bytes == new_bytes {
         return LineDiffSummary::default();
     }
@@ -51,7 +64,7 @@ pub fn diff_lines(old_bytes: &[u8], new_bytes: &[u8]) -> LineDiffSummary {
 
         let before_slice = slice_lines(&old_lines, old_start, old_end);
         let after_slice = slice_lines(&new_lines, new_start, new_end);
-        let is_whitespace_only = is_ws_only_change(before_slice, after_slice);
+        let is_whitespace_only = is_ws_only_change(before_slice, after_slice, indent_sensitive);
 
         let changed = (old_count + new_count) as usize;
         removed_lines += old_count as usize;
@@ -86,7 +99,37 @@ fn slice_lines<'a>(lines: &'a [&'a str], start: u32, end: u32) -> &'a [&'a str] 
     &lines[s..e]
 }
 
-fn is_ws_only_change(before: &[&str], after: &[&str]) -> bool {
+fn leading_ws(line: &str) -> &str {
+    let len = line
+        .bytes()
+        .take_while(|b| matches!(b, b' ' | b'\t'))
+        .count();
+    &line[..len]
+}
+
+fn is_ws_only_change(before: &[&str], after: &[&str], indent_sensitive: bool) -> bool {
+    if indent_sensitive {
+        let b_lines: Vec<&str> = before
+            .iter()
+            .copied()
+            .filter(|l| !l.trim().is_empty())
+            .collect();
+        let a_lines: Vec<&str> = after
+            .iter()
+            .copied()
+            .filter(|l| !l.trim().is_empty())
+            .collect();
+        if b_lines.len() != a_lines.len() {
+            return false;
+        }
+        if b_lines
+            .iter()
+            .zip(a_lines.iter())
+            .any(|(b, a)| leading_ws(b) != leading_ws(a))
+        {
+            return false;
+        }
+    }
     let mut b_bytes = before
         .iter()
         .flat_map(|l| l.bytes())

@@ -3,7 +3,7 @@ source: tests/phase1b_engine.rs
 expression: prompt
 ---
 Review these tovmek findings and verify intent against task requirements before modifying code. Do not blindly revert intentional changes; fix only unintended regressions or confirmed defects.
-Coverage: 9 read, 5 behavioral, 6 with fn changes, 3 without fn changes.
+Coverage: 9 read, 5 behavioral, 6 with fn changes, 3 without fn changes (1 info omitted).
 
 High-Risk Alerts (likely defects/regressions — verify and fix unless explicitly intended):
 1. [empty-error-swallow | confidence: high] src/auth/service.ts:4 — Empty error swallow introduced in production code (empty catch clause)

@@ -302,6 +302,14 @@ struct SarifDefaultConfiguration {
 struct SarifResultProperties<'a> {
     confidence: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
+    symbol: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    old_line: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    new_line: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    full_evidence: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     before_snippet: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     after_snippet: Option<&'a str>,
@@ -338,7 +346,8 @@ struct SarifLocation {
 #[serde(rename_all = "camelCase")]
 struct SarifPhysicalLocation {
     artifact_location: SarifArtifactLocation,
-    region: SarifRegion,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    region: Option<SarifRegion>,
 }
 
 #[derive(Serialize)]
@@ -377,6 +386,20 @@ fn sarif_rule_catalog() -> Vec<SarifRuleDescriptor> {
         .collect()
 }
 
+fn encode_sarif_uri_path(path: &str) -> String {
+    let normalized = path.replace('\\', "/");
+    let stripped = normalized.trim_start_matches("./");
+    let mut out = String::with_capacity(stripped.len());
+    for b in stripped.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/') {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
 pub fn render_sarif(report: &ReviewReport) -> String {
     let mut rules = sarif_rule_catalog();
     for f in &report.findings {
@@ -405,13 +428,22 @@ pub fn render_sarif(report: &ReviewReport) -> String {
                 ),
                 None => f.message.clone(),
             };
-            let uri = f
-                .path
-                .replace('\\', "/")
-                .trim_start_matches("./")
-                .to_string();
-            let start_line = f.line.unwrap_or(1).max(1);
-            let end_line = f.end_line.filter(|&e| e >= start_line);
+            let uri = encode_sarif_uri_path(&f.path);
+            let region = f.line.map(|l| {
+                let start_line = l.max(1);
+                let end_line = f.end_line.filter(|&e| e >= start_line);
+                SarifRegion {
+                    start_line,
+                    end_line,
+                }
+            });
+            let full_evidence = f.evidence.as_deref().and_then(|ev| {
+                if ev.chars().count() > MAX_TEXT_EVIDENCE_CHARS {
+                    Some(truncate_evidence(ev, 1024).into_owned())
+                } else {
+                    None
+                }
+            });
             SarifResult {
                 rule_id: f.rule_id,
                 level: sarif_level(f.severity),
@@ -419,14 +451,15 @@ pub fn render_sarif(report: &ReviewReport) -> String {
                 locations: vec![SarifLocation {
                     physical_location: SarifPhysicalLocation {
                         artifact_location: SarifArtifactLocation { uri },
-                        region: SarifRegion {
-                            start_line,
-                            end_line,
-                        },
+                        region,
                     },
                 }],
                 properties: SarifResultProperties {
                     confidence: f.confidence.as_str(),
+                    symbol: f.symbol.as_deref(),
+                    old_line: f.context.as_ref().and_then(|c| c.old_line),
+                    new_line: f.context.as_ref().and_then(|c| c.new_line),
+                    full_evidence,
                     before_snippet: f.context.as_ref().and_then(|c| c.before_snippet.as_deref()),
                     after_snippet: f.context.as_ref().and_then(|c| c.after_snippet.as_deref()),
                     guard_context: f.context.as_ref().and_then(|c| c.guard_context.as_deref()),
@@ -505,13 +538,14 @@ pub fn render_markdown(report: &ReviewReport) -> String {
         let _ = writeln!(out, "| Severity | Rule | Location | Message |");
         let _ = writeln!(out, "| --- | --- | --- | --- |");
         for f in &report.findings {
-            let loc = format_loc(&f.path, f.line);
-            let msg = f.message.replace('|', "\\|");
+            let loc = escape_md_cell(&format_loc(&f.path, f.line));
+            let msg = escape_md_cell(&f.message);
             let _ = writeln!(
                 out,
-                "| `{}` | `{}` | `{loc}` | {msg} |",
+                "| `{}` | `{}` | {} | {msg} |",
                 f.severity.as_str(),
-                f.rule_id
+                f.rule_id,
+                md_inline_code(&loc)
             );
         }
         let detailed: Vec<&Finding> = report
@@ -525,15 +559,20 @@ pub fn render_markdown(report: &ReviewReport) -> String {
                 let ctx = f.context.as_ref().expect("filtered Some");
                 let loc = format_loc(&f.path, f.line);
                 let snippet = match (ctx.before_snippet.as_deref(), ctx.after_snippet.as_deref()) {
-                    (Some(b), Some(a)) => format!("`{b}` -> `{a}` — "),
-                    (Some(b), None) => format!("`{b}` — "),
-                    (None, Some(a)) => format!("`{a}` — "),
+                    (Some(b), Some(a)) => {
+                        format!("{} -> {} — ", md_inline_code(b), md_inline_code(a))
+                    }
+                    (Some(b), None) => format!("{} — ", md_inline_code(b)),
+                    (None, Some(a)) => format!("{} — ", md_inline_code(a)),
                     (None, None) => String::new(),
                 };
                 let _ = writeln!(
                     out,
-                    "- `{}` at `{loc}`: {snippet}{} *Check:* {}",
-                    f.rule_id, ctx.rationale, ctx.suggested_check
+                    "- `{}` at {}: {snippet}{} *Check:* {}",
+                    f.rule_id,
+                    md_inline_code(&loc),
+                    ctx.rationale,
+                    ctx.suggested_check
                 );
             }
         }
@@ -621,8 +660,35 @@ pub fn render_prompt(report: &ReviewReport) -> String {
         .filter(|f| f.kind == FindingKind::Signal && f.severity != Severity::Info)
         .collect();
 
+    let syntax_errors: Vec<&Finding> = report
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "syntax-error")
+        .collect();
+    let info_omitted = report
+        .findings
+        .iter()
+        .filter(|f| f.severity == Severity::Info)
+        .count();
+
     if alerts.is_empty() && deltas.is_empty() {
-        let _ = writeln!(out, "No actionable tovmek findings (coverage: {cov_str}).");
+        if info_omitted > 0 {
+            let _ = writeln!(
+                out,
+                "No actionable tovmek findings ({info_omitted} info omitted; coverage: {cov_str})."
+            );
+        } else {
+            let _ = writeln!(out, "No actionable tovmek findings (coverage: {cov_str}).");
+        }
+        if !syntax_errors.is_empty() {
+            let _ = writeln!(
+                out,
+                "Warning: syntax errors prevented full parsing (results may be incomplete):"
+            );
+            for se in &syntax_errors {
+                let _ = writeln!(out, "- {}", format_loc(&se.path, se.line));
+            }
+        }
         if !beh_unmapped.is_empty() {
             let _ = writeln!(
                 out,
@@ -644,7 +710,20 @@ pub fn render_prompt(report: &ReviewReport) -> String {
         out,
         "Review these tovmek findings and verify intent against task requirements before modifying code. Do not blindly revert intentional changes; fix only unintended regressions or confirmed defects."
     );
-    let _ = writeln!(out, "Coverage: {cov_str}.");
+    if info_omitted > 0 {
+        let _ = writeln!(out, "Coverage: {cov_str} ({info_omitted} info omitted).");
+    } else {
+        let _ = writeln!(out, "Coverage: {cov_str}.");
+    }
+    if !syntax_errors.is_empty() {
+        let _ = writeln!(
+            out,
+            "Warning: syntax errors prevented full parsing (results may be incomplete):"
+        );
+        for se in &syntax_errors {
+            let _ = writeln!(out, "- {}", format_loc(&se.path, se.line));
+        }
+    }
     if !beh_unmapped.is_empty() {
         let _ = writeln!(
             out,
@@ -717,7 +796,37 @@ fn starts_with_decl_kw(s: &str) -> bool {
     DECL_PREFIXES.iter().any(|p| trimmed.starts_with(p))
 }
 
+fn md_inline_code(s: &str) -> String {
+    let flat = s.replace(['\r', '\n'], " ");
+    let mut max_run = 0usize;
+    let mut cur_run = 0usize;
+    for ch in flat.chars() {
+        if ch == '`' {
+            cur_run += 1;
+            if cur_run > max_run {
+                max_run = cur_run;
+            }
+        } else {
+            cur_run = 0;
+        }
+    }
+    let delim = "`".repeat(max_run + 1);
+    let pad = if flat.starts_with('`') || flat.ends_with('`') {
+        " "
+    } else {
+        ""
+    };
+    format!("{delim}{pad}{flat}{pad}{delim}")
+}
+
+fn escape_md_cell(s: &str) -> String {
+    s.replace(['\r', '\n'], " ").replace('|', "\\|")
+}
+
 fn split_arrow_evidence(ev: &str) -> Option<(&str, &str)> {
+    if ev.contains(" guards; removed: ") {
+        return None;
+    }
     ev.match_indices(DIFF_ARROW)
         .map(|(pos, _)| (&ev[..pos], &ev[pos + DIFF_ARROW.len()..]))
         .max_by_key(|(lhs, rhs)| {

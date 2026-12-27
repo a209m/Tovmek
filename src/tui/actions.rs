@@ -4,7 +4,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use crate::ingest::DiffTarget;
-use crate::rules::Finding;
+use crate::rules::{Finding, FindingKind, Severity};
 use crate::tui::diff_view::UnifiedHunk;
 
 /// Resolve editor binary + arguments from `$VISUAL` or `$EDITOR`.
@@ -243,26 +243,97 @@ pub fn format_agent_prompt(
         return out;
     }
 
-    out.push_str(&format!("Fix these tovmek findings in `{path}`:\n"));
-    for (idx, f) in findings.iter().enumerate() {
-        let line_suffix = f.line.map(|l| format!(":{l}")).unwrap_or_default();
-        out.push_str(&format!(
-            "\n{}. [{}] {}{line_suffix} — {}\n",
-            idx + 1,
-            f.rule_id,
-            f.path,
-            f.message
-        ));
-        if let Some(ev) = &f.evidence {
-            let compact =
-                crate::report::truncate_evidence(ev, crate::report::MAX_TEXT_EVIDENCE_CHARS);
-            out.push_str(&format!("   evidence: {compact}\n"));
+    out.push_str(&format!(
+        "Review these tovmek findings in `{path}` and verify intent against task requirements before modifying code. Do not blindly revert intentional changes; fix only unintended regressions or confirmed defects.\n"
+    ));
+    let alerts: Vec<&&Finding> = findings
+        .iter()
+        .filter(|f| f.severity == Severity::High && f.kind == FindingKind::Alert)
+        .collect();
+    let signals: Vec<&&Finding> = findings
+        .iter()
+        .filter(|f| !(f.severity == Severity::High && f.kind == FindingKind::Alert))
+        .collect();
+
+    let mut idx = 0usize;
+    if !alerts.is_empty() {
+        out.push_str(
+            "\nHigh-Risk Alerts (likely defects/regressions — verify and fix unless explicitly intended):\n",
+        );
+        for f in alerts {
+            idx += 1;
+            write_tui_prompt_finding(&mut out, idx, f, &lines, focus_line);
         }
-        if let Some(target_line) = f.line.or(focus_line) {
-            push_context(&mut out, &lines, target_line, 5);
+    }
+    if !signals.is_empty() {
+        out.push_str(
+            "\nReview Signals (behavioral/surface changes — verify intent, not confirmed bugs):\n",
+        );
+        for f in signals {
+            idx += 1;
+            write_tui_prompt_finding(&mut out, idx, f, &lines, focus_line);
         }
     }
     out
+}
+
+fn write_tui_prompt_finding(
+    out: &mut String,
+    idx: usize,
+    f: &Finding,
+    lines: &[String],
+    focus_line: Option<usize>,
+) {
+    let line_suffix = f.line.map(|l| format!(":{l}")).unwrap_or_default();
+    out.push_str(&format!(
+        "\n{idx}. [{} | {} | confidence: {}] {}{line_suffix} — {}\n",
+        f.rule_id,
+        f.severity.as_str(),
+        f.confidence.as_str(),
+        f.path,
+        f.message
+    ));
+    if let Some(ev) = &f.evidence {
+        let compact = crate::report::truncate_evidence(ev, crate::report::MAX_TEXT_EVIDENCE_CHARS);
+        out.push_str(&format!("   evidence: {compact}\n"));
+    }
+    if let Some(ctx) = &f.context {
+        if let Some(b) = &ctx.before_snippet {
+            match ctx.old_line {
+                Some(ol) => out.push_str(&format!("   before (L{ol}): {b}\n")),
+                None => out.push_str(&format!("   before: {b}\n")),
+            }
+        }
+        if let Some(a) = &ctx.after_snippet {
+            match ctx.new_line {
+                Some(nl) => out.push_str(&format!("   after (L{nl}): {a}\n")),
+                None => out.push_str(&format!("   after: {a}\n")),
+            }
+        }
+        out.push_str(&format!("   why: {}\n", ctx.rationale));
+        out.push_str(&format!("   verify: {}\n", ctx.suggested_check));
+    }
+    if let Some(target_line) = f.line.or(focus_line) {
+        push_context(out, lines, target_line, 5);
+    }
+}
+
+fn fence_for_lines(lines: &[String], start: usize, end: usize) -> String {
+    let mut max_run = 2usize;
+    for line_no in start..=end {
+        if let Some(text) = lines.get(line_no - 1) {
+            let mut cur = 0usize;
+            for ch in text.chars() {
+                if ch == '`' {
+                    cur += 1;
+                    max_run = max_run.max(cur);
+                } else {
+                    cur = 0;
+                }
+            }
+        }
+    }
+    "`".repeat(max_run + 1)
 }
 
 fn push_context(out: &mut String, lines: &[String], center_line: usize, radius: usize) {
@@ -271,23 +342,27 @@ fn push_context(out: &mut String, lines: &[String], center_line: usize, radius: 
     }
     let start = center_line.saturating_sub(radius).max(1);
     let end = (center_line + radius).min(lines.len());
-    out.push_str("```\n");
+    if start > end {
+        return;
+    }
+    let fence = fence_for_lines(lines, start, end);
+    out.push_str(&format!("{fence}\n"));
     for line_no in start..=end {
         if let Some(text) = lines.get(line_no - 1) {
             let marker = if line_no == center_line { '>' } else { ' ' };
             out.push_str(&format!("{marker} {line_no:>4} | {text}\n"));
         }
     }
-    out.push_str("```\n");
+    out.push_str(&format!("{fence}\n"));
 }
 
-/// Copy `text` using OS native clipboard pipe + OSC 52 fallback sequence.
+/// Copy `text` using OS native clipboard pipe, falling back to OSC 52 only when unavailable.
 pub fn copy_to_clipboard(text: &str) -> Result<String, String> {
     let char_count = text.chars().count();
     let native_ok = try_native_clipboard(text);
-    let osc_ok = emit_osc52(text).is_ok();
+    let ok = native_ok || emit_osc52(text).is_ok();
 
-    if native_ok || osc_ok {
+    if ok {
         Ok(format!("Copied agent prompt ({char_count} chars)"))
     } else {
         Err("Clipboard copy unavailable (no native tool or OSC 52 output)".to_string())
@@ -316,10 +391,13 @@ fn try_native_clipboard(text: &str) -> bool {
         else {
             continue;
         };
-        if let Some(mut stdin) = child.stdin.take()
-            && stdin.write_all(text.as_bytes()).is_err()
-        {
-            continue;
+        if let Some(mut stdin) = child.stdin.take() {
+            let write_res = stdin.write_all(text.as_bytes());
+            drop(stdin);
+            if write_res.is_err() {
+                let _ = child.wait();
+                continue;
+            }
         }
         if child.wait().is_ok_and(|s| s.success()) {
             return true;

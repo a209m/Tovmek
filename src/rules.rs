@@ -376,19 +376,81 @@ fn format_expr_slot(slot: &ExprSlot, sym_name: &str) -> String {
     }
 }
 
+fn guard_moved_to_helper_or_caller(
+    sym: &crate::delta::SymbolDelta,
+    all: &[crate::delta::SymbolDelta],
+) -> bool {
+    let dropped = i64::from(sym.old_guards) - i64::from(sym.new_guards);
+    if dropped <= 0 {
+        return false;
+    }
+    let added_in_helpers: i64 = all
+        .iter()
+        .filter(|h| {
+            h.name != sym.name
+                && matches!(
+                    h.change,
+                    DeltaKind::Added | DeltaKind::BodyChanged | DeltaKind::SignatureChanged { .. }
+                )
+                && h.guard_delta > 0
+                && sym.new_call_targets.get(&h.name).copied().unwrap_or(0)
+                    > sym.old_call_targets.get(&h.name).copied().unwrap_or(0)
+        })
+        .map(|h| h.guard_delta)
+        .sum();
+    if added_in_helpers >= dropped {
+        return true;
+    }
+    if sym.visibility != Visibility::Public {
+        let callers: Vec<&crate::delta::SymbolDelta> = all
+            .iter()
+            .filter(|c| c.name != sym.name && c.new_call_targets.contains_key(&sym.name))
+            .collect();
+        if !callers.is_empty() && callers.iter().all(|c| c.guard_delta >= dropped) {
+            return true;
+        }
+    }
+    false
+}
+
+fn error_handler_moved_to_helper(
+    sym: &crate::delta::SymbolDelta,
+    all: &[crate::delta::SymbolDelta],
+) -> bool {
+    let dropped = i64::from(sym.old_error_handlers) - i64::from(sym.new_error_handlers);
+    if dropped <= 0 {
+        return false;
+    }
+    let added_in_helpers: i64 = all
+        .iter()
+        .filter(|h| {
+            h.name != sym.name
+                && matches!(
+                    h.change,
+                    DeltaKind::Added | DeltaKind::BodyChanged | DeltaKind::SignatureChanged { .. }
+                )
+                && h.error_handler_delta > 0
+                && sym.new_call_targets.get(&h.name).copied().unwrap_or(0)
+                    > sym.old_call_targets.get(&h.name).copied().unwrap_or(0)
+        })
+        .map(|h| h.error_handler_delta)
+        .sum();
+    added_in_helpers >= dropped
+}
+
 fn format_condition_snippet(c: &ConditionInfo) -> String {
-    if c.kind == ConditionKind::Guard {
-        format!("if ({}) -> {}", c.raw, c.action)
-    } else {
-        format!("if ({})", c.raw)
+    match c.kind {
+        ConditionKind::Guard => format!("if ({}) -> {}", c.raw, c.action),
+        ConditionKind::Branch => format!("if ({})", c.raw),
+        ConditionKind::Return => format!("return {}", c.raw),
     }
 }
 
 fn format_guard_context(c: &ConditionInfo, sym_name: &str) -> String {
-    if c.kind == ConditionKind::Guard {
-        format!("early-exit guard (`{}`) in `{sym_name}`", c.action)
-    } else {
-        format!("conditional branch in `{sym_name}`")
+    match c.kind {
+        ConditionKind::Guard => format!("early-exit guard (`{}`) in `{sym_name}`", c.action),
+        ConditionKind::Branch => format!("conditional branch in `{sym_name}`"),
+        ConditionKind::Return => format!("return predicate in `{sym_name}`"),
     }
 }
 
@@ -438,9 +500,28 @@ pub fn is_sensitive_path(path: &str, tier: FileTier) -> Option<&'static str> {
     if !matches!(tier, FileTier::Prod | FileTier::Config) {
         return None;
     }
-    ["auth", "security", "permission", "rbac", "crypto"]
-        .into_iter()
-        .find(|&kw| norm.contains(kw))
+    for kw in ["security", "permission", "rbac", "crypto"] {
+        if norm.contains(kw) {
+            return Some(kw);
+        }
+    }
+    let has_auth_seg = norm.split(|c: char| !c.is_ascii_alphanumeric()).any(|seg| {
+        matches!(
+            seg,
+            "auth"
+                | "authn"
+                | "authz"
+                | "oauth"
+                | "authorize"
+                | "authorized"
+                | "authenticate"
+                | "authenticated"
+        )
+    });
+    if has_auth_seg {
+        return Some("auth");
+    }
+    None
 }
 
 pub fn evaluate_file_rules(input: &RuleFileInput<'_>) -> Vec<Finding> {
@@ -667,9 +748,15 @@ pub fn evaluate_file_rules_with_config(
 
         // Rule 3: deleted-test-assertions (actual test cases, not helper functions).
         if sym.is_test && sym.kind == crate::ir::SymbolKind::Test {
+            let is_moved_dest = matches!(sym.change, DeltaKind::Moved { .. })
+                && sym.new_line.is_some()
+                && (sym.assertion_delta < 0 || sym.new_weak_assertions > sym.old_weak_assertions);
             match &sym.change {
-                DeltaKind::SignatureChanged { .. } | DeltaKind::BodyChanged
-                    if sym.new_assertions < sym.old_assertions
+                DeltaKind::SignatureChanged { .. }
+                | DeltaKind::BodyChanged
+                | DeltaKind::Moved { .. }
+                    if (!matches!(sym.change, DeltaKind::Moved { .. }) || is_moved_dest)
+                        && sym.new_assertions < sym.old_assertions
                         && !(sym.new_assertions > 0
                             && sym.new_weak_assertions <= sym.old_weak_assertions
                             && has_added_test_with_assertions
@@ -718,8 +805,11 @@ pub fn evaluate_file_rules_with_config(
                         ),
                     );
                 }
-                DeltaKind::SignatureChanged { .. } | DeltaKind::BodyChanged
-                    if sym.new_weak_assertions > sym.old_weak_assertions
+                DeltaKind::SignatureChanged { .. }
+                | DeltaKind::BodyChanged
+                | DeltaKind::Moved { .. }
+                    if (!matches!(sym.change, DeltaKind::Moved { .. }) || is_moved_dest)
+                        && sym.new_weak_assertions > sym.old_weak_assertions
                         && sym.new_assertions <= sym.old_assertions =>
                 {
                     push_if_allowed(
@@ -854,8 +944,8 @@ pub fn evaluate_file_rules_with_config(
                             &mut findings,
                             make_finding(
                                 "public-api-changed",
-                                Severity::Medium,
-                                FindingKind::Signal,
+                                Severity::High,
+                                FindingKind::Alert,
                                 input.path,
                                 sym.old_line,
                                 sym.old_span.map(|s| s.end_line),
@@ -869,12 +959,23 @@ pub fn evaluate_file_rules_with_config(
                 }
             }
 
+            let is_moved_with_regression = matches!(sym.change, DeltaKind::Moved { .. })
+                && sym.new_line.is_some()
+                && (!sym.condition_changes.is_empty()
+                    || !sym.arith_changes.is_empty()
+                    || !sym.selection_changes.is_empty()
+                    || sym.guard_delta < 0
+                    || sym.error_handler_delta < 0
+                    || sym.auth_guard_delta < 0);
             if matches!(
                 sym.change,
                 DeltaKind::SignatureChanged { .. } | DeltaKind::BodyChanged
-            ) {
+            ) || is_moved_with_regression
+            {
                 // Rule 9: error-handling-weakened
-                if sym.new_error_handlers < sym.old_error_handlers {
+                if sym.new_error_handlers < sym.old_error_handlers
+                    && !error_handler_moved_to_helper(sym, &input.delta.symbols)
+                {
                     push_if_allowed(
                         &mut findings,
                         make_finding(
@@ -898,7 +999,9 @@ pub fn evaluate_file_rules_with_config(
                 }
 
                 // Rule 10: guard-clause-removed
-                if sym.new_guards < sym.old_guards {
+                if sym.new_guards < sym.old_guards
+                    && !guard_moved_to_helper_or_caller(sym, &input.delta.symbols)
+                {
                     let rationale = "Removed early-exit guard may allow previously rejected inputs to continue down the main execution path.".to_string();
                     let (evidence, context) = if let Some(first) = sym.removed_guards.first() {
                         let extra = sym.removed_guards.len().saturating_sub(1);
@@ -995,6 +1098,14 @@ pub fn evaluate_file_rules_with_config(
                             } else {
                                 (Severity::Medium, FindingKind::Signal)
                             };
+                            let is_return = cc.new.kind == ConditionKind::Return;
+                            let label = if is_guard {
+                                "Guard"
+                            } else if is_return {
+                                "Return"
+                            } else {
+                                "Branch"
+                            };
                             let (msg, mut rationale) = match inv {
                                 InversionKind::LogicalOpFlipped => {
                                     let effect = match (&cc.old.expr, &cc.new.expr) {
@@ -1016,33 +1127,50 @@ pub fn evaluate_file_rules_with_config(
                                         ) => "narrows condition",
                                         _ => "broadens/narrows condition",
                                     };
-                                    let label = if is_guard { "Guard" } else { "Branch" };
+                                    let rationale = if is_return {
+                                        format!(
+                                            "Logical operator flipped (`&&` <-> `||`, {effect}) in the returned predicate."
+                                        )
+                                    } else {
+                                        format!(
+                                            "Logical operator flipped (`&&` <-> `||`, {effect}) while preserving the same control path."
+                                        )
+                                    };
                                     (
                                         format!(
                                             "{label} logical operator flipped (`&&` <-> `||`, {effect}) in `{}`",
                                             sym.qualified_name
                                         ),
-                                        format!(
-                                            "Logical operator flipped (`&&` <-> `||`, {effect}) while preserving the same control path."
-                                        ),
+                                        rationale,
                                     )
                                 }
                                 _ => {
-                                    let label = if is_guard { "Guard" } else { "Branch" };
-                                    let rationale = match inv {
-                                        InversionKind::NegationToggled => {
+                                    let rationale = match (is_return, inv) {
+                                        (true, InversionKind::NegationToggled) => {
+                                            "Negation was toggled in the returned predicate, reversing the return outcome."
+                                        }
+                                        (true, InversionKind::ComparisonFlipped) => {
+                                            "Comparison operator was flipped in the returned predicate, inverting the return outcome."
+                                        }
+                                        (true, InversionKind::DirectionFlipped) => {
+                                            "Comparison direction was flipped in the returned predicate, inverting the return outcome."
+                                        }
+                                        (true, InversionKind::BoolLiteralFlipped) => {
+                                            "Boolean literal was flipped in the returned predicate, reversing the return outcome."
+                                        }
+                                        (false, InversionKind::NegationToggled) => {
                                             "Negation was toggled while preserving the same control path, reversing which inputs take this branch."
                                         }
-                                        InversionKind::ComparisonFlipped => {
+                                        (false, InversionKind::ComparisonFlipped) => {
                                             "Comparison operator was flipped while preserving the same control path, inverting the branch outcome."
                                         }
-                                        InversionKind::DirectionFlipped => {
+                                        (false, InversionKind::DirectionFlipped) => {
                                             "Comparison direction was flipped while preserving the same control path, inverting the branch outcome."
                                         }
-                                        InversionKind::BoolLiteralFlipped => {
+                                        (false, InversionKind::BoolLiteralFlipped) => {
                                             "Boolean literal was flipped while preserving the same control path, reversing branch execution."
                                         }
-                                        InversionKind::LogicalOpFlipped => unreachable!(),
+                                        (_, InversionKind::LogicalOpFlipped) => unreachable!(),
                                     };
                                     (
                                         format!(
@@ -1139,8 +1267,12 @@ pub fn evaluate_file_rules_with_config(
                             );
                         }
                         ConditionChangeKind::ThresholdChanged(td) => {
-                            let severity = if cc.old.kind == ConditionKind::Guard
+                            let severity = if td.is_int_only_equiv {
+                                Severity::Info
+                            } else if cc.old.kind == ConditionKind::Guard
                                 || cc.new.kind == ConditionKind::Guard
+                                || cc.old.kind == ConditionKind::Return
+                                || cc.new.kind == ConditionKind::Return
                                 || td.is_limit_ident
                                 || td.is_large_shift
                             {
@@ -1148,15 +1280,74 @@ pub fn evaluate_file_rules_with_config(
                             } else {
                                 Severity::Info
                             };
-                            let msg = if td.direction == "boundary-shifted" {
-                                format!(
-                                    "Boundary condition shifted ({}) in `{}`",
-                                    td.magnitude, sym.qualified_name
+                            let (msg, rationale, suggested_check) = if td.is_int_only_equiv {
+                                let check = match &td.fractional_sample {
+                                    Some(sample) => format!(
+                                        "Verify whether `{}` can be fractional (e.g. test `{}` = `{}`).",
+                                        td.lhs_ident, td.lhs_ident, sample
+                                    ),
+                                    None => format!(
+                                        "Verify whether `{}` can be fractional.",
+                                        td.lhs_ident
+                                    ),
+                                };
+                                (
+                                    format!(
+                                        "Boundary shifted ({}; equivalent for integers only) in `{}`",
+                                        td.magnitude, sym.qualified_name
+                                    ),
+                                    format!(
+                                        "`{}` -> `{}` is equivalent only for integer `{}`; fractional values between `{}` and `{}` change behavior.",
+                                        cc.old.raw,
+                                        cc.new.raw,
+                                        td.lhs_ident,
+                                        td.old_raw,
+                                        td.new_raw
+                                    ),
+                                    check,
+                                )
+                            } else if td.direction == "boundary-shifted" && td.old_raw == td.new_raw
+                            {
+                                (
+                                    format!(
+                                        "Boundary condition shifted ({}) in `{}`",
+                                        td.magnitude, sym.qualified_name
+                                    ),
+                                    format!(
+                                        "Boundary inclusivity shifted ({}) comparing `{}` against `{}`.",
+                                        td.magnitude, td.lhs_ident, td.new_raw
+                                    ),
+                                    format!(
+                                        "Test `{}` at the exact equality boundary (`{} == {}`).",
+                                        sym.qualified_name, td.lhs_ident, td.new_raw
+                                    ),
                                 )
                             } else {
-                                format!(
-                                    "Numeric threshold {} ({}) in `{}`",
-                                    td.direction, td.magnitude, sym.qualified_name
+                                let msg = if td.direction == "boundary-shifted" {
+                                    format!(
+                                        "Boundary condition shifted ({}) in `{}`",
+                                        td.magnitude, sym.qualified_name
+                                    )
+                                } else {
+                                    format!(
+                                        "Numeric threshold {} ({}) in `{}`",
+                                        td.direction, td.magnitude, sym.qualified_name
+                                    )
+                                };
+                                (
+                                    msg,
+                                    format!(
+                                        "Threshold/boundary {} ({}) on `{}` (`{}` -> `{}`).",
+                                        td.direction,
+                                        td.magnitude,
+                                        td.lhs_ident,
+                                        td.old_raw,
+                                        td.new_raw
+                                    ),
+                                    format!(
+                                        "Test `{}` at boundary values around `{}` and `{}`.",
+                                        sym.qualified_name, td.old_raw, td.new_raw
+                                    ),
                                 )
                             };
                             let context = FindingContext {
@@ -1168,18 +1359,8 @@ pub fn evaluate_file_rules_with_config(
                                     &cc.new,
                                     &sym.qualified_name,
                                 )),
-                                rationale: format!(
-                                    "Threshold/boundary {} ({}) on `{}` (`{}` -> `{}`).",
-                                    td.direction,
-                                    td.magnitude,
-                                    td.lhs_ident,
-                                    td.old_raw,
-                                    td.new_raw
-                                ),
-                                suggested_check: format!(
-                                    "Test `{}` at boundary values around `{}` and `{}`.",
-                                    sym.qualified_name, td.old_raw, td.new_raw
-                                ),
+                                rationale,
+                                suggested_check,
                             };
                             push_if_allowed(
                                 &mut findings,
@@ -1911,6 +2092,9 @@ fn extract_raw_ignores(bytes: &[u8]) -> Vec<IgnoreDirective> {
         let Some(pos) = line.find("tovmek-ignore:") else {
             continue;
         };
+        if !has_unquoted_comment_before(&line[..pos]) {
+            continue;
+        }
         let rest = line[pos + "tovmek-ignore:".len()..].trim_start();
         let end = rest
             .find(|c: char| {
@@ -1925,6 +2109,49 @@ fn extract_raw_ignores(bytes: &[u8]) -> Vec<IgnoreDirective> {
         }
     }
     out
+}
+
+fn has_unquoted_comment_before(prefix: &str) -> bool {
+    let bytes = prefix.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' | b'`' => quote = Some(b),
+            b'#' if bytes.get(i + 1) != Some(&b'[')
+                && !(bytes.get(i + 1) == Some(&b'!') && bytes.get(i + 2) == Some(&b'[')) =>
+            {
+                return true;
+            }
+            b'/' if i + 1 < bytes.len() && matches!(bytes[i + 1], b'/' | b'*') => return true,
+            b'-' if i + 1 < bytes.len()
+                && bytes[i + 1] == b'-'
+                && (i == 0
+                    || (!bytes[i - 1].is_ascii_alphanumeric()
+                        && !matches!(bytes[i - 1], b'_' | b')' | b']' | b'-' | b'+')))
+                && bytes
+                    .get(i + 2)
+                    .is_none_or(|c| c.is_ascii_whitespace() || *c == b'-') =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
 }
 
 fn extract_added_lines(new_bytes: &[u8], diff: &LineDiffSummary) -> Vec<(usize, String)> {
@@ -1961,10 +2188,8 @@ fn is_conflict_sep(line: &str) -> bool {
 }
 
 fn scan_verified_secret(line: &str, path: &str) -> Option<(&'static str, String)> {
+    // 2.1 B12: Check placeholder hints on matched token & immediate assignment key (not whole line).
     let lower_line = line.to_ascii_lowercase();
-    if is_placeholder_hint(&lower_line) {
-        return None;
-    }
 
     // PEM private key header.
     for header in [
@@ -1974,7 +2199,12 @@ fn scan_verified_secret(line: &str, path: &str) -> Option<(&'static str, String)
         "-----BEGIN OPENSSH PRIVATE KEY-----",
     ] {
         if line.contains(header) {
-            return Some(("private-key", header.to_string()));
+            if !has_placeholder_assignment_key(line, line.find(header).unwrap_or(0))
+                && !is_placeholder_comment_prefix(&lower_line)
+            {
+                return Some(("private-key", header.to_string()));
+            }
+            return None;
         }
     }
 
@@ -2166,7 +2396,9 @@ fn scan_verified_secret(line: &str, path: &str) -> Option<(&'static str, String)
             }
 
             let token = &line[start..end];
-            if is_placeholder_hint(&token.to_ascii_lowercase()) {
+            if is_placeholder_token(&token.to_ascii_lowercase())
+                || has_placeholder_assignment_key(line, start)
+            {
                 continue;
             }
             return Some((spec.label, redact_secret(spec.prefix, token)));
@@ -2219,7 +2451,9 @@ fn scan_sendgrid_key(line: &str) -> Option<(&'static str, String)> {
         }
 
         let token = &line[start..j];
-        if is_placeholder_hint(&token.to_ascii_lowercase()) {
+        if is_placeholder_token(&token.to_ascii_lowercase())
+            || has_placeholder_assignment_key(line, start)
+        {
             continue;
         }
         return Some(("sendgrid-key", redact_secret(PREFIX, token)));
@@ -2325,12 +2559,18 @@ fn scan_db_url_password(line: &str) -> Option<(&'static str, String)> {
 }
 
 fn has_template_marker(s: &str) -> bool {
-    s.contains('$')
-        || s.contains('{')
-        || s.contains('}')
+    let bare_dollar_var = s.starts_with('$')
+        && s.len() > 1
+        && (s.as_bytes()[1].is_ascii_alphabetic() || s.as_bytes()[1] == b'_')
+        && s[1..]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    s.contains("${")
+        || s.contains("$(")
+        || bare_dollar_var
+        || (s.contains('{') && s.contains('}'))
+        || (s.contains('<') && s.contains('>'))
         || s.contains("%s")
-        || s.contains('<')
-        || s.contains('>')
 }
 
 fn is_placeholder_db_password(lower_pw: &str) -> bool {
@@ -2376,6 +2616,79 @@ fn is_local_or_docker_host(lower_host: &str) -> bool {
     !lower_host.contains('.')
 }
 
+fn scan_ci_cmd_for_ignored_failure(cmd_line: &str) -> bool {
+    let unquoted = strip_quoted_strings(cmd_line);
+    let lower = unquoted.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'|' && i + 1 < bytes.len() && bytes[i + 1] == b'|' {
+            let after = lower[i + 2..].trim_start();
+            let is_exit_zero = after.strip_prefix("exit").is_some_and(|r| {
+                r.starts_with(|c: char| c.is_ascii_whitespace())
+                    && starts_with_shell_token(r.trim_start(), "0")
+            });
+            if starts_with_shell_token(after, "true")
+                || starts_with_shell_token(after, ":")
+                || is_exit_zero
+            {
+                let seg = last_command_segment(&lower[..i]);
+                if segment_invokes_runner(seg) {
+                    return true;
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b';' {
+            let after = lower[i + 1..].trim_start();
+            if starts_with_shell_token(after, "true") {
+                let seg = last_command_segment(&lower[..i]);
+                if segment_invokes_runner(seg) {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn extract_shell_c_bodies(cmd_line: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = cmd_line.as_bytes();
+    let lower = cmd_line.to_ascii_lowercase();
+    for shell in ["bash -c ", "sh -c ", "zsh -c ", "cmd /c ", "pwsh -c "] {
+        let mut from = 0;
+        while let Some(rel) = lower[from..].find(shell) {
+            let start = from + rel + shell.len();
+            from = start;
+            let rest = &cmd_line[start..];
+            let trimmed_start = rest.len() - rest.trim_start().len();
+            let body_start = start + trimmed_start;
+            if body_start >= bytes.len() {
+                continue;
+            }
+            let q = bytes[body_start];
+            if q == b'"' || q == b'\'' {
+                let mut i = body_start + 1;
+                while i < bytes.len() {
+                    if q == b'"' && bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == q {
+                        out.push(&cmd_line[body_start + 1..i]);
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+        }
+    }
+    out
+}
+
 fn scan_ci_gate_weakened(line: &str) -> Option<(&'static str, String)> {
     let trimmed_raw = line.trim();
     if trimmed_raw.is_empty() || trimmed_raw.starts_with('#') {
@@ -2408,39 +2721,13 @@ fn scan_ci_gate_weakened(line: &str) -> Option<(&'static str, String)> {
     } else {
         kv_candidate
     };
-    let unquoted = strip_quoted_strings(cmd_line);
-    let lower = unquoted.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'|' && i + 1 < bytes.len() && bytes[i + 1] == b'|' {
-            let after = lower[i + 2..].trim_start();
-            let is_exit_zero = after.strip_prefix("exit").is_some_and(|r| {
-                r.starts_with(|c: char| c.is_ascii_whitespace())
-                    && starts_with_shell_token(r.trim_start(), "0")
-            });
-            if starts_with_shell_token(after, "true")
-                || starts_with_shell_token(after, ":")
-                || is_exit_zero
-            {
-                let seg = last_command_segment(&lower[..i]);
-                if segment_invokes_runner(seg) {
-                    return Some(("ignored runner failure", code.to_string()));
-                }
-            }
-            i += 2;
-            continue;
+    if scan_ci_cmd_for_ignored_failure(cmd_line) {
+        return Some(("ignored runner failure", code.to_string()));
+    }
+    for nested in extract_shell_c_bodies(cmd_line) {
+        if scan_ci_cmd_for_ignored_failure(nested) {
+            return Some(("ignored runner failure", code.to_string()));
         }
-        if bytes[i] == b';' {
-            let after = lower[i + 1..].trim_start();
-            if starts_with_shell_token(after, "true") {
-                let seg = last_command_segment(&lower[..i]);
-                if segment_invokes_runner(seg) {
-                    return Some(("ignored runner failure", code.to_string()));
-                }
-            }
-        }
-        i += 1;
     }
 
     None
@@ -2681,14 +2968,52 @@ fn segment_invokes_runner(seg: &str) -> bool {
     false
 }
 
-fn is_placeholder_hint(lower: &str) -> bool {
+fn is_placeholder_word(lower: &str) -> bool {
     lower.contains("example")
         || lower.contains("dummy")
         || lower.contains("fake")
         || lower.contains("placeholder")
         || lower.contains("test_key")
         || lower.contains("xxxx")
-        || lower.contains("0000")
+}
+
+fn is_placeholder_token(lower_tok: &str) -> bool {
+    if is_placeholder_word(lower_tok) || lower_tok.contains("0000") {
+        return true;
+    }
+    let zeros = lower_tok.bytes().filter(|&b| b == b'0').count();
+    lower_tok.len() >= 12 && zeros * 2 >= lower_tok.len()
+}
+
+fn is_placeholder_comment_prefix(lower_line: &str) -> bool {
+    let trimmed = lower_line.trim_start();
+    (trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with("/*"))
+        && is_placeholder_word(trimmed)
+}
+
+fn has_placeholder_assignment_key(line: &str, token_start: usize) -> bool {
+    let mut before = line[..token_start].trim_end();
+    // Strip a single opening quote directly wrapping the token (e.g. `exampleKey = "ghp_..."`).
+    if let Some(stripped) = before.strip_suffix(['"', '\'', '`']) {
+        before = stripped.trim_end();
+    }
+    let Some(lhs) = before
+        .strip_suffix('=')
+        .or_else(|| before.strip_suffix(':'))
+    else {
+        return false;
+    };
+    let lhs = lhs.trim_end();
+    // Reject comparison operators (`==`, `!=`, `<=`, `>=`) and ternary/URL fragments.
+    if lhs.ends_with(['=', '!', '<', '>']) {
+        return false;
+    }
+    let key_trimmed = lhs.trim_end_matches(['"', '\'']);
+    let key_start = key_trimmed
+        .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
+        .map_or(0, |p| p + 1);
+    let key = &key_trimmed[key_start..];
+    !key.is_empty() && is_placeholder_word(&key.to_ascii_lowercase())
 }
 
 fn redact_secret(prefix: &str, token: &str) -> String {
@@ -2743,5 +3068,28 @@ mod tests {
 
         assert_eq!(rule_meta("nonexistent-rule"), None);
         assert_eq!((high, medium, info), (17, 12, 2));
+
+        let readme = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md"))
+            .expect("read README.md");
+        let total = RULE_CATALOG.len();
+        let signals = medium + info;
+        assert!(readme.contains(&format!(
+            "{total} deterministic rules ({high} high alerts, {signals} review signals)"
+        )));
+        assert!(readme.contains(&format!(
+            "**{total} rules**: **{high} high-severity alerts**"
+        )));
+        assert!(readme.contains(&format!(
+            "**{signals} review signals** ({medium} medium, {info} info)"
+        )));
+        assert!(readme.contains(&format!("### High alerts ({high})")));
+        assert!(readme.contains(&format!("### Review signals ({signals})")));
+        for meta in RULE_CATALOG {
+            assert!(
+                readme.contains(&format!("| `{}` |", meta.id)),
+                "README.md missing rule row for `{}`",
+                meta.id
+            );
+        }
     }
 }

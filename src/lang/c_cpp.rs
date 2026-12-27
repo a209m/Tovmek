@@ -3,15 +3,16 @@ use std::collections::HashMap;
 use tree_sitter::{Node, Tree};
 
 use crate::ir::{
-    Export, FileSemantics, Import, PrimitiveKind, Symbol, SymbolKind, Visibility, fnv1a_64_str,
-    fnv1a_64_tokens,
+    ArithOpInfo, ConditionInfo, Export, FileSemantics, Import, PrimitiveKind, Symbol, SymbolKind,
+    Visibility, fnv1a_64_str, fnv1a_64_tokens,
 };
 
 use super::{
-    LocalVarKind, collect_normalized_tokens, comment_directive_body, extract_signature,
-    first_non_comment_named_child, has_comment_in_range, has_comment_inside, is_comment_kind,
-    is_placeholder_expr, is_statically_falsy_condition, is_stub_message, looks_like_sql_text,
-    make_primitive, node_span, node_text, normalize_ws,
+    LocalVarKind, collect_normalized_tokens, comment_directive_body,
+    cond::{extract_condition_info, extract_return_condition_info},
+    expr, extract_signature, first_non_comment_named_child, has_comment_in_range,
+    has_comment_inside, is_comment_kind, is_placeholder_expr, is_statically_falsy_condition,
+    is_stub_message, looks_like_sql_text, make_primitive, node_span, node_text, normalize_ws,
 };
 
 #[derive(Default)]
@@ -20,6 +21,8 @@ struct BodyStats {
     weak_assertion_count: u32,
     guard_count: u32,
     error_handler_count: u32,
+    conditions: Vec<ConditionInfo>,
+    arith_ops: Vec<ArithOpInfo>,
 }
 
 #[derive(Clone, Default)]
@@ -177,7 +180,21 @@ fn walk_items(
                     );
                 }
             }
-            "template_declaration" | "linkage_specification" => {
+            "template_declaration" => {
+                walk_items(child, bytes, in_test, is_cpp, current_vis, owner, ctx, sem);
+            }
+            "linkage_specification" => {
+                if let Some(body) = child.child_by_field_name("body") {
+                    if body.kind() == "declaration_list" {
+                        walk_items(body, bytes, in_test, is_cpp, current_vis, owner, ctx, sem);
+                    } else {
+                        walk_items(child, bytes, in_test, is_cpp, current_vis, owner, ctx, sem);
+                    }
+                } else {
+                    walk_items(child, bytes, in_test, is_cpp, current_vis, owner, ctx, sem);
+                }
+            }
+            "preproc_ifdef" | "preproc_if" | "preproc_else" | "preproc_elif" => {
                 walk_items(child, bytes, in_test, is_cpp, current_vis, owner, ctx, sem);
             }
             "class_specifier" | "struct_specifier" | "enum_specifier" => {
@@ -460,8 +477,8 @@ fn extract_function(
         guard_count: stats.guard_count,
         auth_guard_count: 0,
         error_handler_count: stats.error_handler_count,
-        conditions: Vec::new(),
-        arith_ops: Vec::new(),
+        conditions: stats.conditions,
+        arith_ops: stats.arith_ops,
         selections: Vec::new(),
         api_surface: None,
     });
@@ -508,7 +525,26 @@ fn scan_node_for_stats(
     ctx: &mut CCtx,
     sem: &mut FileSemantics,
 ) {
+    if !in_test {
+        expr::scan_arith_node(node, bytes, &mut stats.arith_ops);
+    }
     match node.kind() {
+        "lambda_expression" => {
+            let saved_guards = stats.guard_count;
+            let saved_conds = stats.conditions.len();
+            let saved_arith = stats.arith_ops.len();
+            let mut inner_ctx = ctx.clone();
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                if !is_comment_kind(child.kind()) {
+                    scan_node_for_stats(child, bytes, in_test, stats, &mut inner_ctx, sem);
+                }
+            }
+            stats.guard_count = saved_guards;
+            stats.conditions.truncate(saved_conds);
+            stats.arith_ops.truncate(saved_arith);
+            return;
+        }
         "init_declarator" => {
             record_c_init_decl(node, bytes, &mut ctx.vars);
         }
@@ -539,15 +575,53 @@ fn scan_node_for_stats(
             }
             return;
         }
-        "if_statement" => {
-            let falsy = node
-                .child_by_field_name("condition")
-                .is_some_and(|c| is_statically_falsy_condition(node_text(c, bytes)));
-            if !falsy
-                && let Some(cons) = node.child_by_field_name("consequence")
-                && block_directly_exits(cons)
+        "while_statement" => {
+            if let (Some(cd), Some(cs)) = (
+                node.child_by_field_name("condition"),
+                node.child_by_field_name("body"),
+            ) {
+                stats
+                    .conditions
+                    .push(extract_condition_info(node, cd, cs, None, false, bytes));
+            }
+        }
+        "conditional_expression" => {
+            if let (Some(cd), Some(cs), Some(alt)) = (
+                node.child_by_field_name("condition"),
+                node.child_by_field_name("consequence"),
+                node.child_by_field_name("alternative"),
+            ) {
+                stats.conditions.push(extract_condition_info(
+                    node,
+                    cd,
+                    cs,
+                    Some(alt),
+                    false,
+                    bytes,
+                ));
+            }
+        }
+        "return_statement" => {
+            if !in_test
+                && let Some(arg) = first_non_comment_named_child(node)
+                && let Some(cond) = extract_return_condition_info(node, arg, bytes)
             {
+                stats.conditions.push(cond);
+            }
+        }
+        "if_statement" => {
+            let cond = node.child_by_field_name("condition");
+            let cons = node.child_by_field_name("consequence");
+            let falsy = cond.is_some_and(|c| is_statically_falsy_condition(node_text(c, bytes)));
+            let is_guard = !falsy && cons.is_some_and(block_directly_exits);
+            if is_guard {
                 stats.guard_count += 1;
+            }
+            if let (Some(cd), Some(cs)) = (cond, cons) {
+                let alt = node.child_by_field_name("alternative");
+                stats
+                    .conditions
+                    .push(extract_condition_info(node, cd, cs, alt, is_guard, bytes));
             }
         }
         "throw_statement" => {

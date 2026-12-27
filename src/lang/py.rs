@@ -8,9 +8,10 @@ use crate::ir::{
 };
 use crate::lang::{
     LocalVarKind, all_non_comment_named_children, collect_normalized_tokens,
-    cond::extract_condition_info, expr, extract_signature, has_comment_in_range,
-    has_comment_inside, is_comment_kind, is_placeholder_expr, is_sql_sink_method,
-    looks_like_sql_text, make_primitive, node_span, node_text, normalize_ws,
+    cond::{extract_condition_info, extract_return_condition_info},
+    expr, extract_signature, has_comment_in_range, has_comment_inside, is_comment_kind,
+    is_placeholder_expr, is_sql_sink_method, looks_like_sql_text, make_primitive, node_span,
+    node_text, normalize_ws,
 };
 
 #[derive(Default)]
@@ -300,7 +301,7 @@ fn extract_function(
         return;
     };
     let name = node_text(name_node, bytes).to_string();
-    let is_test = parent_in_test || name.starts_with("test_");
+    let is_test = parent_in_test || (name.starts_with("test_") && owner.is_none());
     let qualified_name = match owner {
         Some(cls) => format!("{cls}::{name}"),
         None => name.clone(),
@@ -502,6 +503,27 @@ fn scan_node_for_stats(
                     .insert(node_text(target, bytes).to_string());
             }
         }
+        "identifier" => {
+            let ident = node_text(node, bytes).trim();
+            if matches!(ident, "CERT_NONE" | "_create_unverified_context")
+                && let Some(resolved) = ctx.import_aliases.get(ident)
+                && matches!(
+                    resolved.as_str(),
+                    "ssl.CERT_NONE" | "ssl._create_unverified_context"
+                )
+                && (resolved != "ssl.CERT_NONE" || !is_inside_py_comparison(node))
+                && node.parent().is_none_or(|p| {
+                    p.kind() != "import_from_statement" && p.kind() != "aliased_import"
+                })
+            {
+                sem.primitives.push(make_primitive(
+                    PrimitiveKind::TlsVerificationDisabled,
+                    node_span(node),
+                    in_test,
+                    resolved.clone(),
+                ));
+            }
+        }
         "attribute" => {
             let text = resolve_py_alias(&normalize_ws(node_text(node, bytes)), &ctx.import_aliases);
             if text == "ssl._create_unverified_context"
@@ -625,6 +647,30 @@ fn scan_node_for_stats(
             }
             return;
         }
+        "while_statement" => {
+            if let (Some(cd), Some(cs)) = (
+                node.child_by_field_name("condition"),
+                node.child_by_field_name("body"),
+            ) {
+                let alt = node.child_by_field_name("alternative");
+                stats
+                    .conditions
+                    .push(extract_condition_info(node, cd, cs, alt, false, bytes));
+            }
+        }
+        "conditional_expression" => {
+            let parts = all_non_comment_named_children(node);
+            if parts.len() == 3 {
+                stats.conditions.push(extract_condition_info(
+                    node,
+                    parts[1],
+                    parts[0],
+                    Some(parts[2]),
+                    false,
+                    bytes,
+                ));
+            }
+        }
         "if_statement" | "elif_clause" => {
             let cond = node.child_by_field_name("condition");
             let cons = node.child_by_field_name("consequence");
@@ -669,6 +715,17 @@ fn scan_node_for_stats(
                 }
                 scan_body_stats(block, bytes, in_test, stats, ctx, sem);
                 return;
+            }
+        }
+        "return_statement" => {
+            if !in_test {
+                let children = all_non_comment_named_children(node);
+                if children.len() == 1
+                    && children[0].kind() != "expression_list"
+                    && let Some(cond) = extract_return_condition_info(node, children[0], bytes)
+                {
+                    stats.conditions.push(cond);
+                }
             }
         }
         "raise_statement" => {
@@ -946,6 +1003,49 @@ fn classify_py_expr(
 ) -> LocalVarKind {
     let n = unwrap_py_parens(node);
     match n.kind() {
+        "concatenated_string" => {
+            let mut static_text = String::new();
+            let mut has_dynamic = false;
+            let mut has_static_only = true;
+            let mut cc = n.walk();
+            for part in n.named_children(&mut cc) {
+                if is_comment_kind(part.kind()) {
+                    continue;
+                }
+                if part.kind() != "string" {
+                    has_dynamic = true;
+                    has_static_only = false;
+                    continue;
+                }
+                let (st, interps) = split_py_fstring(part, bytes);
+                if interps.is_empty() {
+                    static_text.push_str(unquote(node_text(part, bytes)));
+                } else {
+                    static_text.push_str(&st);
+                    if !interps.iter().all(|e| {
+                        matches!(
+                            classify_py_expr(*e, bytes, vars),
+                            LocalVarKind::StaticLiteral
+                        )
+                    }) {
+                        has_static_only = false;
+                    }
+                    if !interps
+                        .iter()
+                        .all(|e| is_py_static_or_placeholder(*e, bytes, vars))
+                    {
+                        has_dynamic = true;
+                    }
+                }
+            }
+            if has_static_only || (!has_dynamic && looks_like_sql_text(&static_text)) {
+                LocalVarKind::StaticLiteral
+            } else if has_dynamic && looks_like_sql_text(&static_text) {
+                LocalVarKind::DynamicSql
+            } else {
+                LocalVarKind::DynamicString
+            }
+        }
         "string" => {
             let (static_text, interps) = split_py_fstring(n, bytes);
             if interps.is_empty() {
@@ -1428,11 +1528,16 @@ fn check_py_security_call(
     }
 
     // SqlInterpolation
+    let resolved_callee = resolve_py_alias(&callee, &ctx.import_aliases);
     let is_sql_sink = if func.kind() == "attribute" {
         func.child_by_field_name("attribute")
             .is_some_and(|a| is_sql_sink_method(node_text(a, bytes)))
+            || matches!(resolved_callee.as_str(), "sqlalchemy.text" | "sa.text")
     } else {
-        callee == "text"
+        matches!(
+            resolved_callee.as_str(),
+            "text" | "sqlalchemy.text" | "sa.text"
+        ) || callee == "text"
     };
     if is_sql_sink
         && let Some(&sql_arg) = positional.first()

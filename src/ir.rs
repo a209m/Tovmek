@@ -37,6 +37,7 @@ pub struct Span {
 pub enum ConditionKind {
     Guard,
     Branch,
+    Return,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -55,6 +56,10 @@ pub enum CompareOp {
     LtEq,
     Gt,
     GtEq,
+    In,
+    NotIn,
+    Is,
+    IsNot,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -91,6 +96,7 @@ pub struct ConditionInfo {
     pub action: String,
     pub consequence_hash: u64,
     pub alternative_hash: Option<u64>,
+    pub fallthrough_hash: Option<u64>,
     pub expr: ConditionExpr,
 }
 
@@ -233,6 +239,7 @@ pub struct ApiParam {
     pub optional: bool,
     pub type_text: String,
     pub object_props: Vec<ApiProp>,
+    pub object_rest_hash: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

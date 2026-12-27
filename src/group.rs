@@ -435,7 +435,9 @@ fn classify_bucket(f: &GroupFileInput<'_>) -> (ReviewBucket, Vec<String>) {
 
     let ws_only = f.line_diff.meaningful_lines == 0 && f.line_diff.mechanical_lines > 0;
     let has_outside_change = has_meaningful_hunk_outside_symbols(f.line_diff, f.delta);
-    if ws_only || (f.delta.is_formatting_only && !has_outside_change) {
+    if !f.delta.has_behavioral_change
+        && (ws_only || (f.delta.is_formatting_only && !has_outside_change))
+    {
         tags.push("formatting-only".to_string());
         return (ReviewBucket::MechanicalNoise, tags);
     }
@@ -813,6 +815,16 @@ fn is_test_impl_pair(a: &str, b: &str) -> bool {
     !base_a.is_empty() && base_a == base_b && (looks_like_test_file(a) != looks_like_test_file(b))
 }
 
+fn has_test_suffix(orig: &str, suffix: &str) -> bool {
+    if orig.ends_with(suffix) {
+        return true;
+    }
+    let lo = orig.to_ascii_lowercase();
+    let ls = suffix.to_ascii_lowercase();
+    lo.strip_suffix(&ls)
+        .is_some_and(|stem| stem.ends_with(['_', '-', '.']))
+}
+
 fn looks_like_test_file(norm: &str) -> bool {
     let orig = norm.rsplit('/').next().unwrap_or(norm);
     let name = orig.to_ascii_lowercase();
@@ -821,15 +833,15 @@ fn looks_like_test_file(norm: &str) -> bool {
         || name.ends_with("_test.rs")
         || name.ends_with("_test.py")
         || name.ends_with("_test.php")
-        || name.ends_with("test.php")
-        || name.ends_with("test.java")
-        || name.ends_with("tests.java")
+        || has_test_suffix(orig, "Test.php")
+        || has_test_suffix(orig, "Test.java")
+        || has_test_suffix(orig, "Tests.java")
         || orig.ends_with("IT.java")
         || orig.ends_with("ITCase.java")
-        || name.ends_with("test.cs")
-        || name.ends_with("tests.cs")
-        || name.ends_with("spec.cs")
-        || name.ends_with("specs.cs")
+        || has_test_suffix(orig, "Test.cs")
+        || has_test_suffix(orig, "Tests.cs")
+        || has_test_suffix(orig, "Spec.cs")
+        || has_test_suffix(orig, "Specs.cs")
         || name.ends_with("_test.rb")
         || name.ends_with("_spec.rb")
         || name.ends_with("_test.c")
@@ -838,9 +850,15 @@ fn looks_like_test_file(norm: &str) -> bool {
         || name.ends_with("_test.cxx")
         || name.ends_with("_unittest.cc")
         || name.ends_with("_unittest.cpp")
-        || name.ends_with("test.cpp")
+        || has_test_suffix(orig, "Test.cpp")
         || name.contains(".test.")
         || name.contains(".spec.")
+}
+
+fn strip_pascal_test_suffix<'a>(orig: &'a str, name: &'a str, suffix: &str) -> Option<&'a str> {
+    has_test_suffix(orig, suffix)
+        .then(|| name.strip_suffix(&suffix.to_ascii_lowercase()))
+        .flatten()
 }
 
 fn canonical_impl_stem(norm: &str) -> String {
@@ -859,9 +877,9 @@ fn canonical_impl_stem(norm: &str) -> String {
         .or_else(|| name.strip_suffix("_test.rs"))
         .or_else(|| name.strip_suffix("_test.py"))
         .or_else(|| name.strip_suffix("_test.php"))
-        .or_else(|| name.strip_suffix("test.php"))
-        .or_else(|| name.strip_suffix("tests.java"))
-        .or_else(|| name.strip_suffix("test.java"))
+        .or_else(|| strip_pascal_test_suffix(orig, &name, "Test.php"))
+        .or_else(|| strip_pascal_test_suffix(orig, &name, "Tests.java"))
+        .or_else(|| strip_pascal_test_suffix(orig, &name, "Test.java"))
         .or_else(|| {
             orig.ends_with("ITCase.java")
                 .then(|| name.strip_suffix("itcase.java"))
@@ -872,10 +890,10 @@ fn canonical_impl_stem(norm: &str) -> String {
                 .then(|| name.strip_suffix("it.java"))
                 .flatten()
         })
-        .or_else(|| name.strip_suffix("tests.cs"))
-        .or_else(|| name.strip_suffix("test.cs"))
-        .or_else(|| name.strip_suffix("specs.cs"))
-        .or_else(|| name.strip_suffix("spec.cs"))
+        .or_else(|| strip_pascal_test_suffix(orig, &name, "Tests.cs"))
+        .or_else(|| strip_pascal_test_suffix(orig, &name, "Test.cs"))
+        .or_else(|| strip_pascal_test_suffix(orig, &name, "Specs.cs"))
+        .or_else(|| strip_pascal_test_suffix(orig, &name, "Spec.cs"))
         .or_else(|| name.strip_suffix("_test.rb"))
         .or_else(|| name.strip_suffix("_spec.rb"))
         .or_else(|| name.strip_suffix("_unittest.cpp"))
@@ -884,7 +902,7 @@ fn canonical_impl_stem(norm: &str) -> String {
         .or_else(|| name.strip_suffix("_test.cxx"))
         .or_else(|| name.strip_suffix("_test.cc"))
         .or_else(|| name.strip_suffix("_test.c"))
-        .or_else(|| name.strip_suffix("test.cpp"))
+        .or_else(|| strip_pascal_test_suffix(orig, &name, "Test.cpp"))
         .or_else(|| name.strip_prefix("test_").map(strip_ext))
         .unwrap_or_else(|| strip_ext(&name));
     stripped.to_string()

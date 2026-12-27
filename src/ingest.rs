@@ -7,6 +7,7 @@ use std::thread;
 
 const ZERO_OID_HEX: &str = "0000000000000000000000000000000000000000";
 const BINARY_SNIFF_LEN: usize = 8 * 1024;
+const MAX_READ_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiffTarget {
@@ -238,7 +239,20 @@ pub fn ingest(repo_root: &Path, target: &DiffTarget) -> Result<Vec<ChangedFile>,
     };
 
     for entry in &raw_entries {
-        if matches!(
+        if entry.status == 'T' {
+            if is_blob_mode(&entry.old_mode) {
+                queue_oid(&entry.old_oid);
+            }
+            if is_blob_mode(&entry.new_mode) && !matches!(target, DiffTarget::WorkingTree) {
+                queue_oid(&entry.new_oid);
+            }
+        } else if entry.status == 'U'
+            && is_zero_oid(&entry.old_oid)
+            && matches!(target, DiffTarget::WorkingTree)
+        {
+            // Resolve HEAD:<path> so untouched HEAD lines in unmerged files are not re-flagged as added.
+            queue_oid(&format!("HEAD:{}", entry.new_path));
+        } else if matches!(
             classify_entry_kind(entry),
             EntryKind::Blob | EntryKind::Unmerged
         ) {
@@ -258,7 +272,12 @@ pub fn ingest(repo_root: &Path, target: &DiffTarget) -> Result<Vec<ChangedFile>,
     let mut files = Vec::with_capacity(raw_entries.len() + untracked.len());
 
     for entry in raw_entries {
-        let entry_kind = classify_entry_kind(&entry);
+        let mut entry_kind = classify_entry_kind(&entry);
+        let old_is_blob = is_blob_mode(&entry.old_mode);
+        let new_is_blob = is_blob_mode(&entry.new_mode);
+        if entry.status == 'T' && (old_is_blob || new_is_blob) {
+            entry_kind = EntryKind::Blob;
+        }
         let kind = match entry.status {
             'A' => ChangeKind::Added,
             'D' => ChangeKind::Deleted,
@@ -283,12 +302,18 @@ pub fn ingest(repo_root: &Path, target: &DiffTarget) -> Result<Vec<ChangedFile>,
         {
             (None, None)
         } else {
-            let old = if !is_zero_oid(&entry.old_oid) {
+            let old = if entry.status == 'T' && !old_is_blob {
+                None
+            } else if !is_zero_oid(&entry.old_oid) {
                 blobs.get(&entry.old_oid).map(|b| normalize_text_eol(b))
+            } else if entry.status == 'U' && matches!(target, DiffTarget::WorkingTree) {
+                blobs
+                    .get(&format!("HEAD:{}", entry.new_path))
+                    .map(|b| normalize_text_eol(b))
             } else {
                 None
             };
-            let new = if entry.status == 'D' {
+            let new = if entry.status == 'D' || (entry.status == 'T' && !new_is_blob) {
                 None
             } else if matches!(target, DiffTarget::WorkingTree) {
                 read_worktree_file(repo_root, &entry.new_path).map(normalize_text_eol_owned)
@@ -360,6 +385,10 @@ fn git_cmd(repo_root: &Path) -> Command {
     #[cfg(windows)]
     cmd.args(["-c", "core.longpaths=true"]);
     cmd
+}
+
+fn is_blob_mode(mode: &str) -> bool {
+    matches!(mode, "100644" | "100755")
 }
 
 fn is_zero_oid(oid: &str) -> bool {
@@ -479,7 +508,7 @@ fn batch_read_blobs(
     let mut header = Vec::new();
     let mut read_err = None;
 
-    for _ in 0..oids.len() {
+    for req_oid in oids {
         header.clear();
         let n = match reader.read_until(0, &mut header) {
             Ok(n) => n,
@@ -510,10 +539,18 @@ fn batch_read_blobs(
             break;
         };
 
-        let mut data = vec![0u8; size];
+        let read_len = size.min(MAX_READ_BYTES);
+        let mut data = vec![0u8; read_len];
         if let Err(e) = reader.read_exact(&mut data) {
             read_err = Some(IngestError(format!("cat-file body read failed: {e}")));
             break;
+        }
+        if size > read_len {
+            let rem = (size - read_len) as u64;
+            if let Err(e) = std::io::copy(&mut (&mut reader).take(rem), &mut std::io::sink()) {
+                read_err = Some(IngestError(format!("cat-file drain failed: {e}")));
+                break;
+            }
         }
         let mut term = [0u8; 1];
         if let Err(e) = reader.read_exact(&mut term) {
@@ -521,7 +558,12 @@ fn batch_read_blobs(
             break;
         }
         if obj_type == "blob" {
-            out.insert(oid.to_string(), data);
+            let key = if req_oid.starts_with("HEAD:") {
+                req_oid.clone()
+            } else {
+                oid.to_string()
+            };
+            out.insert(key, data);
         }
     }
 
@@ -554,7 +596,10 @@ fn batch_read_blobs(
 
 fn read_worktree_file(repo_root: &Path, rel_path: &str) -> Option<Vec<u8>> {
     let full = to_long_path(&repo_root.join(rel_path));
-    std::fs::read(full).ok()
+    let f = std::fs::File::open(full).ok()?;
+    let mut buf = Vec::new();
+    f.take(MAX_READ_BYTES as u64).read_to_end(&mut buf).ok()?;
+    Some(buf)
 }
 
 fn needs_crlf_normalize(bytes: &[u8]) -> bool {

@@ -7,10 +7,12 @@ use crate::ir::{
     PrimitiveKind, SelectionInfo, Symbol, SymbolKind, Visibility, fnv1a_64_str, fnv1a_64_tokens,
 };
 use crate::lang::{
-    LocalVarKind, collect_normalized_tokens, cond::extract_condition_info, expr, extract_signature,
-    first_non_comment_named_child, has_comment_in_range, has_comment_inside, is_comment_kind,
-    is_placeholder_expr, is_sql_sink_method, is_stub_message, looks_like_sql_text, make_primitive,
-    node_span, node_text, normalize_ws,
+    LocalVarKind, collect_normalized_tokens,
+    cond::{extract_condition_info, extract_return_condition_info},
+    expr, extract_signature, first_non_comment_named_child, has_comment_in_range,
+    has_comment_inside, is_comment_kind, is_placeholder_expr, is_sql_sink_method, is_stub_message,
+    looks_like_sql_text, make_primitive, make_primitive_with_fp_key, node_span, node_text,
+    normalize_ws,
 };
 
 #[derive(Default)]
@@ -27,25 +29,32 @@ struct BodyStats {
 
 #[derive(Clone, Default)]
 struct TsCtx {
-    imports_child_process: bool,
+    cp_ns_aliases: std::collections::HashSet<String>,
     cp_exec_aliases: std::collections::HashSet<String>,
+    imports_jwt_decode_pkg: bool,
+    file_calls_jwt_verify: bool,
     in_async: bool,
     class_auth_guards: u16,
     vars: HashMap<String, LocalVarKind>,
+    sql_vars: std::collections::HashSet<String>,
 }
 
 pub fn extract(bytes: &[u8], tree: &Tree, file_is_test: bool, sem: &mut FileSemantics) {
     let root = tree.root_node();
     collect_comments(root, bytes, file_is_test, sem);
-    let (imports_child_process, cp_exec_aliases) = detect_child_process_import(root, bytes);
+    let (cp_ns_aliases, cp_exec_aliases, imports_jwt_decode_pkg, file_calls_jwt_verify) =
+        detect_child_process_import(root, bytes);
     let mut ctx = TsCtx {
-        imports_child_process,
+        cp_ns_aliases,
         cp_exec_aliases,
+        imports_jwt_decode_pkg,
+        file_calls_jwt_verify,
         in_async: false,
         class_auth_guards: 0,
         vars: HashMap::new(),
+        sql_vars: std::collections::HashSet::new(),
     };
-    seed_scope_vars(root, bytes, &mut ctx.vars);
+    seed_scope_vars(root, bytes, &mut ctx.vars, &mut ctx.sql_vars);
     walk_statements(root, bytes, file_is_test, false, None, &mut ctx, sem);
 }
 
@@ -159,7 +168,7 @@ fn walk_statements(
                     sem.symbols.push(sym);
                 }
             }
-            "class_declaration" => {
+            "class_declaration" | "abstract_class_declaration" => {
                 let vis = if exported {
                     Visibility::Public
                 } else {
@@ -342,6 +351,7 @@ fn handle_export(
                 export_auth_guards = 0;
             }
             "class_declaration"
+            | "abstract_class_declaration"
             | "interface_declaration"
             | "type_alias_declaration"
             | "enum_declaration"
@@ -371,10 +381,44 @@ fn handle_export(
             }
             _ => {
                 if is_default {
-                    let fn_node = unwrap_ts_fn_value(child);
-                    if is_ts_fn_value(fn_node) {
+                    let unwrapped = unwrap_ts_fn_value(child);
+                    if unwrapped.kind() == "class" {
                         handled_decl = true;
-                        let name = fn_node
+                        extract_class_named(
+                            unwrapped,
+                            bytes,
+                            DeclAttrs {
+                                vis: Visibility::Public,
+                                in_test,
+                                extra_auth_guards: export_auth_guards,
+                            },
+                            Some("default"),
+                            ctx,
+                            sem,
+                        );
+                        export_auth_guards = 0;
+                        continue;
+                    }
+                    if unwrapped.kind() == "object" {
+                        handled_decl = true;
+                        extract_object_literal_methods(
+                            unwrapped,
+                            "default",
+                            DeclAttrs {
+                                vis: Visibility::Public,
+                                in_test,
+                                extra_auth_guards: export_auth_guards,
+                            },
+                            bytes,
+                            ctx,
+                            sem,
+                        );
+                        export_auth_guards = 0;
+                        continue;
+                    }
+                    if is_ts_fn_value(unwrapped) {
+                        handled_decl = true;
+                        let name = unwrapped
                             .child_by_field_name("name")
                             .map(|n| node_text(n, bytes).to_string())
                             .unwrap_or_else(|| "default".to_string());
@@ -387,7 +431,7 @@ fn handle_export(
                                 name: name.clone(),
                                 qualified_name,
                                 span_node: child,
-                                fn_node,
+                                fn_node: unwrapped,
                                 kind: SymbolKind::Function,
                                 vis: Visibility::Public,
                                 in_test,
@@ -451,7 +495,7 @@ fn walk_single_exported(
                 sem.symbols.push(sym);
             }
         }
-        "class_declaration" => {
+        "class_declaration" | "abstract_class_declaration" => {
             extract_class(
                 child,
                 bytes,
@@ -718,16 +762,53 @@ fn extract_class(
     ctx: &mut TsCtx,
     sem: &mut FileSemantics,
 ) {
+    extract_class_named(
+        node,
+        bytes,
+        DeclAttrs {
+            vis,
+            in_test,
+            extra_auth_guards,
+        },
+        None,
+        ctx,
+        sem,
+    );
+}
+
+#[derive(Clone, Copy)]
+struct DeclAttrs {
+    vis: Visibility,
+    in_test: bool,
+    extra_auth_guards: u16,
+}
+
+fn extract_class_named(
+    node: Node<'_>,
+    bytes: &[u8],
+    attrs: DeclAttrs,
+    fallback_name: Option<&str>,
+    ctx: &mut TsCtx,
+    sem: &mut FileSemantics,
+) {
+    let DeclAttrs {
+        vis,
+        in_test,
+        extra_auth_guards,
+    } = attrs;
     check_child_decorators(node, bytes, in_test, sem);
     let auth_guards = if !in_test {
         extra_auth_guards.saturating_add(count_child_auth_decorators(node, bytes))
     } else {
         0
     };
-    let Some(name_node) = node.child_by_field_name("name") else {
-        return;
+    let name = match node.child_by_field_name("name") {
+        Some(n) => node_text(n, bytes).to_string(),
+        None => match fallback_name {
+            Some(fb) => fb.to_string(),
+            None => return,
+        },
     };
-    let name = node_text(name_node, bytes).to_string();
     let body = node.child_by_field_name("body");
     let signature = extract_signature(node, body, bytes);
     let tokens = body
@@ -796,6 +877,7 @@ fn compute_rest_hash(mut rest_parts: Vec<String>) -> u64 {
         return 0;
     }
     rest_parts.sort();
+    rest_parts.dedup();
     fnv1a_64_str(&rest_parts.join("\n"))
 }
 
@@ -966,31 +1048,33 @@ fn extract_api_param(param: Node<'_>, bytes: &[u8]) -> ApiParam {
     let name = name_node
         .map(|n| expr::comment_free_text(n, bytes))
         .unwrap_or_default();
-    let (type_text, object_props) = if let Some(type_ann) = param.child_by_field_name("type") {
+    let (type_text, object_props, object_rest_hash) = if let Some(type_ann) =
+        param.child_by_field_name("type")
+    {
         let (tt, inner_opt) = type_annotation_info(type_ann, bytes);
-        let obj_props = if let Some(inner) = inner_opt.map(unwrap_ts_type_parens)
-            && inner.kind() == "object_type"
-        {
+        let (obj_props, obj_rest_hash) = if let Some(inner) = inner_opt {
             let mut props = Vec::new();
             let mut rest_parts = Vec::new();
-            extract_object_type_members(inner, bytes, &mut props, &mut rest_parts);
-            if compute_rest_hash(rest_parts) == 0 {
-                props
+            let mut saw_object = false;
+            collect_alias_object_type(inner, bytes, &mut props, &mut rest_parts, &mut saw_object);
+            if saw_object {
+                (props, Some(compute_rest_hash(rest_parts)))
             } else {
-                Vec::new()
+                (Vec::new(), None)
             }
         } else {
-            Vec::new()
+            (Vec::new(), None)
         };
-        (tt, obj_props)
+        (tt, obj_props, obj_rest_hash)
     } else {
-        (String::new(), Vec::new())
+        (String::new(), Vec::new(), None)
     };
     ApiParam {
         name,
         optional,
         type_text,
         object_props,
+        object_rest_hash,
     }
 }
 
@@ -1151,6 +1235,11 @@ fn extract_assigned_function(
         if b.kind() == "statement_block" {
             scan_body_stats(b, bytes, spec.in_test, &mut stats, &mut fn_ctx, sem);
         } else {
+            if !spec.in_test
+                && let Some(cond) = extract_return_condition_info(b, b, bytes)
+            {
+                stats.conditions.push(cond);
+            }
             scan_node_for_stats(b, bytes, spec.in_test, &mut stats, &mut fn_ctx, sem);
         }
         let t = collect_normalized_tokens(b, bytes);
@@ -1247,7 +1336,26 @@ fn handle_assignment_statement(
         expr.child_by_field_name("left"),
         expr.child_by_field_name("right"),
     ) {
-        let fn_node = unwrap_ts_fn_value(right);
+        let unwrapped = unwrap_ts_fn_value(right);
+        if unwrapped.kind() == "object"
+            && let Some((_, path)) = parse_ts_assignment_lhs(left, bytes)
+            && (path == "module.exports" || path == "exports")
+        {
+            extract_object_literal_methods(
+                unwrapped,
+                &path,
+                DeclAttrs {
+                    vis: Visibility::Public,
+                    in_test,
+                    extra_auth_guards,
+                },
+                bytes,
+                ctx,
+                sem,
+            );
+            return;
+        }
+        let fn_node = unwrapped;
         if is_ts_fn_value(fn_node)
             && let Some((leaf, path)) = parse_ts_assignment_lhs(left, bytes)
         {
@@ -1373,7 +1481,26 @@ fn extract_lexical_decls(
         };
         let fn_node = unwrap_ts_fn_value(val);
         if !is_ts_fn_value(fn_node) {
-            record_ts_var(child, bytes, &mut ctx.vars);
+            record_ts_var(child, bytes, &mut ctx.vars, &mut ctx.sql_vars);
+            if scope.owner.is_none()
+                && name_node.kind() == "identifier"
+                && fn_node.kind() == "object"
+            {
+                let obj_owner = node_text(name_node, bytes).to_string();
+                extract_object_literal_methods(
+                    fn_node,
+                    &obj_owner,
+                    DeclAttrs {
+                        vis,
+                        in_test: scope.in_test,
+                        extra_auth_guards: scope.extra_auth_guards,
+                    },
+                    bytes,
+                    ctx,
+                    sem,
+                );
+                continue;
+            }
             let mut dummy = BodyStats::default();
             scan_node_for_stats(val, bytes, scope.in_test, &mut dummy, ctx, sem);
             continue;
@@ -1416,6 +1543,87 @@ fn extract_lexical_decls(
     }
 }
 
+fn extract_object_literal_methods(
+    obj_node: Node<'_>,
+    owner_name: &str,
+    attrs: DeclAttrs,
+    bytes: &[u8],
+    ctx: &mut TsCtx,
+    sem: &mut FileSemantics,
+) {
+    let DeclAttrs {
+        vis,
+        in_test,
+        extra_auth_guards,
+    } = attrs;
+    if is_cors_wildcard_credentials_object(obj_node, bytes) {
+        sem.primitives.push(make_primitive(
+            PrimitiveKind::CorsWildcardCredentials,
+            node_span(obj_node),
+            in_test,
+            normalize_ws(node_text(obj_node, bytes)),
+        ));
+    }
+    let mut cursor = obj_node.walk();
+    for member in obj_node.named_children(&mut cursor) {
+        match member.kind() {
+            "method_definition" => {
+                check_child_decorators(member, bytes, in_test, sem);
+                if let Some(sym) = extract_method(
+                    member,
+                    bytes,
+                    vis,
+                    in_test,
+                    Some(owner_name),
+                    extra_auth_guards,
+                    ctx,
+                    sem,
+                ) {
+                    sem.symbols.push(sym);
+                }
+            }
+            "pair" => {
+                if let (Some(key_node), Some(val_node)) = (
+                    member.child_by_field_name("key"),
+                    member.child_by_field_name("value"),
+                ) {
+                    let fn_node = unwrap_ts_fn_value(val_node);
+                    if is_ts_fn_value(fn_node) {
+                        let prop_name = unquote(node_text(key_node, bytes)).to_string();
+                        if !prop_name.is_empty() {
+                            let qualified_name = format!("{owner_name}.{prop_name}");
+                            if let Some(sym) = extract_assigned_function(
+                                AssignedFn {
+                                    name: prop_name,
+                                    qualified_name,
+                                    span_node: member,
+                                    fn_node,
+                                    kind: SymbolKind::Method,
+                                    vis,
+                                    in_test,
+                                    extra_auth_guards,
+                                },
+                                bytes,
+                                ctx,
+                                sem,
+                            ) {
+                                sem.symbols.push(sym);
+                            }
+                            continue;
+                        }
+                    }
+                }
+                let mut dummy = BodyStats::default();
+                scan_node_for_stats(member, bytes, in_test, &mut dummy, ctx, sem);
+            }
+            _ => {
+                let mut dummy = BodyStats::default();
+                scan_node_for_stats(member, bytes, in_test, &mut dummy, ctx, sem);
+            }
+        }
+    }
+}
+
 fn handle_call_statement(
     call: Node<'_>,
     bytes: &[u8],
@@ -1430,7 +1638,24 @@ fn handle_call_statement(
     let callee = normalize_ws(node_text(func, bytes));
     let is_skip = matches!(
         callee.as_str(),
-        "it.skip" | "test.skip" | "describe.skip" | "xit" | "xdescribe" | "test.fixme" | "it.fixme"
+        "it.skip"
+            | "test.skip"
+            | "describe.skip"
+            | "it.skip.each"
+            | "test.skip.each"
+            | "describe.skip.each"
+            | "xit"
+            | "xdescribe"
+            | "xtest"
+            | "test.fixme"
+            | "it.fixme"
+            | "it.todo"
+            | "test.todo"
+            | "it.only"
+            | "test.only"
+            | "describe.only"
+            | "fit"
+            | "fdescribe"
     );
     let is_test_call = is_skip
         || matches!(
@@ -1462,7 +1687,12 @@ fn handle_call_statement(
         let callback = args.named_child(1);
         let is_suite = matches!(
             callee.as_str(),
-            "describe" | "describe.skip" | "xdescribe" | "describe.only"
+            "describe"
+                | "describe.skip"
+                | "describe.skip.each"
+                | "xdescribe"
+                | "describe.only"
+                | "fdescribe"
         );
         let mut stats = BodyStats::default();
         let (tokens, body_hash) = if let Some(cb) = callback {
@@ -1555,7 +1785,7 @@ fn scan_node_for_stats(
     }
     match node.kind() {
         "variable_declarator" => {
-            record_ts_var(node, bytes, &mut ctx.vars);
+            record_ts_var(node, bytes, &mut ctx.vars, &mut ctx.sql_vars);
         }
         "debugger_statement" => {
             sem.primitives.push(make_primitive(
@@ -1585,6 +1815,68 @@ fn scan_node_for_stats(
                 check_ts_dangerous_jsx_attr(node, bytes, ctx, sem);
             }
         }
+        "augmented_assignment_expression" => {
+            if let (Some(left), Some(op), Some(right)) = (
+                node.child_by_field_name("left"),
+                node.child_by_field_name("operator"),
+                node.child_by_field_name("right"),
+            ) && unwrap_ts_parens(left).kind() == "identifier"
+                && node_text(op, bytes).trim() == "+="
+            {
+                let name = node_text(unwrap_ts_parens(left), bytes).to_string();
+                let lhs_kind = ctx
+                    .vars
+                    .get(&name)
+                    .copied()
+                    .unwrap_or(LocalVarKind::DynamicString);
+                let rhs_dynamic = !is_ts_static_or_placeholder(right, bytes, &ctx.vars);
+                let rhs_kind = classify_ts_expr(right, bytes, &ctx.vars);
+                let merged = if rhs_kind == LocalVarKind::DynamicSql
+                    || lhs_kind == LocalVarKind::DynamicSql
+                    || (ctx.sql_vars.contains(&name) && rhs_dynamic)
+                {
+                    LocalVarKind::DynamicSql
+                } else if ctx.sql_vars.contains(&name) {
+                    LocalVarKind::StaticLiteral
+                } else if rhs_dynamic {
+                    LocalVarKind::DynamicString
+                } else {
+                    lhs_kind
+                };
+                if merged == LocalVarKind::DynamicSql
+                    || (!ctx.sql_vars.contains(&name) && ts_static_sql_text(right, bytes).is_some())
+                {
+                    ctx.sql_vars.insert(name.clone());
+                }
+                ctx.vars.insert(name, merged);
+            }
+        }
+        "while_statement" => {
+            if let (Some(cond), Some(body)) = (
+                node.child_by_field_name("condition"),
+                node.child_by_field_name("body"),
+            ) {
+                stats
+                    .conditions
+                    .push(extract_condition_info(node, cond, body, None, false, bytes));
+            }
+        }
+        "ternary_expression" => {
+            if let (Some(cond), Some(cons), Some(alt)) = (
+                node.child_by_field_name("condition"),
+                node.child_by_field_name("consequence"),
+                node.child_by_field_name("alternative"),
+            ) {
+                stats.conditions.push(extract_condition_info(
+                    node,
+                    cond,
+                    cons,
+                    Some(alt),
+                    false,
+                    bytes,
+                ));
+            }
+        }
         "assignment_expression" => {
             if is_node_tls_reject_unauthorized_zero(node, bytes) {
                 sem.primitives.push(make_primitive(
@@ -1604,6 +1896,11 @@ fn scan_node_for_stats(
             {
                 let name = node_text(unwrap_ts_parens(left), bytes).to_string();
                 let kind = classify_ts_expr(right, bytes, &ctx.vars);
+                if ts_static_sql_text(right, bytes).is_some() {
+                    ctx.sql_vars.insert(name.clone());
+                } else {
+                    ctx.sql_vars.remove(&name);
+                }
                 ctx.vars.insert(name, kind);
             }
         }
@@ -1694,6 +1991,14 @@ fn scan_node_for_stats(
                     .push(extract_condition_info(node, cd, cs, alt, is_guard, bytes));
             }
         }
+        "return_statement" => {
+            if !in_test
+                && let Some(arg) = first_non_comment_named_child(node)
+                && let Some(cond) = extract_return_condition_info(node, arg, bytes)
+            {
+                stats.conditions.push(cond);
+            }
+        }
         "throw_statement" => {
             let text = node_text(node, bytes);
             if text.contains("Error") && is_stub_message(text) {
@@ -1719,11 +2024,21 @@ fn scan_node_for_stats(
                     let prop_name = node_text(prop, bytes);
                     if prop_name == "catch" {
                         if is_empty_promise_catch(node, bytes) {
-                            sem.primitives.push(make_primitive(
+                            let (display_recv, fp_key) = func
+                                .child_by_field_name("object")
+                                .map_or((None, "empty .catch() handler".to_string()), |obj| {
+                                    extract_catch_receiver(obj, bytes)
+                                });
+                            let detail = match display_recv {
+                                Some(r) => format!("empty .catch() handler on `{r}`"),
+                                None => "empty .catch() handler".to_string(),
+                            };
+                            sem.primitives.push(make_primitive_with_fp_key(
                                 PrimitiveKind::EmptyErrorSwallow,
                                 node_span(node),
                                 in_test,
-                                "empty .catch() handler",
+                                &fp_key,
+                                detail,
                             ));
                         } else {
                             stats.error_handler_count += 1;
@@ -1746,10 +2061,21 @@ fn scan_node_for_stats(
                     "it.skip"
                         | "test.skip"
                         | "describe.skip"
+                        | "it.skip.each"
+                        | "test.skip.each"
+                        | "describe.skip.each"
                         | "xit"
                         | "xdescribe"
+                        | "xtest"
                         | "test.fixme"
                         | "it.fixme"
+                        | "it.todo"
+                        | "test.todo"
+                        | "it.only"
+                        | "test.only"
+                        | "describe.only"
+                        | "fit"
+                        | "fdescribe"
                 ) {
                     sem.primitives.push(make_primitive(
                         PrimitiveKind::SkippedTest,
@@ -1822,6 +2148,93 @@ fn is_empty_promise_catch(call: Node<'_>, bytes: &[u8]) -> bool {
     )
 }
 
+fn extract_catch_receiver(obj: Node<'_>, bytes: &[u8]) -> (Option<String>, String) {
+    let unwrapped = unwrap_ts_parens(obj);
+    let mut parts = Vec::new();
+    collect_catch_callee_chain(unwrapped, bytes, &mut parts);
+    let fp_key = if parts.is_empty() || parts.as_slice() == ["<iife>"] {
+        "empty .catch() handler".to_string()
+    } else {
+        format!("empty .catch() handler:{}", parts.join("."))
+    };
+    let is_anon_iife = unwrapped.kind() == "call_expression"
+        && unwrapped.child_by_field_name("function").is_some_and(|f| {
+            matches!(
+                unwrap_ts_parens(f).kind(),
+                "arrow_function" | "function_expression" | "generator_function"
+            )
+        });
+    let display_recv = if is_anon_iife {
+        None
+    } else {
+        let norm = normalize_ws(node_text(unwrapped, bytes));
+        let truncated = if norm.chars().count() > 60 {
+            format!("{}...", norm.chars().take(57).collect::<String>())
+        } else {
+            norm
+        };
+        if truncated.is_empty() {
+            None
+        } else {
+            Some(truncated)
+        }
+    };
+    (display_recv, fp_key)
+}
+
+fn collect_catch_callee_chain(node: Node<'_>, bytes: &[u8], out: &mut Vec<String>) {
+    let n = unwrap_ts_parens(node);
+    match n.kind() {
+        "call_expression" => {
+            if let Some(f) = n.child_by_field_name("function") {
+                let uf = unwrap_ts_parens(f);
+                if matches!(
+                    uf.kind(),
+                    "arrow_function" | "function_expression" | "generator_function"
+                ) {
+                    out.push("<iife>".to_string());
+                } else {
+                    collect_catch_callee_chain(uf, bytes, out);
+                }
+            }
+        }
+        "new_expression" => {
+            out.push("new".to_string());
+            if let Some(ctor) = n.child_by_field_name("constructor") {
+                collect_catch_callee_chain(ctor, bytes, out);
+            }
+        }
+        "subscript_expression" => {
+            if let Some(obj) = n.child_by_field_name("object") {
+                collect_catch_callee_chain(obj, bytes, out);
+            }
+        }
+        "member_expression" => {
+            if let Some(obj) = n.child_by_field_name("object") {
+                collect_catch_callee_chain(obj, bytes, out);
+            }
+            if let Some(prop) = n.child_by_field_name("property") {
+                let p = normalize_ws(node_text(prop, bytes));
+                if !p.is_empty() {
+                    out.push(p);
+                }
+            }
+        }
+        "await_expression" => {
+            if let Some(inner) = first_non_comment_named_child(n) {
+                collect_catch_callee_chain(inner, bytes, out);
+            }
+        }
+        "identifier" | "this" | "super" => {
+            let s = normalize_ws(node_text(n, bytes));
+            if !s.is_empty() {
+                out.push(s);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn unquote(s: &str) -> &str {
     s.trim().trim_matches(|c| matches!(c, '\'' | '"' | '`'))
 }
@@ -1839,9 +2252,16 @@ fn unwrap_ts_parens<'a>(mut node: Node<'a>) -> Node<'a> {
 fn detect_child_process_import(
     root: Node<'_>,
     bytes: &[u8],
-) -> (bool, std::collections::HashSet<String>) {
-    let mut imported = false;
-    let mut aliases = std::collections::HashSet::new();
+) -> (
+    std::collections::HashSet<String>,
+    std::collections::HashSet<String>,
+    bool,
+    bool,
+) {
+    let mut ns_aliases = std::collections::HashSet::new();
+    let mut exec_aliases = std::collections::HashSet::new();
+    let mut imports_jwt_decode_pkg = false;
+    let mut file_calls_jwt_verify = false;
     let mut cursor = root.walk();
     let mut stack = vec![root];
     while let Some(cur) = stack.pop() {
@@ -1850,26 +2270,50 @@ fn detect_child_process_import(
                 if let Some(src) = cur.child_by_field_name("source") {
                     let s = unquote(node_text(src, bytes));
                     if matches!(s, "child_process" | "node:child_process") {
-                        imported = true;
-                        collect_ts_exec_aliases(cur, bytes, &mut aliases);
+                        collect_ts_exec_aliases(cur, bytes, &mut ns_aliases, &mut exec_aliases);
+                    } else if s == "jwt-decode" || s.starts_with("jwt-decode/") {
+                        imports_jwt_decode_pkg = true;
                     }
                 }
                 continue;
             }
             "call_expression" => {
-                if let Some(func) = cur.child_by_field_name("function")
-                    && node_text(func, bytes) == "require"
-                    && let Some(args) = cur.child_by_field_name("arguments")
-                    && let Some(first) = args.named_child(0)
-                {
-                    let s = unquote(node_text(first, bytes));
-                    if matches!(s, "child_process" | "node:child_process") {
-                        imported = true;
-                        if let Some(decl) = cur.parent()
-                            && decl.kind() == "variable_declarator"
-                            && let Some(lhs) = decl.child_by_field_name("name")
+                if let Some(func) = cur.child_by_field_name("function") {
+                    let fn_txt = normalize_ws(node_text(func, bytes));
+                    if fn_txt == "require"
+                        && let Some(args) = cur.child_by_field_name("arguments")
+                        && let Some(first) = args.named_child(0)
+                    {
+                        let s = unquote(node_text(first, bytes));
+                        if matches!(s, "child_process" | "node:child_process") {
+                            if let Some(decl) = cur.parent()
+                                && decl.kind() == "variable_declarator"
+                                && let Some(lhs) = decl.child_by_field_name("name")
+                            {
+                                if lhs.kind() == "identifier" {
+                                    ns_aliases.insert(node_text(lhs, bytes).to_string());
+                                } else {
+                                    collect_ts_exec_aliases(
+                                        lhs,
+                                        bytes,
+                                        &mut ns_aliases,
+                                        &mut exec_aliases,
+                                    );
+                                }
+                            }
+                        } else if s == "jwt-decode" || s.starts_with("jwt-decode/") {
+                            imports_jwt_decode_pkg = true;
+                        }
+                    } else if func.kind() == "member_expression"
+                        && let (Some(obj), Some(prop)) = (
+                            func.child_by_field_name("object"),
+                            func.child_by_field_name("property"),
+                        )
+                    {
+                        let r = normalize_ws(node_text(obj, bytes));
+                        if (r == "jwt" || r.ends_with(".jwt")) && node_text(prop, bytes) == "verify"
                         {
-                            collect_ts_exec_aliases(lhs, bytes, &mut aliases);
+                            file_calls_jwt_verify = true;
                         }
                     }
                 }
@@ -1882,27 +2326,59 @@ fn detect_child_process_import(
             }
         }
     }
-    (imported, aliases)
+    (
+        ns_aliases,
+        exec_aliases,
+        imports_jwt_decode_pkg,
+        file_calls_jwt_verify,
+    )
 }
 
 fn collect_ts_exec_aliases(
     node: Node<'_>,
     bytes: &[u8],
-    aliases: &mut std::collections::HashSet<String>,
+    ns_aliases: &mut std::collections::HashSet<String>,
+    exec_aliases: &mut std::collections::HashSet<String>,
 ) {
     let mut cursor = node.walk();
     let mut stack = vec![node];
     while let Some(cur) = stack.pop() {
         match cur.kind() {
+            "import_clause" => {
+                let mut ic = cur.walk();
+                for ch in cur.named_children(&mut ic) {
+                    if ch.kind() == "identifier" {
+                        ns_aliases.insert(node_text(ch, bytes).to_string());
+                    } else {
+                        stack.push(ch);
+                    }
+                }
+            }
+            "namespace_import" => {
+                let mut nc = cur.walk();
+                for ch in cur.named_children(&mut nc) {
+                    if ch.kind() == "identifier" {
+                        ns_aliases.insert(node_text(ch, bytes).to_string());
+                    }
+                }
+            }
             "import_specifier" => {
                 let orig = cur
                     .child_by_field_name("name")
                     .map(|n| node_text(n, bytes))
                     .unwrap_or("");
-                if matches!(orig, "exec" | "execSync")
-                    && let Some(alias) = cur.child_by_field_name("alias")
-                {
-                    aliases.insert(node_text(alias, bytes).to_string());
+                if matches!(orig, "exec" | "execSync") {
+                    let local = cur
+                        .child_by_field_name("alias")
+                        .map(|n| node_text(n, bytes))
+                        .unwrap_or(orig);
+                    exec_aliases.insert(local.to_string());
+                }
+            }
+            "shorthand_property_identifier_pattern" => {
+                let name = node_text(cur, bytes);
+                if matches!(name, "exec" | "execSync") {
+                    exec_aliases.insert(name.to_string());
                 }
             }
             "pair_pattern" => {
@@ -1914,7 +2390,7 @@ fn collect_ts_exec_aliases(
                     && let Some(val) = cur.child_by_field_name("value")
                     && val.kind() == "identifier"
                 {
-                    aliases.insert(node_text(val, bytes).to_string());
+                    exec_aliases.insert(node_text(val, bytes).to_string());
                 }
             }
             _ => {
@@ -1928,7 +2404,27 @@ fn collect_ts_exec_aliases(
     }
 }
 
-fn seed_scope_vars(container: Node<'_>, bytes: &[u8], vars: &mut HashMap<String, LocalVarKind>) {
+fn ts_static_sql_text(node: Node<'_>, bytes: &[u8]) -> Option<String> {
+    let n = unwrap_ts_parens(node);
+    match n.kind() {
+        "string" => {
+            let txt = unquote(node_text(n, bytes));
+            looks_like_sql_text(txt).then(|| txt.to_string())
+        }
+        "template_string" => {
+            let (static_text, subs) = split_ts_template(n, bytes);
+            (subs.is_empty() && looks_like_sql_text(&static_text)).then_some(static_text)
+        }
+        _ => None,
+    }
+}
+
+fn seed_scope_vars(
+    container: Node<'_>,
+    bytes: &[u8],
+    vars: &mut HashMap<String, LocalVarKind>,
+    sql_vars: &mut std::collections::HashSet<String>,
+) {
     let mut cursor = container.walk();
     for child in container.named_children(&mut cursor) {
         let decl = match child.kind() {
@@ -1945,14 +2441,19 @@ fn seed_scope_vars(container: Node<'_>, bytes: &[u8], vars: &mut HashMap<String,
             let mut dc = d.walk();
             for item in d.named_children(&mut dc) {
                 if item.kind() == "variable_declarator" {
-                    record_ts_var(item, bytes, vars);
+                    record_ts_var(item, bytes, vars, sql_vars);
                 }
             }
         }
     }
 }
 
-fn record_ts_var(declarator: Node<'_>, bytes: &[u8], vars: &mut HashMap<String, LocalVarKind>) {
+fn record_ts_var(
+    declarator: Node<'_>,
+    bytes: &[u8],
+    vars: &mut HashMap<String, LocalVarKind>,
+    sql_vars: &mut std::collections::HashSet<String>,
+) {
     let (Some(name_node), Some(val)) = (
         declarator.child_by_field_name("name"),
         declarator.child_by_field_name("value"),
@@ -1964,6 +2465,11 @@ fn record_ts_var(declarator: Node<'_>, bytes: &[u8], vars: &mut HashMap<String, 
     }
     let name = node_text(name_node, bytes).to_string();
     let kind = classify_ts_expr(val, bytes, vars);
+    if ts_static_sql_text(val, bytes).is_some() {
+        sql_vars.insert(name.clone());
+    } else {
+        sql_vars.remove(&name);
+    }
     vars.insert(name, kind);
 }
 
@@ -2538,12 +3044,10 @@ fn check_ts_security_call(
     };
 
     // CommandInjection
-    let is_cp_recv = matches!(
-        recv.as_deref(),
-        Some("child_process" | "cp" | "childProcess")
-    );
-    let is_exec_cmd = (matches!(method.as_str(), "exec" | "execSync")
-        && (is_cp_recv || (recv.is_none() && ctx.imports_child_process)))
+    let is_cp_recv = recv.as_deref().is_some_and(|r| {
+        matches!(r, "child_process" | "childProcess") || ctx.cp_ns_aliases.contains(r)
+    });
+    let is_exec_cmd = (matches!(method.as_str(), "exec" | "execSync") && is_cp_recv)
         || (recv.is_none() && ctx.cp_exec_aliases.contains(method.as_str()));
     let is_spawn_shell = matches!(
         method.as_str(),
@@ -2657,6 +3161,7 @@ fn check_ts_security_call(
         && (r == "jwt" || r.ends_with(".jwt"))
         && matches!(method.as_str(), "verify" | "decode")
     {
+        let mut has_complete_true = false;
         for &arg in arg_list.iter().skip(1) {
             let n = unwrap_ts_parens(arg);
             if n.kind() != "object" {
@@ -2671,8 +3176,12 @@ fn check_ts_security_call(
                 let Some(val) = pair.child_by_field_name("value").map(unwrap_ts_parens) else {
                     continue;
                 };
+                if key == "complete" && val.kind() == "true" {
+                    has_complete_true = true;
+                }
                 if (key == "algorithms" && array_contains_ci_string(val, bytes, "none"))
                     || (key == "verify" && val.kind() == "false")
+                    || (method == "verify" && key == "ignoreExpiration" && val.kind() == "true")
                 {
                     sem.primitives.push(make_primitive(
                         PrimitiveKind::AuthBypass,
@@ -2683,6 +3192,19 @@ fn check_ts_security_call(
                     return;
                 }
             }
+        }
+        if method == "decode"
+            && !in_test
+            && !ctx.imports_jwt_decode_pkg
+            && !ctx.file_calls_jwt_verify
+            && !has_complete_true
+        {
+            sem.primitives.push(make_primitive(
+                PrimitiveKind::AuthBypass,
+                node_span(call),
+                in_test,
+                normalize_ws(node_text(call, bytes)),
+            ));
         }
     }
 }

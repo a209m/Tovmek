@@ -280,6 +280,24 @@ pub(crate) fn make_primitive(
     }
 }
 
+pub(crate) fn make_primitive_with_fp_key(
+    kind: PrimitiveKind,
+    span: Span,
+    in_test: bool,
+    fp_key: &str,
+    detail: impl Into<String>,
+) -> RiskPrimitive {
+    let detail = detail.into();
+    let fingerprint = primitive_fingerprint(kind, fp_key);
+    RiskPrimitive {
+        kind,
+        fingerprint,
+        span,
+        in_test,
+        detail,
+    }
+}
+
 pub(crate) fn is_stub_message(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
     lower.contains("not implemented") || lower.contains("todo")
@@ -557,9 +575,8 @@ pub(crate) fn is_sql_sink_method(name: &str) -> bool {
     )
 }
 
-/// Returns true for placeholder-only SQL interpolation expressions (identifiers
-/// mentioning placeholder/qmark/bind/param/mark/slot, or expressions building
-/// `?`/`$N`/`%s` joins/repeats).
+/// Returns true for explicit placeholder-only SQL interpolation expressions
+/// (explicit placeholder variable names, or expressions building `?`/`$N`/`%s` joins/repeats).
 pub(crate) fn is_placeholder_expr(text: &str) -> bool {
     let s = normalize_ws(text).to_ascii_lowercase();
     if s.is_empty() {
@@ -571,17 +588,36 @@ pub(crate) fn is_placeholder_expr(text: &str) -> bool {
         || s.as_bytes()
             .windows(2)
             .any(|w| w[0] == b'$' && w[1].is_ascii_digit());
-    let has_marker_token = s.contains('?')
-        || s.contains("%s")
-        || has_dollar_placeholder
-        || s.contains("placeholder")
-        || s.contains("qmark")
-        || s.contains("bind")
-        || s.contains("param")
-        || s.contains("mark")
-        || s.contains("slot");
-    if s.contains(".join(") && has_marker_token {
-        return true;
+    let has_explicit_marker_lit = s.contains("'?'")
+        || s.contains("\"?\"")
+        || s.contains("'%s'")
+        || s.contains("\"%s\"")
+        || s.contains("`?`")
+        || s.contains("`%s`")
+        || has_dollar_placeholder;
+    let is_explicit_ident = |id: &str| -> bool {
+        matches!(
+            id,
+            "placeholder"
+                | "placeholders"
+                | "qmark"
+                | "qmarks"
+                | "bind_vars"
+                | "bind_params"
+                | "sql_placeholders"
+                | "in_placeholders"
+                | "param_placeholders"
+        ) || id.ends_with("_placeholder")
+            || id.ends_with("_placeholders")
+            || id.ends_with("_qmarks")
+    };
+    if s.contains(".join(") {
+        if has_explicit_marker_lit {
+            return true;
+        }
+        let receiver = s.split(".join(").next().unwrap_or("").trim();
+        let recv_ident = receiver.rsplit('.').next().unwrap_or(receiver).trim();
+        return is_explicit_ident(recv_ident);
     }
     if s.contains("repeat(") && (s.contains('?') || s.contains("%s") || has_dollar_placeholder) {
         return true;
@@ -595,9 +631,7 @@ pub(crate) fn is_placeholder_expr(text: &str) -> bool {
         return true;
     }
     if s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-        return ["placeholder", "qmark", "bind", "param", "mark", "slot"]
-            .iter()
-            .any(|kw| s.contains(kw));
+        return is_explicit_ident(&s);
     }
     false
 }

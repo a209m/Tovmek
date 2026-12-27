@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use rayon::prelude::*;
 use serde::Serialize;
@@ -101,6 +101,10 @@ pub struct SymbolDelta {
     pub selection_changes: Vec<SelectionChange>,
     #[serde(skip)]
     pub api_change: Option<ApiChangeKind>,
+    #[serde(skip)]
+    pub old_call_targets: HashMap<String, usize>,
+    #[serde(skip)]
+    pub new_call_targets: HashMap<String, usize>,
     pub overlaps_error: bool,
 }
 
@@ -120,7 +124,7 @@ pub struct FileDelta {
     pub path: String,
     pub symbols: Vec<SymbolDelta>,
     pub introduced_primitives: Vec<PrimitiveDelta>,
-    pub removed_primitives: Vec<(PrimitiveKind, u64)>,
+    pub removed_primitives: Vec<(PrimitiveKind, u64, bool)>,
     pub old_syntax_errors: Vec<ErrorSpan>,
     pub new_syntax_errors: Vec<ErrorSpan>,
     pub ignores: Vec<IgnoreDirective>,
@@ -140,8 +144,10 @@ pub struct FileDelta {
 struct CrossCandidate {
     file_idx: usize,
     sym_idx: usize,
+    orig_sym_idx: usize,
     kind: SymbolKind,
     name: String,
+    is_test: bool,
     body_hash: u64,
     tokens: Vec<String>,
     path: String,
@@ -247,24 +253,28 @@ pub fn compute_diff_deltas(
         .collect();
     for (file_idx, (delta, added_syms, removed_syms)) in stage_a_results {
         let path = &items[file_idx].0;
-        for (sym_idx, sym) in added_syms {
+        for (sym_idx, orig_sym_idx, sym) in added_syms {
             added_candidates.push(CrossCandidate {
                 file_idx,
                 sym_idx,
+                orig_sym_idx,
                 kind: sym.kind,
                 name: sym.name.clone(),
+                is_test: sym.is_test,
                 body_hash: sym.body_hash,
                 tokens: sym.normalized_tokens.clone(),
                 path: path.clone(),
                 line: sym.span.start_line,
             });
         }
-        for (sym_idx, sym) in removed_syms {
+        for (sym_idx, orig_sym_idx, sym) in removed_syms {
             removed_candidates.push(CrossCandidate {
                 file_idx,
                 sym_idx,
+                orig_sym_idx,
                 kind: sym.kind,
                 name: sym.name.clone(),
+                is_test: sym.is_test,
                 body_hash: sym.body_hash,
                 tokens: sym.normalized_tokens.clone(),
                 path: path.clone(),
@@ -279,7 +289,10 @@ pub fn compute_diff_deltas(
     let mut pairs: Vec<(u8, f64, usize, usize)> = Vec::new();
     for (ri, rem) in removed_candidates.iter().enumerate() {
         for (ai, add) in added_candidates.iter().enumerate() {
-            if rem.file_idx == add.file_idx || !kinds_compatible(rem.kind, add.kind) {
+            if rem.file_idx == add.file_idx
+                || rem.is_test != add.is_test
+                || !kinds_compatible(rem.kind, add.kind)
+            {
                 continue;
             }
             let exact_body = rem.body_hash == add.body_hash
@@ -309,7 +322,7 @@ pub fn compute_diff_deltas(
 
     let mut rem_used = vec![false; removed_candidates.len()];
     let mut add_used = vec![false; added_candidates.len()];
-    for (_, _, ri, ai) in pairs {
+    for (tier, _sim, ri, ai) in pairs {
         if rem_used[ri] || add_used[ai] {
             continue;
         }
@@ -321,32 +334,81 @@ pub fn compute_diff_deltas(
             other_path: Some(add.path.clone()),
             other_line: Some(add.line),
         };
-        deltas[add.file_idx].symbols[add.sym_idx].change = DeltaKind::Moved {
+        let add_delta = &mut deltas[add.file_idx].symbols[add.sym_idx];
+        add_delta.change = DeltaKind::Moved {
             other_path: Some(rem.path.clone()),
             other_line: Some(rem.line),
         };
+        // Non-exact cross-file move: run semantic sub-diff so stealth guard drops,
+        // condition inversions, and assertion drops during a move are still caught.
+        if tier == 1
+            && rem.body_hash != add.body_hash
+            && let (Some(old_sem), Some(new_sem)) = (items[rem.file_idx].1, items[add.file_idx].2)
+            && let (Some(os), Some(ns)) = (
+                old_sem.symbols.get(rem.orig_sym_idx),
+                new_sem.symbols.get(add.orig_sym_idx),
+            )
+        {
+            let (removed_guards, condition_changes) = diff_conditions(
+                &os.conditions,
+                &ns.conditions,
+                &os.signature,
+                &ns.signature,
+                &os.normalized_tokens,
+                &ns.normalized_tokens,
+            );
+            let arith_changes = diff_arith_ops(&os.arith_ops, &ns.arith_ops);
+            let selection_changes = diff_selections(&os.selections, &ns.selections);
+            let old_eff = effective_assertions(os, &old_sem.symbols);
+            let new_eff = effective_assertions(ns, &new_sem.symbols);
+            add_delta.old_line = Some(os.span.start_line);
+            add_delta.old_span = Some(os.span);
+            add_delta.old_assertions = old_eff;
+            add_delta.new_assertions = new_eff;
+            add_delta.assertion_delta = i64::from(new_eff) - i64::from(old_eff);
+            add_delta.old_weak_assertions = os.weak_assertion_count;
+            add_delta.new_weak_assertions = ns.weak_assertion_count;
+            add_delta.old_guards = os.guard_count;
+            add_delta.new_guards = ns.guard_count;
+            add_delta.guard_delta = i64::from(ns.guard_count) - i64::from(os.guard_count);
+            add_delta.old_auth_guards = os.auth_guard_count;
+            add_delta.new_auth_guards = ns.auth_guard_count;
+            add_delta.auth_guard_delta =
+                i64::from(ns.auth_guard_count) - i64::from(os.auth_guard_count);
+            add_delta.old_error_handlers = os.error_handler_count;
+            add_delta.new_error_handlers = ns.error_handler_count;
+            add_delta.error_handler_delta =
+                i64::from(ns.error_handler_count) - i64::from(os.error_handler_count);
+            add_delta.removed_guards = removed_guards;
+            add_delta.condition_changes = condition_changes;
+            add_delta.arith_changes = arith_changes;
+            add_delta.selection_changes = selection_changes;
+            add_delta.old_call_targets = call_targets_from_tokens(&os.normalized_tokens, &os.name);
+            add_delta.new_call_targets = call_targets_from_tokens(&ns.normalized_tokens, &ns.name);
+        }
     }
 
-    // Stage B (primitives): cross-file `(kind, fingerprint)` move suppression.
-    let mut removed_prim_counts: HashMap<(PrimitiveKind, u64), usize> = HashMap::new();
+    // Stage B (primitives): cross-file `(kind, fingerprint, in_test)` move suppression.
+    let mut removed_prim_counts: HashMap<(PrimitiveKind, u64, bool), usize> = HashMap::new();
     for delta in &deltas {
-        for &(kind, fp) in &delta.removed_primitives {
-            *removed_prim_counts.entry((kind, fp)).or_insert(0) += 1;
+        for &(kind, fp, in_test) in &delta.removed_primitives {
+            *removed_prim_counts.entry((kind, fp, in_test)).or_insert(0) += 1;
         }
     }
 
     let mut file_order: Vec<usize> = (0..deltas.len()).collect();
     file_order.sort_by(|&a, &b| deltas[a].path.cmp(&deltas[b].path));
-    let mut moved_removed_prim_counts: HashMap<(PrimitiveKind, u64), usize> = HashMap::new();
+    let mut moved_removed_prim_counts: HashMap<(PrimitiveKind, u64, bool), usize> = HashMap::new();
     for &idx in &file_order {
         for prim in &mut deltas[idx].introduced_primitives {
-            if let Some(count) = removed_prim_counts.get_mut(&(prim.kind, prim.fingerprint))
+            if let Some(count) =
+                removed_prim_counts.get_mut(&(prim.kind, prim.fingerprint, prim.in_test))
                 && *count > 0
             {
                 *count -= 1;
                 prim.moved = true;
                 *moved_removed_prim_counts
-                    .entry((prim.kind, prim.fingerprint))
+                    .entry((prim.kind, prim.fingerprint, prim.in_test))
                     .or_insert(0) += 1;
             }
         }
@@ -355,8 +417,8 @@ pub fn compute_diff_deltas(
     // Track per-file summary flags after Stage B.
     for delta in &mut deltas {
         let mut unmatched_removed_prims = 0usize;
-        for &(kind, fp) in &delta.removed_primitives {
-            if let Some(c) = moved_removed_prim_counts.get_mut(&(kind, fp))
+        for &(kind, fp, in_test) in &delta.removed_primitives {
+            if let Some(c) = moved_removed_prim_counts.get_mut(&(kind, fp, in_test))
                 && *c > 0
             {
                 *c -= 1;
@@ -366,6 +428,9 @@ pub fn compute_diff_deltas(
         }
 
         let has_unmoved_prim = delta.introduced_primitives.iter().any(|p| !p.moved);
+        let has_moved_regression = delta.symbols.iter().any(|s| {
+            matches!(s.change, DeltaKind::Moved { .. }) && s.new_line.is_some() && has_regression(s)
+        });
         let has_behavioral_sym = delta.symbols.iter().any(|s| {
             matches!(
                 s.change,
@@ -375,7 +440,8 @@ pub fn compute_diff_deltas(
                     | DeltaKind::BodyChanged
             )
         });
-        delta.has_behavioral_change = has_behavioral_sym || has_unmoved_prim;
+        delta.has_behavioral_change =
+            has_behavioral_sym || has_unmoved_prim || has_moved_regression;
 
         if delta.had_semantics {
             let all_moved = !delta.symbols.is_empty()
@@ -384,6 +450,7 @@ pub fn compute_diff_deltas(
                     .iter()
                     .all(|s| matches!(s.change, DeltaKind::Moved { .. }))
                 && !has_unmoved_prim
+                && !has_moved_regression
                 && unmatched_removed_prims == 0;
             delta.is_pure_move = all_moved;
 
@@ -404,7 +471,18 @@ pub fn compute_diff_deltas(
     deltas
 }
 
-type IndexedSymbols<'a> = Vec<(usize, &'a Symbol)>;
+fn has_regression(s: &SymbolDelta) -> bool {
+    !s.condition_changes.is_empty()
+        || !s.arith_changes.is_empty()
+        || !s.selection_changes.is_empty()
+        || s.guard_delta < 0
+        || s.error_handler_delta < 0
+        || s.assertion_delta < 0
+        || s.new_weak_assertions > s.old_weak_assertions
+        || s.auth_guard_delta < 0
+}
+
+type IndexedSymbols<'a> = Vec<(usize, usize, &'a Symbol)>;
 
 fn stage_a_file<'a>(
     path: &str,
@@ -501,8 +579,8 @@ fn stage_a_file<'a>(
     }
 
     let mut symbols = Vec::with_capacity(matched_pairs.len() + old_syms.len() + new_syms.len());
-    let mut added_refs: Vec<(usize, &'a Symbol)> = Vec::new();
-    let mut removed_refs: Vec<(usize, &'a Symbol)> = Vec::new();
+    let mut added_refs: IndexedSymbols<'a> = Vec::new();
+    let mut removed_refs: IndexedSymbols<'a> = Vec::new();
 
     for (oi, ni) in matched_pairs {
         let os = &old_syms[oi];
@@ -575,6 +653,20 @@ fn stage_a_file<'a>(
         let overlaps_error = overlaps_syntax_error(ns.span, new_errs, SYNTAX_ERROR_PAD_LINES)
             || overlaps_syntax_error(os.span, old_errs, SYNTAX_ERROR_PAD_LINES)
             || overlaps_syntax_error(os.span, new_errs, SYNTAX_ERROR_PAD_LINES);
+        let old_eff = effective_assertions(os, old_syms);
+        let new_eff = effective_assertions(ns, new_syms);
+        // If a test increased its own direct assertions while refactoring away an old helper
+        // (e.g., `assertSameSharing(x, y)` -> `expect(references(x)).toEqual(references(y))`),
+        // compare against raw old assertions so valid helper refactors do not false-positive.
+        let old_assertions = if ns.assertion_count > os.assertion_count
+            && new_eff > 0
+            && ns.weak_assertion_count <= os.weak_assertion_count
+            && old_eff.saturating_sub(os.assertion_count) <= 2
+        {
+            os.assertion_count
+        } else {
+            old_eff
+        };
         symbols.push(SymbolDelta {
             name: ns.name.clone(),
             qualified_name: ns.qualified_name.clone(),
@@ -590,10 +682,9 @@ fn stage_a_file<'a>(
             new_line: Some(ns.span.start_line),
             old_span: Some(os.span),
             new_span: Some(ns.span),
-            old_assertions: os.assertion_count,
-            new_assertions: effective_assertions(ns, new_syms),
-            assertion_delta: i64::from(effective_assertions(ns, new_syms))
-                - i64::from(os.assertion_count),
+            old_assertions,
+            new_assertions: new_eff,
+            assertion_delta: i64::from(new_eff) - i64::from(old_assertions),
             old_weak_assertions: os.weak_assertion_count,
             new_weak_assertions: ns.weak_assertion_count,
             old_guards: os.guard_count,
@@ -611,6 +702,8 @@ fn stage_a_file<'a>(
             arith_changes,
             selection_changes,
             api_change,
+            old_call_targets: call_targets_from_tokens(&os.normalized_tokens, &os.name),
+            new_call_targets: call_targets_from_tokens(&ns.normalized_tokens, &ns.name),
             overlaps_error,
         });
     }
@@ -633,9 +726,9 @@ fn stage_a_file<'a>(
             new_line: None,
             old_span: Some(os.span),
             new_span: None,
-            old_assertions: os.assertion_count,
+            old_assertions: effective_assertions(os, old_syms),
             new_assertions: 0,
-            assertion_delta: -i64::from(os.assertion_count),
+            assertion_delta: -i64::from(effective_assertions(os, old_syms)),
             old_weak_assertions: os.weak_assertion_count,
             new_weak_assertions: 0,
             old_guards: os.guard_count,
@@ -652,9 +745,11 @@ fn stage_a_file<'a>(
             arith_changes: Vec::new(),
             selection_changes: Vec::new(),
             api_change: None,
+            old_call_targets: call_targets_from_tokens(&os.normalized_tokens, &os.name),
+            new_call_targets: HashMap::new(),
             overlaps_error,
         });
-        removed_refs.push((idx, os));
+        removed_refs.push((idx, oi, os));
     }
 
     for (ni, ns) in new_syms.iter().enumerate() {
@@ -693,20 +788,24 @@ fn stage_a_file<'a>(
             arith_changes: Vec::new(),
             selection_changes: Vec::new(),
             api_change: None,
+            old_call_targets: HashMap::new(),
+            new_call_targets: call_targets_from_tokens(&ns.normalized_tokens, &ns.name),
             overlaps_error,
         });
-        added_refs.push((idx, ns));
+        added_refs.push((idx, ni, ns));
     }
 
-    // Intra-file primitive multiset diff by (kind, fingerprint).
-    let mut old_prim_counts: HashMap<(PrimitiveKind, u64), usize> = HashMap::new();
+    // Intra-file primitive multiset diff by (kind, fingerprint, in_test).
+    let mut old_prim_counts: HashMap<(PrimitiveKind, u64, bool), usize> = HashMap::new();
     for p in old_prims {
-        *old_prim_counts.entry((p.kind, p.fingerprint)).or_insert(0) += 1;
+        *old_prim_counts
+            .entry((p.kind, p.fingerprint, p.in_test))
+            .or_insert(0) += 1;
     }
 
     let mut introduced_primitives = Vec::new();
     for p in new_prims {
-        let key = (p.kind, p.fingerprint);
+        let key = (p.kind, p.fingerprint, p.in_test);
         if let Some(count) = old_prim_counts.get_mut(&key)
             && *count > 0
         {
@@ -726,13 +825,13 @@ fn stage_a_file<'a>(
     }
 
     let mut removed_primitives = Vec::new();
-    for (&(kind, fp), &count) in &old_prim_counts {
+    for (&(kind, fp, in_test), &count) in &old_prim_counts {
         for _ in 0..count {
-            removed_primitives.push((kind, fp));
+            removed_primitives.push((kind, fp, in_test));
         }
     }
     // Sort for deterministic Stage B matching.
-    removed_primitives.sort_by_key(|&(k, fp)| (k.as_str(), fp));
+    removed_primitives.sort_by_key(|&(k, fp, in_test)| (k.as_str(), fp, in_test));
 
     let imports_changed = match (old_sem, new_sem) {
         (Some(o), Some(n)) => {
@@ -876,17 +975,19 @@ fn diff_conditions(
         }
     }
 
-    // Suppress if/else arm-swap refactors: inverted condition with swapped branches.
+    // Suppress if/else arm-swap and guard-to-if-return refactors: inverted condition with swapped branches/fallthrough.
     for (oi, oc) in old_conds.iter().enumerate() {
-        if old_used[oi] || oc.alternative_hash.is_none() {
+        let old_alt = oc.alternative_hash.or(oc.fallthrough_hash);
+        if old_used[oi] || old_alt.is_none() {
             continue;
         }
         for (ni, nc) in new_conds.iter().enumerate() {
             if new_used[ni] {
                 continue;
             }
-            if oc.alternative_hash == Some(nc.consequence_hash)
-                && nc.alternative_hash == Some(oc.consequence_hash)
+            let new_alt = nc.alternative_hash.or(nc.fallthrough_hash);
+            if old_alt == Some(nc.consequence_hash)
+                && new_alt == Some(oc.consequence_hash)
                 && is_true_logical_complement(&oc.expr, &nc.expr)
             {
                 old_used[oi] = true;
@@ -911,6 +1012,11 @@ fn diff_conditions(
                 continue;
             }
             // Suppress guard-to-branch refactors where the exit action also changed.
+            if (oc.kind == ConditionKind::Return || nc.kind == ConditionKind::Return)
+                && oc.kind != nc.kind
+            {
+                continue;
+            }
             if oc.kind != nc.kind && oc.action != nc.action {
                 continue;
             }
@@ -958,6 +1064,11 @@ fn diff_conditions(
         }
         for (ni, nc) in new_conds.iter().enumerate() {
             if new_used[ni] {
+                continue;
+            }
+            if (oc.kind == ConditionKind::Return || nc.kind == ConditionKind::Return)
+                && oc.kind != nc.kind
+            {
                 continue;
             }
             if oc.kind != nc.kind && oc.action != nc.action {
@@ -1009,6 +1120,11 @@ fn diff_conditions(
             if new_used[ni] {
                 continue;
             }
+            if (oc.kind == ConditionKind::Return || nc.kind == ConditionKind::Return)
+                && oc.kind != nc.kind
+            {
+                continue;
+            }
             if oc.kind != nc.kind && oc.action != nc.action {
                 continue;
             }
@@ -1056,6 +1172,9 @@ fn diff_conditions(
         }
         for (ni, nc) in new_conds.iter().enumerate() {
             if new_used[ni] {
+                continue;
+            }
+            if oc.kind == ConditionKind::Return || nc.kind == ConditionKind::Return {
                 continue;
             }
             let Some(rep) =
@@ -1113,16 +1232,45 @@ fn normalize_import_source(source: &str) -> String {
     source.trim().replace('\\', "/")
 }
 
+fn call_targets_from_tokens(tokens: &[String], self_name: &str) -> HashMap<String, usize> {
+    let mut map = HashMap::new();
+    for w in tokens.windows(2) {
+        if matches!(w[1].as_str(), "(" | "!") {
+            let name = w[0].as_str();
+            if name != self_name
+                && !name.is_empty()
+                && name
+                    .bytes()
+                    .next()
+                    .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_' || b == b'$')
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+            {
+                *map.entry(name.to_string()).or_insert(0) += 1;
+            }
+        }
+    }
+    map
+}
+
 fn effective_assertions(sym: &Symbol, file_syms: &[Symbol]) -> u32 {
     if sym.kind != SymbolKind::Test {
         return sym.assertion_count;
     }
     let mut total = sym.assertion_count;
+    let mut counted_helpers: HashSet<&str> = HashSet::new();
     for helper in file_syms {
         if helper.kind != SymbolKind::Test
             && helper.assertion_count > 0
-            && sym.normalized_tokens.iter().any(|t| t == &helper.name)
+            && helper.name != sym.name
+            && !counted_helpers.contains(helper.name.as_str())
+            && sym
+                .normalized_tokens
+                .windows(2)
+                .any(|w| w[0] == helper.name && matches!(w[1].as_str(), "(" | "!"))
         {
+            counted_helpers.insert(helper.name.as_str());
             total = total.saturating_add(helper.assertion_count);
         }
     }
@@ -1584,9 +1732,46 @@ struct ObjectPropDiff {
     type_or_readonly_changed: Vec<String>,
 }
 
+struct MergedApiProp {
+    optional: bool,
+    readonly: bool,
+    type_text: String,
+}
+
+fn merge_object_props(props: &[ApiProp]) -> HashMap<&str, MergedApiProp> {
+    let mut by_name: HashMap<&str, (bool, bool, BTreeSet<String>)> = HashMap::new();
+    for p in props {
+        let canon = canonical_type_text(&p.type_text);
+        let entry = by_name
+            .entry(p.name.as_str())
+            .or_insert_with(|| (p.optional, p.readonly, BTreeSet::new()));
+        entry.0 &= p.optional;
+        entry.1 |= p.readonly;
+        entry.2.insert(canon);
+    }
+    by_name
+        .into_iter()
+        .map(|(name, (optional, readonly, types))| {
+            let type_text = if types.len() == 1 {
+                types.into_iter().next().unwrap_or_default()
+            } else {
+                types.into_iter().collect::<Vec<_>>().join(" & ")
+            };
+            (
+                name,
+                MergedApiProp {
+                    optional,
+                    readonly,
+                    type_text,
+                },
+            )
+        })
+        .collect()
+}
+
 fn diff_object_props(old_props: &[ApiProp], new_props: &[ApiProp]) -> ObjectPropDiff {
-    let old_map: HashMap<&str, &ApiProp> = old_props.iter().map(|p| (p.name.as_str(), p)).collect();
-    let new_map: HashMap<&str, &ApiProp> = new_props.iter().map(|p| (p.name.as_str(), p)).collect();
+    let old_map = merge_object_props(old_props);
+    let new_map = merge_object_props(new_props);
 
     let mut diff = ObjectPropDiff {
         removed_required: Vec::new(),
@@ -1598,7 +1783,7 @@ fn diff_object_props(old_props: &[ApiProp], new_props: &[ApiProp]) -> ObjectProp
         type_or_readonly_changed: Vec::new(),
     };
 
-    for (&name, &op) in &old_map {
+    for (&name, op) in &old_map {
         match new_map.get(name) {
             None => {
                 if op.optional {
@@ -1607,10 +1792,8 @@ fn diff_object_props(old_props: &[ApiProp], new_props: &[ApiProp]) -> ObjectProp
                     diff.removed_required.push(name.to_string());
                 }
             }
-            Some(&np) => {
-                let type_same =
-                    canonical_type_text(&op.type_text) == canonical_type_text(&np.type_text);
-                if op.readonly != np.readonly || !type_same {
+            Some(np) => {
+                if op.readonly != np.readonly || op.type_text != np.type_text {
                     diff.type_or_readonly_changed.push(name.to_string());
                 }
                 if op.optional && !np.optional {
@@ -1621,7 +1804,7 @@ fn diff_object_props(old_props: &[ApiProp], new_props: &[ApiProp]) -> ObjectProp
             }
         }
     }
-    for (&name, &np) in &new_map {
+    for (&name, np) in &new_map {
         if !old_map.contains_key(name) {
             if np.optional {
                 diff.added_optional.push(name.to_string());
@@ -1751,8 +1934,8 @@ pub fn classify_api_surface_change(old: &ApiSurface, new: &ApiSurface) -> ApiCha
 
             let common = old_params.len().min(new_params.len());
             for (op, np) in old_params[..common].iter().zip(&new_params[..common]) {
-                let p_change = if !op.object_props.is_empty()
-                    && !np.object_props.is_empty()
+                let p_change = if let (Some(old_rest), Some(new_rest)) =
+                    (op.object_rest_hash, np.object_rest_hash)
                     && op.optional == np.optional
                 {
                     let d = diff_object_props(&op.object_props, &np.object_props);
@@ -1763,7 +1946,7 @@ pub fn classify_api_surface_change(old: &ApiSurface, new: &ApiSurface) -> ApiCha
                             d.added_required,
                             d.tightened_to_required,
                         ))
-                    } else if !d.type_or_readonly_changed.is_empty() {
+                    } else if !d.type_or_readonly_changed.is_empty() || old_rest != new_rest {
                         ApiChangeKind::Other
                     } else if !d.removed_optional.is_empty() {
                         ApiChangeKind::OptionalPropRemoved(d.removed_optional)

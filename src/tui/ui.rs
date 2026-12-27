@@ -60,8 +60,13 @@ fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let s = &state.report.summary;
     let mech_add = s.lines_added.saturating_sub(s.meaningful_added);
     let mech_rem = s.lines_removed.saturating_sub(s.meaningful_removed);
+    let sig_part = if s.signals_info > 0 {
+        format!("Signals {} (+{} info)", s.signals_medium, s.signals_info)
+    } else {
+        format!("Signals {}", s.signals_medium)
+    };
     let text = format!(
-        " tovmek [{}] | meaningful +{}/-{} (mech +{}/-{}) | Reviewed {}/{} | Alerts {} | Signals {} | Filter: {}",
+        " tovmek [{}] | meaningful +{}/-{} (mech +{}/-{}) | Reviewed {}/{} | Alerts {} | {sig_part} | Filter: {}",
         state.report.target,
         s.meaningful_added,
         s.meaningful_removed,
@@ -70,7 +75,6 @@ fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         state.reviewed_count(),
         s.files_total,
         s.alerts_high,
-        s.signals_medium,
         state.filter.label(),
     );
     let clipped = truncate_display(&text, area.width as usize);
@@ -416,26 +420,20 @@ fn format_diff_row(
                 ))];
             }
 
-            let normalized = row.text.replace('\t', "    ");
-            // Only apply byte-offset syntax spans directly when no tabs expanded.
-            let active_spans = if normalized.len() == row.text.len() {
-                if row.is_old_side {
-                    old_spans
-                } else {
-                    new_spans
-                }
+            let active_spans = if row.is_old_side {
+                old_spans
             } else {
-                &[]
+                new_spans
             };
             let styled_body: Vec<Span<'static>> = if let Some(br) = row.byte_range
                 && !active_spans.is_empty()
             {
-                style_line(&normalized, br, active_spans, line_style)
+                style_line(&row.text, br, active_spans, line_style)
                     .into_iter()
-                    .map(|sp| Span::styled(sp.content.into_owned(), sp.style))
+                    .map(|sp| Span::styled(sp.content.replace('\t', "    "), sp.style))
                     .collect()
             } else {
-                vec![Span::styled(normalized, line_style)]
+                vec![Span::styled(row.text.replace('\t', "    "), line_style)]
             };
 
             let cont_gutter = format!("{}↳ ", " ".repeat(gutter_w.saturating_sub(2)));

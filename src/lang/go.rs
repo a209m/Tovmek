@@ -8,10 +8,10 @@ use crate::ir::{
 };
 use crate::lang::{
     LocalVarKind, all_non_comment_named_children, collect_normalized_tokens,
-    cond::extract_condition_info, expr, extract_signature, first_non_comment_named_child,
-    has_comment_in_range, has_comment_inside, is_comment_kind, is_placeholder_expr,
-    is_sql_sink_method, is_stub_message, looks_like_sql_text, make_primitive, node_span, node_text,
-    normalize_ws,
+    cond::{extract_condition_info, extract_return_condition_info},
+    expr, extract_signature, first_non_comment_named_child, has_comment_in_range,
+    has_comment_inside, is_comment_kind, is_placeholder_expr, is_sql_sink_method, is_stub_message,
+    looks_like_sql_text, make_primitive, node_span, node_text, normalize_ws,
 };
 
 #[derive(Default)]
@@ -405,6 +405,15 @@ fn scan_node_for_stats(
             stats.selections.truncate(saved_sel);
             return;
         }
+        "for_statement" => {
+            if let Some(cond) = node.child_by_field_name("condition")
+                && let Some(body) = node.child_by_field_name("body")
+            {
+                stats
+                    .conditions
+                    .push(extract_condition_info(node, cond, body, None, false, bytes));
+            }
+        }
         "if_statement" => {
             let cond = node.child_by_field_name("condition");
             let cons = node.child_by_field_name("consequence");
@@ -434,6 +443,24 @@ fn scan_node_for_stats(
                         ));
                     } else if !empty {
                         stats.error_handler_count += 1;
+                    }
+                }
+            }
+        }
+        "return_statement" => {
+            if !in_test {
+                let children = all_non_comment_named_children(node);
+                if children.len() == 1 {
+                    let arg = if children[0].kind() == "expression_list" {
+                        let list = all_non_comment_named_children(children[0]);
+                        if list.len() == 1 { Some(list[0]) } else { None }
+                    } else {
+                        Some(children[0])
+                    };
+                    if let Some(arg) = arg
+                        && let Some(cond) = extract_return_condition_info(node, arg, bytes)
+                    {
+                        stats.conditions.push(cond);
                     }
                 }
             }

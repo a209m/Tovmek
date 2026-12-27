@@ -61,8 +61,11 @@ pub fn scan_sql_migration(bytes: &[u8], added_lines: &HashSet<usize>) -> Vec<Sql
     let text = String::from_utf8_lossy(bytes);
     let statements = split_sql_statements(&text);
 
-    let mut created_tables: HashSet<String> = HashSet::new();
-    let mut added_columns: HashMap<String, HashSet<String>> = HashMap::new();
+    // Record tables/columns created earlier in the same migration file so same-file
+    // scratch tables (e.g. `CREATE TABLE temp_stage` + `DROP TABLE temp_stage`) stay suppressed,
+    // while keeping schema qualifiers and TEMP/TEMPORARY isolation intact.
+    let mut created_tables: HashSet<(Option<String>, String, bool)> = HashSet::new();
+    let mut added_columns: HashMap<(Option<String>, String), HashSet<String>> = HashMap::new();
     let mut findings = Vec::new();
 
     for stmt in &statements {
@@ -73,8 +76,6 @@ pub fn scan_sql_migration(bytes: &[u8], added_lines: &HashSet<usize>) -> Vec<Sql
             .iter()
             .any(|&ln| ln >= stmt.start_line && ln <= stmt.end_line);
 
-        // Track schema objects created/added earlier in the same migration file
-        // regardless of whether that statement itself is in the added diff.
         record_created_or_added(&stmt.tokens, &mut created_tables, &mut added_columns);
 
         if !overlaps_added {
@@ -184,8 +185,14 @@ fn split_sql_statements(text: &str) -> Vec<Statement> {
             continue;
         }
 
-        // Single-quoted string literal (handles `''` and `\'` escapes)
+        // Single-quoted string literal:
+        // - Postgres E'...' strings always treat backslash as escape.
+        // - Plain strings follow ANSI/Postgres default (literal `\`), except MySQL-style
+        //   `\'` when another quote closes the string on the same line.
         if b == b'\'' {
+            let postgres_escape = i > 0
+                && matches!(bytes[i - 1], b'E' | b'e')
+                && (i == 1 || !(bytes[i - 2].is_ascii_alphanumeric() || bytes[i - 2] == b'_'));
             let tok_line = line;
             i += 1;
             while i < len {
@@ -193,11 +200,17 @@ fn split_sql_statements(text: &str) -> Vec<Statement> {
                     line += 1;
                 }
                 if bytes[i] == b'\\' && i + 1 < len {
-                    if bytes[i + 1] == b'\n' {
-                        line += 1;
+                    if postgres_escape {
+                        if bytes[i + 1] == b'\n' {
+                            line += 1;
+                        }
+                        i += 2;
+                        continue;
                     }
-                    i += 2;
-                    continue;
+                    if bytes[i + 1] == b'\'' && is_mysql_escaped_quote(&bytes[i + 2..]) {
+                        i += 2;
+                        continue;
+                    }
                 }
                 if bytes[i] == b'\'' {
                     if i + 1 < len && bytes[i + 1] == b'\'' {
@@ -372,21 +385,75 @@ fn is_ident(tok: &Tok) -> bool {
     matches!(tok.kind, TokKind::Word | TokKind::Ident)
 }
 
-fn parse_qualified_name(tokens: &[Tok], mut idx: usize) -> Option<(String, usize)> {
+type QualifiedName = (Option<String>, String);
+
+fn is_mysql_escaped_quote(rest: &[u8]) -> bool {
+    let mut i = 0usize;
+    let mut quotes = 0usize;
+    while i < rest.len() && rest[i] != b'\n' {
+        if rest[i] == b'\'' {
+            if rest.get(i + 1) == Some(&b'\'') {
+                i += 2;
+                continue;
+            }
+            quotes += 1;
+        }
+        i += 1;
+    }
+    quotes % 2 == 1
+}
+
+fn parse_qualified_name(tokens: &[Tok], mut idx: usize) -> Option<(QualifiedName, usize)> {
     let first = tokens.get(idx)?;
     if !is_ident(first) {
         return None;
     }
-    let mut name = first.lower.clone();
+    let mut parts = vec![first.lower.clone()];
     idx += 1;
     while idx + 1 < tokens.len()
         && tokens[idx].kind == TokKind::Punct('.')
         && is_ident(&tokens[idx + 1])
     {
-        name = tokens[idx + 1].lower.clone();
+        parts.push(tokens[idx + 1].lower.clone());
         idx += 2;
     }
-    Some((name, idx))
+    let table = parts.pop()?;
+    let schema = if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("."))
+    };
+    Some(((schema, table), idx))
+}
+
+fn format_qname(q: &QualifiedName) -> &str {
+    &q.1
+}
+
+fn is_created_table(
+    created: &HashSet<(Option<String>, String, bool)>,
+    target: &QualifiedName,
+) -> bool {
+    created.iter().any(|(cs, ct, is_temp)| {
+        if ct != &target.1 {
+            return false;
+        }
+        if *is_temp {
+            return target.0.is_none() || target.0.as_deref() == Some("pg_temp");
+        }
+        match (cs, &target.0) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => true,
+            _ => false,
+        }
+    })
+}
+
+fn added_cols_for_table<'a>(
+    added_columns: &'a HashMap<QualifiedName, HashSet<String>>,
+    target: &QualifiedName,
+) -> Option<&'a HashSet<String>> {
+    added_columns.get(target)
 }
 
 fn skip_optional_words(tokens: &[Tok], mut idx: usize, seq: &[&str]) -> usize {
@@ -457,11 +524,12 @@ fn skip_balanced_parens(tokens: &[Tok], open_idx: usize) -> usize {
 
 fn record_created_or_added(
     tokens: &[Tok],
-    created_tables: &mut HashSet<String>,
-    added_columns: &mut HashMap<String, HashSet<String>>,
+    created_tables: &mut HashSet<(Option<String>, String, bool)>,
+    added_columns: &mut HashMap<QualifiedName, HashSet<String>>,
 ) {
     if tokens.first().is_some_and(|t| is_word(t, "create")) {
         let mut i = 1;
+        let mut is_temp = false;
         while tokens.get(i).is_some_and(|t| {
             t.kind == TokKind::Word
                 && matches!(
@@ -469,13 +537,16 @@ fn record_created_or_added(
                     "temp" | "temporary" | "global" | "local" | "unlogged"
                 )
         }) {
+            if matches!(tokens[i].lower.as_str(), "temp" | "temporary") {
+                is_temp = true;
+            }
             i += 1;
         }
         if tokens.get(i).is_some_and(|t| is_word(t, "table")) {
             i += 1;
             i = skip_optional_words(tokens, i, &["if", "not", "exists"]);
-            if let Some((table, _)) = parse_qualified_name(tokens, i) {
-                created_tables.insert(table);
+            if let Some(((schema, table), _)) = parse_qualified_name(tokens, i) {
+                created_tables.insert((schema, table, is_temp));
             }
         }
         return;
@@ -509,7 +580,7 @@ fn record_created_or_added(
                     continue;
                 }
                 j = skip_optional_words(tokens, j, &["if", "not", "exists"]);
-                if let Some((col, next)) = parse_qualified_name(tokens, j) {
+                if let Some(((_, col), next)) = parse_qualified_name(tokens, j) {
                     added_columns.entry(table.clone()).or_default().insert(col);
                     i = advance_to_next_top_comma(tokens, next);
                     continue;
@@ -520,7 +591,7 @@ fn record_created_or_added(
     }
 }
 
-fn parse_alter_table_header(tokens: &[Tok]) -> Option<(String, usize)> {
+fn parse_alter_table_header(tokens: &[Tok]) -> Option<(QualifiedName, usize)> {
     if !tokens.first().is_some_and(|t| is_word(t, "alter")) {
         return None;
     }
@@ -547,8 +618,8 @@ fn advance_to_next_top_comma(tokens: &[Tok], mut idx: usize) -> usize {
 
 fn analyze_statement(
     stmt: &Statement,
-    created_tables: &HashSet<String>,
-    added_columns: &HashMap<String, HashSet<String>>,
+    created_tables: &HashSet<(Option<String>, String, bool)>,
+    added_columns: &HashMap<QualifiedName, HashSet<String>>,
     out: &mut Vec<SqlFinding>,
 ) {
     let tokens = &stmt.tokens;
@@ -562,14 +633,15 @@ fn analyze_statement(
         let mut i = start + 2;
         i = skip_optional_words(tokens, i, &["if", "exists"]);
         while let Some((table, next)) = parse_qualified_name(tokens, i) {
-            if !created_tables.contains(&table) {
+            if !is_created_table(created_tables, &table) {
+                let tname = format_qname(&table);
                 out.push(SqlFinding {
                     line: stmt.start_line,
                     end_line: stmt.end_line,
                     severity: Severity::High,
                     kind: FindingKind::Alert,
-                    message: format!("Destructive SQL migration: DROP TABLE `{table}`"),
-                    evidence: format!("DROP TABLE {table}"),
+                    message: format!("Destructive SQL migration: DROP TABLE `{tname}`"),
+                    evidence: format!("DROP TABLE {tname}"),
                 });
             }
             if tokens
@@ -597,14 +669,15 @@ fn analyze_statement(
             let Some((table, next)) = parse_qualified_name(tokens, i) else {
                 break;
             };
-            if !created_tables.contains(&table) {
+            if !is_created_table(created_tables, &table) {
+                let tname = format_qname(&table);
                 out.push(SqlFinding {
                     line: stmt.start_line,
                     end_line: stmt.end_line,
                     severity: Severity::High,
                     kind: FindingKind::Alert,
-                    message: format!("Destructive SQL migration: TRUNCATE `{table}`"),
-                    evidence: format!("TRUNCATE TABLE {table}"),
+                    message: format!("Destructive SQL migration: TRUNCATE `{tname}`"),
+                    evidence: format!("TRUNCATE TABLE {tname}"),
                 });
             }
             if tokens
@@ -623,9 +696,10 @@ fn analyze_statement(
     if start == 0
         && let Some((table, mut i)) = parse_alter_table_header(tokens)
     {
-        if created_tables.contains(&table) {
+        if is_created_table(created_tables, &table) {
             return;
         }
+        let tname = format_qname(&table);
         while i < tokens.len() {
             if tokens[i].depth == 0 && is_word(&tokens[i], "drop") {
                 let mut j = i + 1;
@@ -657,16 +731,16 @@ fn analyze_statement(
                     continue;
                 }
                 j = skip_optional_words(tokens, j, &["if", "exists"]);
-                if let Some((col, next)) = parse_qualified_name(tokens, j) {
+                if let Some(((_, col), next)) = parse_qualified_name(tokens, j) {
                     out.push(SqlFinding {
                         line: tokens[i].line,
                         end_line: tokens[i].line,
                         severity: Severity::High,
                         kind: FindingKind::Alert,
                         message: format!(
-                            "Destructive SQL migration: ALTER TABLE `{table}` DROP COLUMN `{col}`"
+                            "Destructive SQL migration: ALTER TABLE `{tname}` DROP COLUMN `{col}`"
                         ),
-                        evidence: format!("ALTER TABLE {table} DROP COLUMN {col}"),
+                        evidence: format!("ALTER TABLE {tname} DROP COLUMN {col}"),
                     });
                     i = advance_to_next_top_comma(tokens, next);
                     continue;
@@ -684,21 +758,22 @@ fn analyze_statement(
             i += 1;
         }
         if let Some((table, after_table)) = parse_qualified_name(tokens, i)
-            && !created_tables.contains(&table)
+            && !is_created_table(created_tables, &table)
         {
             let has_where = tokens[after_table..]
                 .iter()
                 .any(|t| t.depth == 0 && is_word(t, "where"));
             if !has_where {
+                let tname = format_qname(&table);
                 out.push(SqlFinding {
                     line: first.line,
                     end_line: stmt.end_line,
                     severity: Severity::High,
                     kind: FindingKind::Alert,
                     message: format!(
-                        "Destructive SQL migration: DELETE FROM `{table}` without WHERE"
+                        "Destructive SQL migration: DELETE FROM `{tname}` without WHERE"
                     ),
-                    evidence: format!("DELETE FROM {table} (no WHERE)"),
+                    evidence: format!("DELETE FROM {tname} (no WHERE)"),
                 });
             }
         }
@@ -712,7 +787,7 @@ fn analyze_statement(
             i += 1;
         }
         if let Some((table, after_table)) = parse_qualified_name(tokens, i)
-            && !created_tables.contains(&table)
+            && !is_created_table(created_tables, &table)
         {
             let has_where = tokens[after_table..]
                 .iter()
@@ -720,17 +795,17 @@ fn analyze_statement(
             if !has_where {
                 let set_cols = extract_update_set_columns(&tokens[after_table..]);
                 let is_new_col_backfill = !set_cols.is_empty()
-                    && added_columns
-                        .get(&table)
+                    && added_cols_for_table(added_columns, &table)
                         .is_some_and(|cols| set_cols.iter().all(|c| cols.contains(c)));
                 if !is_new_col_backfill {
+                    let tname = format_qname(&table);
                     out.push(SqlFinding {
                         line: first.line,
                         end_line: stmt.end_line,
                         severity: Severity::Medium,
                         kind: FindingKind::Signal,
-                        message: format!("Broad SQL migration: UPDATE `{table}` without WHERE"),
-                        evidence: format!("UPDATE {table} SET ... (no WHERE)"),
+                        message: format!("Broad SQL migration: UPDATE `{tname}` without WHERE"),
+                        evidence: format!("UPDATE {tname} SET ... (no WHERE)"),
                     });
                 }
             }
@@ -758,7 +833,7 @@ fn extract_update_set_columns(tokens: &[Tok]) -> Vec<String> {
         {
             break;
         }
-        if let Some((col, next)) = parse_qualified_name(tokens, i)
+        if let Some(((_, col), next)) = parse_qualified_name(tokens, i)
             && tokens
                 .get(next)
                 .is_some_and(|t| t.kind == TokKind::Punct('='))

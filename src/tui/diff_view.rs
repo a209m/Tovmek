@@ -624,11 +624,16 @@ pub fn build_file_diff(
     }
 
     if old_text == new_text {
+        let notice = if old_bytes == new_bytes {
+            "No textual diff lines."
+        } else {
+            "File bytes changed (non-UTF-8 encoding difference)."
+        };
         rows.push(DiffRow {
             kind: DiffRowKind::Notice,
             old_line: None,
             new_line: None,
-            text: "No textual diff lines.".to_string(),
+            text: notice.to_string(),
             hunk_index: None,
             byte_range: None,
             is_old_side: false,
