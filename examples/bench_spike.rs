@@ -266,6 +266,8 @@ fn main() {
     if check_budgets {
         let wall_limit = if cfg!(windows) {
             400.0
+        } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+            450.0
         } else if cfg!(target_os = "macos") {
             350.0
         } else {

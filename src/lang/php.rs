@@ -41,6 +41,13 @@ pub fn extract(bytes: &[u8], tree: &Tree, file_is_test: bool, sem: &mut FileSema
 }
 
 fn collect_comments(root: Node<'_>, bytes: &[u8], file_is_test: bool, sem: &mut FileSemantics) {
+    if !super::contains_ascii_ci(bytes, b"phpstan-ignore")
+        && !super::contains_ascii_ci(bytes, b"psalm-suppress")
+        && !super::contains_ascii_ci(bytes, b"phpcs:ignore")
+        && !super::contains_ascii_ci(bytes, b"phpcs:disable")
+    {
+        return;
+    }
     let mut cursor = root.walk();
     let mut stack = vec![root];
     while let Some(cur) = stack.pop() {

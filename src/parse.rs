@@ -125,41 +125,70 @@ pub struct ParseExtractOutcome {
 }
 
 pub fn parallel_parse_extract(jobs: &[ParseExtractJob<'_>]) -> Vec<ParseExtractOutcome> {
-    jobs.par_iter()
-        .map_init(Parser::new, |parser, job| {
-            let (old_parsed, old_has_errors, old_sem) = match job.old_bytes {
-                Some(bytes) => match parse_bytes_with(parser, job.lang, bytes) {
-                    Some(tree) => {
-                        let has_err = tree.root_node().has_error();
-                        let sem = extract(job.lang, bytes, &tree, job.file_is_test);
-                        (true, has_err, Some(sem))
-                    }
-                    None => (false, false, None),
-                },
-                None => (false, false, None),
-            };
-            let (new_parsed, new_has_errors, new_sem) = match job.new_bytes {
-                Some(bytes) => match parse_bytes_with(parser, job.lang, bytes) {
-                    Some(tree) => {
-                        let has_err = tree.root_node().has_error();
-                        let sem = extract(job.lang, bytes, &tree, job.file_is_test);
-                        (true, has_err, Some(sem))
-                    }
-                    None => (false, false, None),
-                },
-                None => (false, false, None),
-            };
-            ParseExtractOutcome {
-                index: job.index,
-                old_parsed,
-                new_parsed,
-                old_has_errors,
-                new_has_errors,
-                old_sem,
-                new_sem,
-            }
+    let mut outcomes: Vec<ParseExtractOutcome> = jobs
+        .iter()
+        .map(|job| ParseExtractOutcome {
+            index: job.index,
+            old_parsed: false,
+            new_parsed: false,
+            old_has_errors: false,
+            new_has_errors: false,
+            old_sem: None,
+            new_sem: None,
         })
-        .collect()
+        .collect();
+
+    let mut tasks: Vec<(usize, bool, Lang, bool, &[u8])> = Vec::with_capacity(jobs.len() * 2);
+    for (slot, job) in jobs.iter().enumerate() {
+        if let Some(bytes) = job.old_bytes {
+            tasks.push((slot, true, job.lang, job.file_is_test, bytes));
+        }
+        if let Some(bytes) = job.new_bytes {
+            tasks.push((slot, false, job.lang, job.file_is_test, bytes));
+        }
+    }
+
+    let results: Vec<(usize, bool, bool, bool, Option<FileSemantics>)> = tasks
+        .into_par_iter()
+        .map_init(
+            || (Parser::new(), None::<Lang>),
+            |(parser, cached_lang), (slot, is_old, lang, file_is_test, bytes)| {
+                if *cached_lang != Some(lang) {
+                    if parser.set_language(&lang.ts_language()).is_err() {
+                        *cached_lang = None;
+                        return (slot, is_old, false, false, None);
+                    }
+                    *cached_lang = Some(lang);
+                }
+                match parser.parse(bytes, None) {
+                    Some(tree) => {
+                        let has_err = tree.root_node().has_error();
+                        let sem = extract(lang, bytes, &tree, file_is_test);
+                        (slot, is_old, true, has_err, Some(sem))
+                    }
+                    None => {
+                        parser.reset();
+                        (slot, is_old, false, false, None)
+                    }
+                }
+            },
+        )
+        .collect();
+
+    for (slot, is_old, parsed, has_err, sem) in results {
+        let out = &mut outcomes[slot];
+        if is_old {
+            out.old_parsed = parsed;
+            out.old_has_errors = has_err;
+            out.old_sem = sem;
+        } else {
+            out.new_parsed = parsed;
+            out.new_has_errors = has_err;
+            out.new_sem = sem;
+        }
+    }
+
+    outcomes
 }
 
 pub fn parallel_parse(jobs: &[ParseJob<'_>]) -> Vec<ParseOutcome> {

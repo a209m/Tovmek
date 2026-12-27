@@ -195,7 +195,24 @@ fn collect_error_spans_rec(node: Node<'_>, out: &mut Vec<ErrorSpan>) {
     }
 }
 
+pub(crate) fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle_lower.len() {
+        return false;
+    }
+    haystack.windows(needle_lower.len()).any(|w| {
+        w.iter()
+            .zip(needle_lower)
+            .all(|(a, b)| a.to_ascii_lowercase() == *b)
+    })
+}
+
 pub(crate) fn collect_ignores(tree: &Tree, bytes: &[u8]) -> Vec<IgnoreDirective> {
+    if std::str::from_utf8(bytes).is_ok_and(|s| !s.contains("tovmek-ignore:")) {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let mut cursor = tree.walk();
     let mut stack = vec![tree.root_node()];
@@ -242,25 +259,31 @@ fn parse_ignore_directive(line: &str) -> Option<String> {
 pub(crate) fn collect_normalized_tokens(node: Node<'_>, bytes: &[u8]) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut cursor = node.walk();
-    let mut stack = vec![node];
-    while let Some(cur) = stack.pop() {
-        if is_comment_kind(cur.kind()) {
-            continue;
+    let mut depth = 0usize;
+    loop {
+        let cur = cursor.node();
+        if !is_comment_kind(cur.kind()) {
+            if cur.child_count() == 0 {
+                let tok = node_text(cur, bytes).trim();
+                if !tok.is_empty() && !matches!(tok, ";" | ",") {
+                    tokens.push(tok.to_string());
+                }
+            } else if cursor.goto_first_child() {
+                depth += 1;
+                continue;
+            }
         }
-        if cur.child_count() == 0 {
-            let tok = node_text(cur, bytes).trim();
-            if !tok.is_empty() && !matches!(tok, ";" | ",") {
-                tokens.push(tok.to_string());
+        loop {
+            if depth == 0 {
+                return tokens;
             }
-        } else {
-            let start_len = stack.len();
-            for child in cur.children(&mut cursor) {
-                stack.push(child);
+            if cursor.goto_next_sibling() {
+                break;
             }
-            stack[start_len..].reverse();
+            cursor.goto_parent();
+            depth -= 1;
         }
     }
-    tokens
 }
 
 pub(crate) fn make_primitive(

@@ -101,8 +101,10 @@ pub struct SymbolDelta {
     pub selection_changes: Vec<SelectionChange>,
     #[serde(skip)]
     pub api_change: Option<ApiChangeKind>,
+    /// Lazily populated only when the file contains a negative guard or error-handler delta.
     #[serde(skip)]
     pub old_call_targets: HashMap<String, usize>,
+    /// Lazily populated only when the file contains a negative guard or error-handler delta.
     #[serde(skip)]
     pub new_call_targets: HashMap<String, usize>,
     pub overlaps_error: bool,
@@ -240,6 +242,8 @@ pub fn compute_diff_deltas(
     items: &[(String, Option<&FileSemantics>, Option<&FileSemantics>)],
 ) -> Vec<FileDelta> {
     let mut deltas = Vec::with_capacity(items.len());
+    let mut pending_new_sym_indices: Vec<Option<Vec<Option<usize>>>> =
+        Vec::with_capacity(items.len());
     let mut added_candidates: Vec<CrossCandidate> = Vec::new();
     let mut removed_candidates: Vec<CrossCandidate> = Vec::new();
 
@@ -251,7 +255,7 @@ pub fn compute_diff_deltas(
             (file_idx, stage_a_file(path, *old_sem, *new_sem))
         })
         .collect();
-    for (file_idx, (delta, added_syms, removed_syms)) in stage_a_results {
+    for (file_idx, (delta, added_syms, removed_syms, pending_new_indices)) in stage_a_results {
         let path = &items[file_idx].0;
         for (sym_idx, orig_sym_idx, sym) in added_syms {
             added_candidates.push(CrossCandidate {
@@ -282,6 +286,7 @@ pub fn compute_diff_deltas(
             });
         }
         deltas.push(delta);
+        pending_new_sym_indices.push(pending_new_indices);
     }
 
     // Stage B (symbols): cross-file move suppression (greedy best-pair).
@@ -322,6 +327,7 @@ pub fn compute_diff_deltas(
 
     let mut rem_used = vec![false; removed_candidates.len()];
     let mut add_used = vec![false; added_candidates.len()];
+    let mut moved_triggered_call_targets = vec![false; deltas.len()];
     for (tier, _sim, ri, ai) in pairs {
         if rem_used[ri] || add_used[ai] {
             continue;
@@ -383,8 +389,34 @@ pub fn compute_diff_deltas(
             add_delta.condition_changes = condition_changes;
             add_delta.arith_changes = arith_changes;
             add_delta.selection_changes = selection_changes;
-            add_delta.old_call_targets = call_targets_from_tokens(&os.normalized_tokens, &os.name);
-            add_delta.new_call_targets = call_targets_from_tokens(&ns.normalized_tokens, &ns.name);
+            if add_delta.guard_delta < 0 || add_delta.error_handler_delta < 0 {
+                moved_triggered_call_targets[add.file_idx] = true;
+                add_delta.old_call_targets =
+                    call_targets_from_tokens(&os.normalized_tokens, &os.name);
+                add_delta.new_call_targets =
+                    call_targets_from_tokens(&ns.normalized_tokens, &ns.name);
+            }
+        }
+    }
+
+    for (file_idx, triggered) in moved_triggered_call_targets.into_iter().enumerate() {
+        if triggered
+            && let Some(new_indices) = &pending_new_sym_indices[file_idx]
+            && let Some(new_sem) = items[file_idx].2
+        {
+            for (sym, ni) in deltas[file_idx]
+                .symbols
+                .iter_mut()
+                .zip(new_indices.iter().copied())
+            {
+                if sym.new_call_targets.is_empty()
+                    && let Some(ni) = ni
+                    && let Some(ns) = new_sem.symbols.get(ni)
+                {
+                    sym.new_call_targets =
+                        call_targets_from_tokens(&ns.normalized_tokens, &ns.name);
+                }
+            }
         }
     }
 
@@ -484,11 +516,18 @@ fn has_regression(s: &SymbolDelta) -> bool {
 
 type IndexedSymbols<'a> = Vec<(usize, usize, &'a Symbol)>;
 
+type StageAOutput<'a> = (
+    FileDelta,
+    IndexedSymbols<'a>,
+    IndexedSymbols<'a>,
+    Option<Vec<Option<usize>>>,
+);
+
 fn stage_a_file<'a>(
     path: &str,
     old_sem: Option<&'a FileSemantics>,
     new_sem: Option<&'a FileSemantics>,
-) -> (FileDelta, IndexedSymbols<'a>, IndexedSymbols<'a>) {
+) -> StageAOutput<'a> {
     let empty_syms: &[Symbol] = &[];
     let empty_prims: &[RiskPrimitive] = &[];
     let empty_errs: &[ErrorSpan] = &[];
@@ -579,6 +618,8 @@ fn stage_a_file<'a>(
     }
 
     let mut symbols = Vec::with_capacity(matched_pairs.len() + old_syms.len() + new_syms.len());
+    let mut sym_sources: Vec<(Option<usize>, Option<usize>)> =
+        Vec::with_capacity(matched_pairs.len() + old_syms.len() + new_syms.len());
     let mut added_refs: IndexedSymbols<'a> = Vec::new();
     let mut removed_refs: IndexedSymbols<'a> = Vec::new();
 
@@ -702,10 +743,11 @@ fn stage_a_file<'a>(
             arith_changes,
             selection_changes,
             api_change,
-            old_call_targets: call_targets_from_tokens(&os.normalized_tokens, &os.name),
-            new_call_targets: call_targets_from_tokens(&ns.normalized_tokens, &ns.name),
+            old_call_targets: HashMap::new(),
+            new_call_targets: HashMap::new(),
             overlaps_error,
         });
+        sym_sources.push((Some(oi), Some(ni)));
     }
 
     for (oi, os) in old_syms.iter().enumerate() {
@@ -745,10 +787,11 @@ fn stage_a_file<'a>(
             arith_changes: Vec::new(),
             selection_changes: Vec::new(),
             api_change: None,
-            old_call_targets: call_targets_from_tokens(&os.normalized_tokens, &os.name),
+            old_call_targets: HashMap::new(),
             new_call_targets: HashMap::new(),
             overlaps_error,
         });
+        sym_sources.push((Some(oi), None));
         removed_refs.push((idx, oi, os));
     }
 
@@ -789,11 +832,32 @@ fn stage_a_file<'a>(
             selection_changes: Vec::new(),
             api_change: None,
             old_call_targets: HashMap::new(),
-            new_call_targets: call_targets_from_tokens(&ns.normalized_tokens, &ns.name),
+            new_call_targets: HashMap::new(),
             overlaps_error,
         });
+        sym_sources.push((None, Some(ni)));
         added_refs.push((idx, ni, ns));
     }
+
+    // Only compute call-target maps for files where a symbol actually dropped a guard or error handler.
+    let pending_new_indices = if symbols
+        .iter()
+        .any(|s| s.guard_delta < 0 || s.error_handler_delta < 0)
+    {
+        for (sym, (oi, ni)) in symbols.iter_mut().zip(sym_sources.iter().copied()) {
+            if let Some(oi) = oi {
+                sym.old_call_targets =
+                    call_targets_from_tokens(&old_syms[oi].normalized_tokens, &old_syms[oi].name);
+            }
+            if let Some(ni) = ni {
+                sym.new_call_targets =
+                    call_targets_from_tokens(&new_syms[ni].normalized_tokens, &new_syms[ni].name);
+            }
+        }
+        None
+    } else {
+        Some(sym_sources.into_iter().map(|(_, ni)| ni).collect())
+    };
 
     // Intra-file primitive multiset diff by (kind, fingerprint, in_test).
     let mut old_prim_counts: HashMap<(PrimitiveKind, u64, bool), usize> = HashMap::new();
@@ -908,7 +972,7 @@ fn stage_a_file<'a>(
         has_behavioral_change: false,
     };
 
-    (delta, added_refs, removed_refs)
+    (delta, added_refs, removed_refs, pending_new_indices)
 }
 
 fn ref_jaccard(old: &ConditionInfo, new: &ConditionInfo) -> f64 {

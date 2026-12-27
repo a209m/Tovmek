@@ -210,6 +210,10 @@ fn run_analysis(
         })
         .collect();
     let mut grouping = cluster_files(&group_inputs);
+    prepared.par_iter_mut().for_each(|p| {
+        p.old_sem = None;
+        p.new_sem = None;
+    });
 
     let mut findings: Vec<Finding> = per_file_findings.into_iter().flatten().collect();
     if !config.is_rule_disabled("scope-outlier") {

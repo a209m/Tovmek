@@ -59,6 +59,11 @@ pub fn extract(bytes: &[u8], tree: &Tree, file_is_test: bool, sem: &mut FileSema
 }
 
 fn collect_comments(root: Node<'_>, bytes: &[u8], file_is_test: bool, sem: &mut FileSemantics) {
+    if std::str::from_utf8(bytes).is_ok_and(|s| {
+        !s.contains("@ts-") && !s.contains("eslint-disable") && !s.contains("biome-ignore")
+    }) {
+        return;
+    }
     let mut cursor = root.walk();
     let mut stack = vec![root];
     while let Some(cur) = stack.pop() {
@@ -2260,6 +2265,10 @@ fn detect_child_process_import(
 ) {
     let mut ns_aliases = std::collections::HashSet::new();
     let mut exec_aliases = std::collections::HashSet::new();
+    if std::str::from_utf8(bytes).is_ok_and(|s| !s.contains("child_process") && !s.contains("jwt"))
+    {
+        return (ns_aliases, exec_aliases, false, false);
+    }
     let mut imports_jwt_decode_pkg = false;
     let mut file_calls_jwt_verify = false;
     let mut cursor = root.walk();

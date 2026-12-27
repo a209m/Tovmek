@@ -62,6 +62,13 @@ pub fn extract(bytes: &[u8], tree: &Tree, file_is_test: bool, sem: &mut FileSema
 }
 
 fn collect_comments(root: Node<'_>, bytes: &[u8], file_is_test: bool, sem: &mut FileSemantics) {
+    if !bytes.contains(&b'#')
+        || (!super::contains_ascii_ci(bytes, b"noqa")
+            && !super::contains_ascii_ci(bytes, b"ignore")
+            && !super::contains_ascii_ci(bytes, b"disable"))
+    {
+        return;
+    }
     let mut cursor = root.walk();
     let mut stack = vec![root];
     while let Some(cur) = stack.pop() {

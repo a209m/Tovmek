@@ -696,6 +696,34 @@ pub fn extract_return_condition_info(
     expr_node: Node<'_>,
     bytes: &[u8],
 ) -> Option<ConditionInfo> {
+    let n = unwrap_parens(expr_node);
+    match n.kind() {
+        "not_operator" | "comparison_operator" | "boolean_operator" | "is_pattern_expression" => {}
+        "unary_expression" | "prefix_unary_expression" | "unary_operator" => {
+            let op = n
+                .child_by_field_name("operator")
+                .map(|o| node_text(o, bytes).trim())
+                .or_else(|| {
+                    let mut cursor = n.walk();
+                    n.children(&mut cursor)
+                        .find(|c| !is_comment_kind(c.kind()))
+                        .map(|o| node_text(o, bytes).trim())
+                })
+                .unwrap_or("");
+            if op != "!" {
+                return None;
+            }
+        }
+        "binary_expression" | "binary" => {
+            let op_n = n.child_by_field_name("operator")?;
+            let op_text = node_text(op_n, bytes).trim();
+            if !matches!(op_text, "&&" | "||" | "and" | "or") && parse_compare_op(op_text).is_none()
+            {
+                return None;
+            }
+        }
+        _ => return None,
+    }
     let expr = parse_condition_expr(expr_node, bytes);
     if !matches!(
         expr,

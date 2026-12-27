@@ -58,6 +58,13 @@ fn collect_comments_and_pragmas(
     file_is_test: bool,
     sem: &mut FileSemantics,
 ) {
+    if !super::contains_ascii_ci(bytes, b"nolint")
+        && !super::contains_ascii_ci(bytes, b"cppcheck-suppress")
+        && !super::contains_ascii_ci(bytes, b"coverity[")
+        && !super::contains_ascii_ci(bytes, b"pragma")
+    {
+        return;
+    }
     let mut cursor = root.walk();
     let mut stack = vec![root];
     while let Some(cur) = stack.pop() {
