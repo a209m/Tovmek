@@ -739,3 +739,847 @@ fn condition_inverted_suggested_check_emits_concrete_witnesses_and_fallbacks() {
         );
     }
 }
+
+fn run_staged_repo_json(
+    base: &[(&str, &str)],
+    after: &[(&str, &str)],
+    fail_on: &str,
+) -> (i32, Value) {
+    let repo = TempDir::new().expect("tempdir");
+    git(repo.path(), &["init", "-q"]);
+    git(repo.path(), &["config", "user.name", "Test"]);
+    git(repo.path(), &["config", "user.email", "test@example.com"]);
+    git(repo.path(), &["config", "commit.gpgsign", "false"]);
+
+    for (rel, content) in base {
+        let file = repo.path().join(rel);
+        if let Some(parent) = file.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(&file, content).expect("write base");
+    }
+    git(repo.path(), &["add", "-A"]);
+    git(repo.path(), &["commit", "-q", "-m", "base"]);
+
+    for (rel, content) in after {
+        let file = repo.path().join(rel);
+        if let Some(parent) = file.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(&file, content).expect("write after");
+    }
+    git(repo.path(), &["add", "-A"]);
+
+    let out = Command::new(env!("CARGO_BIN_EXE_tovmek"))
+        .args([
+            "check",
+            "--staged",
+            "--fail-on",
+            fail_on,
+            "--format",
+            "json",
+            "--repo",
+        ])
+        .arg(repo.path())
+        .output()
+        .expect("run tovmek");
+    let code = out.status.code().expect("exit code");
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "invalid json ({e}): stdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    (code, json)
+}
+
+#[test]
+fn round2_return_object_field_order_and_optional_props() {
+    let base_fn = "export async function read(id: string): Promise<{ total: number }> {\n  return { total: id.length };\n}\n";
+    let base_reorder = "export async function read(id: string): Promise<{ total: number; note?: string }> {\n  return { total: id.length };\n}\n";
+
+    // Case 5: add optional param -> Info (exit 0 on high and medium)
+    let opt_param = "export async function read(id: string, trace?: boolean): Promise<{ total: number }> {\n  return { total: id.length };\n}\n";
+    let (c_hi, j) = run_staged_repo_json(
+        &[("src/api.ts", base_fn)],
+        &[("src/api.ts", opt_param)],
+        "high",
+    );
+    assert_eq!(c_hi, 0, "{j}");
+    assert_eq!(j["findings"][0]["rule_id"], "public-api-changed", "{j}");
+    assert_eq!(j["findings"][0]["severity"], "Info", "{j}");
+
+    // Case 6: add optional return prop -> Info (exit 0 on high and medium)
+    let opt_ret = "export async function read(id: string): Promise<{ total: number; note?: string }> {\n  return { total: id.length };\n}\n";
+    let (c_hi, j) = run_staged_repo_json(
+        &[("src/api.ts", base_fn)],
+        &[("src/api.ts", opt_ret)],
+        "high",
+    );
+    assert_eq!(c_hi, 0, "{j}");
+    let (c_med, _) = run_staged_repo_json(
+        &[("src/api.ts", base_fn)],
+        &[("src/api.ts", opt_ret)],
+        "medium",
+    );
+    assert_eq!(c_med, 0);
+    assert_eq!(j["findings"].as_array().unwrap().len(), 1, "{j}");
+    assert_eq!(j["findings"][0]["rule_id"], "public-api-changed", "{j}");
+    assert_eq!(j["findings"][0]["severity"], "Info", "{j}");
+
+    // Case 7: add both optional param and optional return prop -> single Info
+    let opt_both = "export async function read(id: string, trace?: boolean): Promise<{ total: number; note?: string }> {\n  return { total: id.length };\n}\n";
+    let (c_med, j) = run_staged_repo_json(
+        &[("src/api.ts", base_fn)],
+        &[("src/api.ts", opt_both)],
+        "medium",
+    );
+    assert_eq!(c_med, 0, "{j}");
+    assert_eq!(j["findings"].as_array().unwrap().len(), 1, "{j}");
+    assert_eq!(j["findings"][0]["severity"], "Info", "{j}");
+
+    // Case 8: reorder fields (plus ; vs , and trailing comma) -> 0 findings
+    let reordered = "export async function read(id: string): Promise<{ note?: string, total: number, }> {\n  return { total: id.length };\n}\n";
+    let (c_med, j) = run_staged_repo_json(
+        &[("src/api.ts", base_reorder)],
+        &[("src/api.ts", reordered)],
+        "medium",
+    );
+    assert_eq!(c_med, 0, "{j}");
+    assert_eq!(j["findings"].as_array().unwrap().len(), 0, "{j}");
+
+    // Case 9: change required field type -> High (exit 1 on high and medium)
+    let breaking_cases = [
+        (
+            "req-type-change",
+            base_fn,
+            "export async function read(id: string): Promise<{ total: string }> {\n  return { total: id };\n}\n",
+        ),
+        (
+            "req-to-optional",
+            base_fn,
+            "export async function read(id: string): Promise<{ total?: number }> {\n  return { total: id.length };\n}\n",
+        ),
+        (
+            "remove-required",
+            "export async function read(id: string): Promise<{ total: number; ok: boolean }> {\n  return { total: id.length, ok: true };\n}\n",
+            "export async function read(id: string): Promise<{ total: number }> {\n  return { total: id.length };\n}\n",
+        ),
+        ("remove-optional", base_reorder, base_fn),
+        (
+            "wrapper-change",
+            base_fn,
+            "export async function read(id: string): Promise<Array<{ total: number }>> {\n  return [{ total: id.length }];\n}\n",
+        ),
+        (
+            "rest-hash-change",
+            base_fn,
+            "export async function read(id: string): Promise<{ total: number; [k: string]: unknown }> {\n  return { total: id.length };\n}\n",
+        ),
+    ];
+    for (label, old_src, new_src) in breaking_cases {
+        let (code, j) = run_staged_repo_json(
+            &[("src/api.ts", old_src)],
+            &[("src/api.ts", new_src)],
+            "high",
+        );
+        assert_eq!(code, 1, "{label}: expected exit 1, json={j}");
+        assert!(
+            j["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["rule_id"] == "public-api-changed" && f["severity"] == "High"),
+            "{label}: expected High public-api-changed, got {j}"
+        );
+    }
+
+    // Extra wrappers: Readonly, PromiseLike, globalThis.Promise, intersection.
+    let quiet_wrappers = [
+        (
+            "direct-obj-reorder",
+            "export function r(): { a: number; b?: string } { return { a: 1 }; }\n",
+            "export function r(): { b?: string; a: number } { return { a: 1 }; }\n",
+        ),
+        (
+            "promise-readonly-reorder",
+            "export async function r(): Promise<Readonly<{ a: number; b?: string }>> { return { a: 1 }; }\n",
+            "export async function r(): Promise<Readonly<{ b?: string; a: number }>> { return { a: 1 }; }\n",
+        ),
+        (
+            "globalthis-promise-async-toggle",
+            "export function r(): globalThis.Promise<{ a: number }> { return Promise.resolve({ a: 1 }); }\n",
+            "export async function r(): Promise<{ a: number }> { return { a: 1 }; }\n",
+        ),
+        (
+            "promise-like-reorder",
+            "export function r(): PromiseLike<{ a: number; b?: string }> { return Promise.resolve({ a: 1 }); }\n",
+            "export function r(): PromiseLike<{ b?: string; a: number }> { return Promise.resolve({ a: 1 }); }\n",
+        ),
+        (
+            "intersection-reorder",
+            "export async function r(): Promise<({ a: number } & { b?: string })> { return { a: 1 }; }\n",
+            "export async function r(): Promise<({ b?: string } & { a: number })> { return { a: 1 }; }\n",
+        ),
+    ];
+    for (label, old_src, new_src) in quiet_wrappers {
+        let findings = eval_single("src/api.ts", Lang::TypeScript, old_src, new_src);
+        assert!(
+            findings.is_empty(),
+            "{label}: expected quiet, got {findings:?}"
+        );
+    }
+}
+
+#[test]
+fn round2_sort_reversed_comparator_cli_exit_codes() {
+    let old_src =
+        "export function top(values: number[]) {\n  return values.sort((a, b) => b - a)[0];\n}\n";
+    let new_src =
+        "export function top(values: number[]) {\n  return values.sort((a, b) => a - b)[0];\n}\n";
+    let (c_hi, j_hi) = run_staged_repo_json(
+        &[("src/sort.ts", old_src)],
+        &[("src/sort.ts", new_src)],
+        "high",
+    );
+    assert_eq!(c_hi, 0, "{j_hi}");
+    let (c_med, j_med) = run_staged_repo_json(
+        &[("src/sort.ts", old_src)],
+        &[("src/sort.ts", new_src)],
+        "medium",
+    );
+    assert_eq!(c_med, 1, "{j_med}");
+    assert_eq!(
+        j_med["findings"].as_array().unwrap().len(),
+        1,
+        "expected single finding (no arithmetic-operator-changed): {j_med}"
+    );
+    assert_eq!(
+        j_med["findings"][0]["rule_id"], "data-selection-changed",
+        "{j_med}"
+    );
+    assert_eq!(j_med["findings"][0]["severity"], "Medium", "{j_med}");
+
+    // Parameter rename -> exit 0 even on --fail-on medium.
+    let renamed =
+        "export function top(values: number[]) {\n  return values.sort((x, y) => y - x)[0];\n}\n";
+    let (c_ren, j_ren) = run_staged_repo_json(
+        &[("src/sort.ts", old_src)],
+        &[("src/sort.ts", renamed)],
+        "medium",
+    );
+    assert_eq!(c_ren, 0, "{j_ren}");
+    assert_eq!(j_ren["findings"].as_array().unwrap().len(), 0, "{j_ren}");
+}
+
+#[test]
+fn round2_moved_export_without_reexport_and_guardrails() {
+    let index_old = "export function ok(): number {\n  return 1;\n}\nexport function read(id: string): number {\n  const base = id.trim().length;\n  return base + 1;\n}\n";
+    let read_pub = "export function read(id: string): number {\n  const base = id.trim().length;\n  return base + 1;\n}\n";
+    let read_priv = "function read(id: string): number {\n  const base = id.trim().length;\n  return base + 1;\n}\n";
+    let index_ok_only = "export function ok(): number {\n  return 1;\n}\n";
+    let consumer_old = "import { read } from './index';\nexport const n = read('abc');\n";
+    let consumer_new = "import { read } from './impl';\nexport const n = read('abc');\n";
+
+    // Case 1: Delete exported read -> High public-api-changed (exit 1 on high & medium).
+    let (c_hi, j) = run_staged_repo_json(
+        &[
+            ("src/index.ts", index_old),
+            ("src/consumer.ts", consumer_old),
+        ],
+        &[
+            ("src/index.ts", index_ok_only),
+            ("src/consumer.ts", consumer_old),
+        ],
+        "high",
+    );
+    assert_eq!(c_hi, 1, "delete: {j}");
+    assert_eq!(j["findings"][0]["rule_id"], "public-api-changed", "{j}");
+    assert_eq!(j["findings"][0]["severity"], "High", "{j}");
+
+    // Case 2: Move read without re-export, consumer untouched -> High public-api-changed (NOT pure-move).
+    let (c_hi, j) = run_staged_repo_json(
+        &[
+            ("src/index.ts", index_old),
+            ("src/consumer.ts", consumer_old),
+        ],
+        &[("src/index.ts", index_ok_only), ("src/impl.ts", read_pub)],
+        "high",
+    );
+    assert_eq!(c_hi, 1, "move without re-export: {j}");
+    assert_eq!(j["findings"][0]["rule_id"], "public-api-changed", "{j}");
+    assert_eq!(j["findings"][0]["severity"], "High", "{j}");
+    assert_eq!(j["findings"][0]["path"], "src/index.ts", "{j}");
+    assert!(
+        j["findings"][0]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("without re-export"),
+        "{j}"
+    );
+    let (c_med, _) = run_staged_repo_json(
+        &[
+            ("src/index.ts", index_old),
+            ("src/consumer.ts", consumer_old),
+        ],
+        &[("src/index.ts", index_ok_only), ("src/impl.ts", read_pub)],
+        "medium",
+    );
+    assert_eq!(c_med, 1);
+
+    // Case 3: Move with valid re-export (named, .js ESM specifier, star) -> 0 findings (exit 0).
+    let reexport_cases = [
+        (
+            "named",
+            "export function ok(): number {\n  return 1;\n}\nexport { read } from './impl';\n",
+        ),
+        (
+            "esm-js",
+            "export function ok(): number {\n  return 1;\n}\nexport { read } from './impl.js';\n",
+        ),
+        (
+            "star",
+            "export function ok(): number {\n  return 1;\n}\nexport * from './impl';\n",
+        ),
+    ];
+    for (label, index_new) in reexport_cases {
+        let (code, j) = run_staged_repo_json(
+            &[
+                ("src/index.ts", index_old),
+                ("src/consumer.ts", consumer_old),
+            ],
+            &[("src/index.ts", index_new), ("src/impl.ts", read_pub)],
+            "medium",
+        );
+        assert_eq!(code, 0, "{label}: {j}");
+        assert_eq!(j["findings"].as_array().unwrap().len(), 0, "{label}: {j}");
+    }
+
+    // Case 4: Move without re-export, prod consumer updated (direct and aliased) -> exit 0.
+    let consumer_alias_old = "import { read as r } from './index';\nexport const n = r('abc');\n";
+    let consumer_alias_new = "import { read as r } from './impl';\nexport const n = r('abc');\n";
+    for (label, co, cn) in [
+        ("direct-consumer", consumer_old, consumer_new),
+        ("aliased-consumer", consumer_alias_old, consumer_alias_new),
+    ] {
+        let (code, j) = run_staged_repo_json(
+            &[("src/index.ts", index_old), ("src/consumer.ts", co)],
+            &[
+                ("src/index.ts", index_ok_only),
+                ("src/impl.ts", read_pub),
+                ("src/consumer.ts", cn),
+            ],
+            "medium",
+        );
+        assert_eq!(code, 0, "{label}: {j}");
+        assert_eq!(j["findings"].as_array().unwrap().len(), 0, "{label}: {j}");
+    }
+
+    // Test-only consumer update MUST NOT suppress broken prod export.
+    let (code, j) = run_staged_repo_json(
+        &[
+            ("src/index.ts", index_old),
+            ("tests/read.test.ts", consumer_old),
+        ],
+        &[
+            ("src/index.ts", index_ok_only),
+            ("src/impl.ts", read_pub),
+            ("tests/read.test.ts", consumer_new),
+        ],
+        "high",
+    );
+    assert_eq!(code, 1, "test-only consumer update must still fail: {j}");
+
+    // Traps that MUST still fire High:
+    let broken_reexports = [
+        (
+            "star-wrong-module",
+            "export function ok(): number {\n  return 1;\n}\nexport * from './other';\n",
+            read_pub,
+        ),
+        (
+            "star-as-namespace",
+            "export function ok(): number {\n  return 1;\n}\nexport * as ns from './impl';\n",
+            read_pub,
+        ),
+        (
+            "renamed-reexport",
+            "export function ok(): number {\n  return 1;\n}\nexport { read as r } from './impl';\n",
+            read_pub,
+        ),
+        (
+            "type-only-reexport-of-value",
+            "export function ok(): number {\n  return 1;\n}\nexport type { read } from './impl';\n",
+            read_pub,
+        ),
+        (
+            "reexport-of-private-moved-fn",
+            "export function ok(): number {\n  return 1;\n}\nexport { read } from './impl';\n",
+            read_priv,
+        ),
+    ];
+    for (label, index_new, impl_src) in broken_reexports {
+        let (code, j) = run_staged_repo_json(
+            &[
+                ("src/index.ts", index_old),
+                ("src/other.ts", "export const x = 1;\n"),
+            ],
+            &[
+                ("src/index.ts", index_new),
+                ("src/impl.ts", impl_src),
+                ("src/other.ts", "export const x = 1;\n"),
+            ],
+            "high",
+        );
+        assert_eq!(code, 1, "{label}: expected exit 1, json={j}");
+        assert!(
+            j["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["rule_id"] == "public-api-changed" && f["severity"] == "High"),
+            "{label}: expected High public-api-changed, got {j}"
+        );
+    }
+
+    // `export *` must NOT preserve a moved default export.
+    let def_old = "export function ok(): number {\n  return 1;\n}\nexport default function read(id: string): number {\n  const base = id.trim().length;\n  return base + 1;\n}\n";
+    let (code, j) = run_staged_repo_json(
+        &[("src/index.ts", def_old)],
+        &[
+            (
+                "src/index.ts",
+                "export function ok(): number {\n  return 1;\n}\nexport * from './impl';\n",
+            ),
+            (
+                "src/impl.ts",
+                "export default function read(id: string): number {\n  const base = id.trim().length;\n  return base + 1;\n}\n",
+            ),
+        ],
+        "high",
+    );
+    assert_eq!(code, 1, "export * must not preserve default: {j}");
+
+    // Private helper moved across files -> 0 findings.
+    let priv_old = "export function ok(): number {\n  return 1;\n}\nfunction helper(id: string): number {\n  const base = id.trim().length;\n  return base + 1;\n}\n";
+    let priv_impl = "function helper(id: string): number {\n  const base = id.trim().length;\n  return base + 1;\n}\n";
+    let (code, j) = run_staged_repo_json(
+        &[("src/index.ts", priv_old)],
+        &[("src/index.ts", index_ok_only), ("src/impl.ts", priv_impl)],
+        "medium",
+    );
+    assert_eq!(code, 0, "private move should be quiet: {j}");
+    assert_eq!(j["findings"].as_array().unwrap().len(), 0, "{j}");
+
+    // Named re-export to wrong module (other.ts lacks `read`) -> High.
+    let (code, j) = run_staged_repo_json(
+        &[
+            ("src/index.ts", index_old),
+            ("src/other.ts", "export const x = 1;\n"),
+        ],
+        &[
+            (
+                "src/index.ts",
+                "export function ok(): number {\n  return 1;\n}\nexport { read } from './other';\n",
+            ),
+            ("src/impl.ts", read_pub),
+            ("src/other.ts", "export const x = 1;\n"),
+        ],
+        "high",
+    );
+    assert_eq!(code, 1, "named re-export to wrong module: {j}");
+
+    // Consumer updated to private unexported moved fn -> High.
+    let (code, j) = run_staged_repo_json(
+        &[
+            ("src/index.ts", index_old),
+            ("src/consumer.ts", consumer_old),
+        ],
+        &[
+            ("src/index.ts", index_ok_only),
+            ("src/impl.ts", read_priv),
+            ("src/consumer.ts", consumer_new),
+        ],
+        "high",
+    );
+    assert_eq!(code, 1, "consumer updated to private fn: {j}");
+
+    // Consumer updated while sibling non-test barrel in the diff still re-exports from old path -> High.
+    let barrel_old = "export { read } from './index';\n";
+    let barrel_new = "export { read } from './index';\nexport const b = 1;\n";
+    let (code, j) = run_staged_repo_json(
+        &[
+            ("src/index.ts", index_old),
+            ("src/consumer.ts", consumer_old),
+            ("src/barrel.ts", barrel_old),
+        ],
+        &[
+            ("src/index.ts", index_ok_only),
+            ("src/impl.ts", read_pub),
+            ("src/consumer.ts", consumer_new),
+            ("src/barrel.ts", barrel_new),
+        ],
+        "high",
+    );
+    assert_eq!(code, 1, "stale sibling barrel re-export: {j}");
+
+    // Destination barrel with private `read` + unrelated `export * from './other'` -> High.
+    let impl_priv_star = "export * from './other';\nfunction read(id: string): number {\n  const base = id.trim().length;\n  return base + 1;\n}\n";
+    let (code, j) = run_staged_repo_json(
+        &[
+            ("src/index.ts", index_old),
+            ("src/other.ts", "export const x = 1;\n"),
+        ],
+        &[
+            (
+                "src/index.ts",
+                "export function ok(): number {\n  return 1;\n}\nexport { read } from './impl';\n",
+            ),
+            ("src/impl.ts", impl_priv_star),
+            ("src/other.ts", "export const x = 1;\n"),
+        ],
+        "high",
+    );
+    assert_eq!(code, 1, "dest barrel unrelated export *: {j}");
+
+    // Named `export default class Service`: `export *` must fail High; `export { default }` stays quiet.
+    let def_cls_old = "export function ok(): number {\n  return 1;\n}\nexport default class Service {\n  run(x: number): number {\n    return x + 1;\n  }\n}\n";
+    let def_cls_impl =
+        "export default class Service {\n  run(x: number): number {\n    return x + 1;\n  }\n}\n";
+    let (code, j) = run_staged_repo_json(
+        &[("src/index.ts", def_cls_old)],
+        &[
+            (
+                "src/index.ts",
+                "export function ok(): number {\n  return 1;\n}\nexport * from './impl';\n",
+            ),
+            ("src/impl.ts", def_cls_impl),
+        ],
+        "high",
+    );
+    assert_eq!(code, 1, "export * must not preserve default class: {j}");
+    let (code, j) = run_staged_repo_json(
+        &[("src/index.ts", def_cls_old)],
+        &[
+            (
+                "src/index.ts",
+                "export function ok(): number {\n  return 1;\n}\nexport { default } from './impl';\n",
+            ),
+            ("src/impl.ts", def_cls_impl),
+        ],
+        "medium",
+    );
+    assert_eq!(
+        code, 0,
+        "export {{ default }} must preserve default class: {j}"
+    );
+
+    // Moving a class method between internal classes must NOT trigger "without re-export".
+    let cls_a_old = "class Internal {\n  keep(): number { return 0; }\n  helper(id: string): number {\n    const base = id.trim().length;\n    return base + 1;\n  }\n}\n";
+    let cls_a_new = "class Internal {\n  keep(): number { return 0; }\n}\n";
+    let cls_b_new = "class Target {\n  helper(id: string): number {\n    const base = id.trim().length;\n    return base + 1;\n  }\n}\n";
+    let (code, j) = run_staged_repo_json(
+        &[("src/a.ts", cls_a_old)],
+        &[("src/a.ts", cls_a_new), ("src/b.ts", cls_b_new)],
+        "medium",
+    );
+    assert_eq!(code, 0, "class method move must stay quiet: {j}");
+    assert_eq!(j["findings"].as_array().unwrap().len(), 0, "{j}");
+
+    // Same-line unrelated re-export + local `export default function` stays preserved;
+    // same-line `export { default } from './other'; export function read` moved without re-export MUST fail High;
+    // excess `../../index` and explicit `./impl.ts` -> `src/impl/index.ts` do NOT falsely match.
+    let (code, j) = run_staged_repo_json(
+        &[
+            ("src/index.ts", def_old),
+            ("src/other.ts", "export const x = 1;\n"),
+        ],
+        &[
+            (
+                "src/index.ts",
+                "export function ok(): number {\n  return 1;\n}\nexport { x } from './other'; export default function fallback(id: string): number { return 0; }\n",
+            ),
+            (
+                "src/impl.ts",
+                "export default function read(id: string): number {\n  const base = id.trim().length;\n  return base + 1;\n}\n",
+            ),
+            ("src/other.ts", "export const x = 1;\n"),
+        ],
+        "medium",
+    );
+    assert_eq!(
+        code, 0,
+        "same-line unrelated re-export + local default fn: {j}"
+    );
+
+    let (code, j) = run_staged_repo_json(
+        &[
+            (
+                "src/index.ts",
+                "export function ok(): number {\n  return 1;\n}\nexport { default } from './other'; export function read(id: string): number {\n  const base = id.trim().length;\n  return base + 1;\n}\n",
+            ),
+            ("src/other.ts", "export default 1;\n"),
+        ],
+        &[
+            (
+                "src/index.ts",
+                "export function ok(): number {\n  return 1;\n}\nexport { default } from './other';\n",
+            ),
+            ("src/impl.ts", read_pub),
+            ("src/other.ts", "export default 1;\n"),
+        ],
+        "high",
+    );
+    assert_eq!(
+        code, 1,
+        "same-line default re-export must not mask moved named export: {j}"
+    );
+    assert!(
+        j["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["rule_id"] == "public-api-changed" && f["severity"] == "High"),
+        "expected High public-api-changed for same-line named move: {j}"
+    );
+
+    let (code, j) = run_staged_repo_json(
+        &[("src/index.ts", index_old)],
+        &[
+            (
+                "src/index.ts",
+                "export function ok(): number {\n  return 1;\n}\nexport { read } from './impl.ts';\n",
+            ),
+            ("src/impl/index.ts", read_pub),
+        ],
+        "high",
+    );
+    assert_eq!(
+        code, 1,
+        "explicit ./impl.ts must not match src/impl/index.ts: {j}"
+    );
+}
+
+#[test]
+fn r2_pure_move_export_edge_cases() {
+    let ok_only = "export function ok(): number {\n  return 1;\n}\n";
+    let read_named = "export function read(id: string): number {\n  const base = id.trim().length;\n  return base + 1;\n}\n";
+    let index_old = format!("{ok_only}{read_named}");
+    let read_default_named = "export default function read(id: string): number {\n  const base = id.trim().length;\n  return base + 1;\n}\n";
+    let read_default_anon = "export default function (id: string): number {\n  const base = id.trim().length;\n  return base + 1;\n}\n";
+
+    // 1. Moving named `export function read` -> `export default function read` must NOT satisfy named lookups.
+    let named_to_default_fail_cases = [
+        (
+            "named-reexport-of-default",
+            vec![
+                ("src/index.ts", index_old.as_str()),
+                (
+                    "src/consumer.ts",
+                    "import { read } from './index';\nexport const v = read('a');\n",
+                ),
+            ],
+            vec![
+                (
+                    "src/index.ts",
+                    "export function ok(): number {\n  return 1;\n}\nexport { read } from './impl';\n",
+                ),
+                ("src/impl.ts", read_default_named),
+                (
+                    "src/consumer.ts",
+                    "import { read } from './index';\nexport const v = read('a');\n",
+                ),
+            ],
+        ),
+        (
+            "star-reexport-of-default",
+            vec![("src/index.ts", index_old.as_str())],
+            vec![
+                (
+                    "src/index.ts",
+                    "export function ok(): number {\n  return 1;\n}\nexport * from './impl';\n",
+                ),
+                ("src/impl.ts", read_default_named),
+            ],
+        ),
+        (
+            "consumer-named-import-of-default",
+            vec![
+                ("src/index.ts", index_old.as_str()),
+                (
+                    "src/consumer.ts",
+                    "import { read } from './index';\nexport const v = read('a');\n",
+                ),
+            ],
+            vec![
+                ("src/index.ts", ok_only),
+                ("src/impl.ts", read_default_named),
+                (
+                    "src/consumer.ts",
+                    "import { read } from './impl';\nexport const v = read('a');\n",
+                ),
+            ],
+        ),
+    ];
+    for (label, before, after) in named_to_default_fail_cases {
+        let (code, j) = run_staged_repo_json(&before, &after, "high");
+        assert_eq!(code, 1, "{label}: expected exit 1, got {j}");
+        assert!(
+            j["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["rule_id"] == "public-api-changed" && f["severity"] == "High"),
+            "{label}: expected High public-api-changed, got {j}"
+        );
+    }
+
+    // 2. Positive controls: default import update and `export { default as read }` preserve `read`.
+    let (code, j) = run_staged_repo_json(
+        &[
+            ("src/index.ts", index_old.as_str()),
+            (
+                "src/consumer.ts",
+                "import { read } from './index';\nexport const v = read('a');\n",
+            ),
+        ],
+        &[
+            ("src/index.ts", ok_only),
+            ("src/impl.ts", read_default_named),
+            (
+                "src/consumer.ts",
+                "import read from './impl';\nexport const v = read('a');\n",
+            ),
+        ],
+        "high",
+    );
+    assert_eq!(code, 0, "updated default import should stay quiet: {j}");
+
+    let (code, j) = run_staged_repo_json(
+        &[("src/index.ts", index_old.as_str())],
+        &[
+            (
+                "src/index.ts",
+                "export function ok(): number {\n  return 1;\n}\nexport { default as read } from './impl';\n",
+            ),
+            ("src/impl.ts", read_default_named),
+        ],
+        "high",
+    );
+    assert_eq!(
+        code, 0,
+        "export {{ default as read }} should preserve read: {j}"
+    );
+
+    // 3. Named `export class Service` -> `export default class Service` with `export { Service }` fails High.
+    let (code, j) = run_staged_repo_json(
+        &[(
+            "src/index.ts",
+            "export function ok(): number {\n  return 1;\n}\nexport class Service {\n  run(x: number): number {\n    return x + 1;\n  }\n}\n",
+        )],
+        &[
+            (
+                "src/index.ts",
+                "export function ok(): number {\n  return 1;\n}\nexport { Service } from './impl';\n",
+            ),
+            (
+                "src/impl.ts",
+                "export default class Service {\n  run(x: number): number {\n    return x + 1;\n  }\n}\n",
+            ),
+        ],
+        "high",
+    );
+    assert_eq!(
+        code, 1,
+        "export {{ Service }} must not match default class: {j}"
+    );
+    assert!(
+        j["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["rule_id"] == "public-api-changed" && f["severity"] == "High"),
+        "expected High public-api-changed for default class move: {j}"
+    );
+
+    // 4. Cycle guard keyed by (file_idx, sym_name): `export * from './impl'; export { default as read } from './impl';`
+    let (code, j) = run_staged_repo_json(
+        &[("src/index.ts", index_old.as_str())],
+        &[
+            (
+                "src/index.ts",
+                "export function ok(): number {\n  return 1;\n}\nexport * from './impl';\nexport { default as read } from './impl';\n",
+            ),
+            ("src/impl.ts", read_default_anon),
+        ],
+        "medium",
+    );
+    assert_eq!(
+        code, 0,
+        "star + default-as-read cycle guard must stay quiet: {j}"
+    );
+    assert_eq!(j["findings"].as_array().unwrap().len(), 0, "{j}");
+
+    // 5a. Stale sibling barrel `export * as ns from './index';` (touched so git diff --staged includes it).
+    let (code, j) = run_staged_repo_json(
+        &[
+            ("src/index.ts", index_old.as_str()),
+            (
+                "src/consumer.ts",
+                "import { read } from './index';\nexport const v = read('a');\n",
+            ),
+            ("src/barrel.ts", "export * as ns from './index';\n"),
+        ],
+        &[
+            ("src/index.ts", ok_only),
+            ("src/impl.ts", read_named),
+            (
+                "src/consumer.ts",
+                "import { read } from './impl';\nexport const v = read('a');\n",
+            ),
+            (
+                "src/barrel.ts",
+                "// barrel\nexport * as ns from './index';\n",
+            ),
+        ],
+        "high",
+    );
+    assert_eq!(
+        code, 1,
+        "stale namespace re-export barrel must fail High: {j}"
+    );
+    assert!(
+        j["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["rule_id"] == "public-api-changed" && f["severity"] == "High"),
+        "expected High public-api-changed for stale namespace barrel: {j}"
+    );
+
+    // 5b. `export * as ns from './impl';` in `src/index.ts` does NOT preserve named `read`.
+    let (code, j) = run_staged_repo_json(
+        &[("src/index.ts", index_old.as_str())],
+        &[
+            (
+                "src/index.ts",
+                "export function ok(): number {\n  return 1;\n}\nexport * as ns from './impl';\n",
+            ),
+            ("src/impl.ts", read_named),
+        ],
+        "high",
+    );
+    assert_eq!(
+        code, 1,
+        "namespace re-export must not preserve named read: {j}"
+    );
+    assert!(
+        j["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["rule_id"] == "public-api-changed" && f["severity"] == "High"),
+        "expected High public-api-changed for namespace re-export: {j}"
+    );
+}

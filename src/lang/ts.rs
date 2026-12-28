@@ -3,9 +3,9 @@ use std::collections::{HashMap, HashSet};
 use tree_sitter::{Node, Tree};
 
 use crate::ir::{
-    ApiParam, ApiProp, ApiSurface, ArithOpInfo, ConditionExpr, ConditionInfo, ConditionKind,
-    Export, FileSemantics, Import, LogicalOp, PrimitiveKind, SelectionInfo, Symbol, SymbolKind,
-    Visibility, fnv1a_64_str, fnv1a_64_tokens,
+    ApiParam, ApiProp, ApiReturnObject, ApiSurface, ArithOpInfo, ConditionExpr, ConditionInfo,
+    ConditionKind, Export, FileSemantics, Import, ImportRef, LogicalOp, PrimitiveKind, Reexport,
+    SelectionInfo, Symbol, SymbolKind, Visibility, fnv1a_64_str, fnv1a_64_tokens,
 };
 use crate::lang::{
     LocalVarKind, collect_normalized_tokens,
@@ -146,6 +146,7 @@ fn walk_statements(
         match child.kind() {
             "import_statement" => {
                 if let Some(imp) = parse_import(child, bytes) {
+                    collect_import_refs(child, &imp.source, bytes, &mut sem.import_refs);
                     sem.imports.push(imp);
                 }
             }
@@ -318,10 +319,64 @@ fn handle_export(
     sem: &mut FileSemantics,
 ) {
     let mut handled_decl = false;
-    let is_default = {
+    let source = node
+        .child_by_field_name("source")
+        .map(|s| unquote(node_text(s, bytes)).to_string());
+    let (is_default, stmt_is_type, has_star, ns_export_name) = {
         let mut dc = node.walk();
-        node.children(&mut dc).any(|c| c.kind() == "default")
+        let mut def = false;
+        let mut ty = false;
+        let mut star = false;
+        let mut ns = None;
+        for c in node.children(&mut dc) {
+            match c.kind() {
+                "default" => def = true,
+                "type" => ty = true,
+                "*" => star = true,
+                "namespace_export" => {
+                    ns = Some(
+                        c.named_child(0)
+                            .map(|id| node_text(id, bytes).to_string())
+                            .unwrap_or_else(|| "*".to_string()),
+                    );
+                }
+                _ => {}
+            }
+        }
+        (def, ty, star, ns)
     };
+    if let Some(ref src) = source {
+        let line = node.start_position().row + 1;
+        if let Some(ns_name) = ns_export_name {
+            sem.reexports.push(Reexport {
+                exported_name: ns_name,
+                orig_name: None,
+                source: src.clone(),
+                is_star: false,
+                is_namespace: true,
+                is_type: stmt_is_type,
+                line,
+            });
+            handled_decl = true;
+        } else if has_star {
+            sem.reexports.push(Reexport {
+                exported_name: "*".to_string(),
+                orig_name: None,
+                source: src.clone(),
+                is_star: true,
+                is_namespace: false,
+                is_type: stmt_is_type,
+                line,
+            });
+            if !stmt_is_type {
+                sem.exports.push(Export {
+                    name: "*".to_string(),
+                    line,
+                });
+            }
+            handled_decl = true;
+        }
+    }
     let mut export_auth_guards = extra_auth_guards;
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
@@ -355,6 +410,8 @@ fn handle_export(
                         ctx,
                         sem,
                     ) {
+                        sem.default_export_spans
+                            .push((sym.span.start_byte, sym.span.end_byte));
                         sem.exports.push(Export {
                             name,
                             line: sym.span.start_line,
@@ -365,9 +422,13 @@ fn handle_export(
                     walk_single_exported(
                         child,
                         bytes,
-                        in_test,
-                        owner,
-                        export_auth_guards,
+                        DeclScope {
+                            exported: true,
+                            in_test,
+                            owner,
+                            extra_auth_guards: export_auth_guards,
+                        },
+                        is_default,
                         ctx,
                         sem,
                     );
@@ -382,7 +443,19 @@ fn handle_export(
             | "lexical_declaration"
             | "variable_declaration" => {
                 handled_decl = true;
-                walk_single_exported(child, bytes, in_test, owner, export_auth_guards, ctx, sem);
+                walk_single_exported(
+                    child,
+                    bytes,
+                    DeclScope {
+                        exported: true,
+                        in_test,
+                        owner,
+                        extra_auth_guards: export_auth_guards,
+                    },
+                    is_default,
+                    ctx,
+                    sem,
+                );
                 export_auth_guards = 0;
             }
             "export_clause" => {
@@ -390,15 +463,33 @@ fn handle_export(
                 let mut ec = child.walk();
                 for spec in child.named_children(&mut ec) {
                     if spec.kind() == "export_specifier" {
-                        let name_node = spec.child_by_field_name("alias").or_else(|| {
-                            spec.child_by_field_name("name")
-                                .or_else(|| spec.named_child(0))
-                        });
-                        if let Some(n) = name_node {
-                            sem.exports.push(Export {
-                                name: node_text(n, bytes).to_string(),
-                                line: n.start_position().row + 1,
-                            });
+                        let mut sc = spec.walk();
+                        let spec_is_type =
+                            stmt_is_type || spec.children(&mut sc).any(|c| c.kind() == "type");
+                        let orig_node = spec
+                            .child_by_field_name("name")
+                            .or_else(|| spec.named_child(0));
+                        let exported_node = spec.child_by_field_name("alias").or(orig_node);
+                        if let Some(n) = exported_node {
+                            let exported_name = node_text(n, bytes).to_string();
+                            let line = n.start_position().row + 1;
+                            if let Some(ref src) = source {
+                                sem.reexports.push(Reexport {
+                                    exported_name: exported_name.clone(),
+                                    orig_name: orig_node.map(|o| node_text(o, bytes).to_string()),
+                                    source: src.clone(),
+                                    is_star: false,
+                                    is_namespace: false,
+                                    is_type: spec_is_type,
+                                    line,
+                                });
+                            }
+                            if !spec_is_type {
+                                sem.exports.push(Export {
+                                    name: exported_name,
+                                    line,
+                                });
+                            }
                         }
                     }
                 }
@@ -417,6 +508,7 @@ fn handle_export(
                                 extra_auth_guards: export_auth_guards,
                             },
                             Some("default"),
+                            true,
                             ctx,
                             sem,
                         );
@@ -465,8 +557,10 @@ fn handle_export(
                             ctx,
                             sem,
                         ) {
+                            sem.default_export_spans
+                                .push((sym.span.start_byte, sym.span.end_byte));
                             sem.exports.push(Export {
-                                name,
+                                name: "default".to_string(),
                                 line: sym.span.start_line,
                             });
                             sem.symbols.push(sym);
@@ -494,12 +588,17 @@ fn handle_export(
 fn walk_single_exported(
     child: Node<'_>,
     bytes: &[u8],
-    in_test: bool,
-    owner: Option<&str>,
-    extra_auth_guards: u16,
+    scope: DeclScope<'_>,
+    is_default: bool,
     ctx: &mut TsCtx,
     sem: &mut FileSemantics,
 ) {
+    let DeclScope {
+        in_test,
+        owner,
+        extra_auth_guards,
+        ..
+    } = scope;
     match child.kind() {
         "function_declaration" | "generator_function_declaration" => {
             if let Some(sym) = extract_function(
@@ -512,20 +611,33 @@ fn walk_single_exported(
                 ctx,
                 sem,
             ) {
-                sem.exports.push(Export {
-                    name: sym.name.clone(),
-                    line: sym.span.start_line,
-                });
+                if is_default {
+                    sem.default_export_spans
+                        .push((sym.span.start_byte, sym.span.end_byte));
+                    sem.exports.push(Export {
+                        name: "default".to_string(),
+                        line: sym.span.start_line,
+                    });
+                } else {
+                    sem.exports.push(Export {
+                        name: sym.name.clone(),
+                        line: sym.span.start_line,
+                    });
+                }
                 sem.symbols.push(sym);
             }
         }
         "class_declaration" | "abstract_class_declaration" => {
-            extract_class(
+            extract_class_named(
                 child,
                 bytes,
-                Visibility::Public,
-                in_test,
-                extra_auth_guards,
+                DeclAttrs {
+                    vis: Visibility::Public,
+                    in_test,
+                    extra_auth_guards,
+                },
+                if is_default { Some("default") } else { None },
+                is_default,
                 ctx,
                 sem,
             );
@@ -538,10 +650,19 @@ fn walk_single_exported(
                 Visibility::Public,
                 in_test,
             ) {
-                sem.exports.push(Export {
-                    name: sym.name.clone(),
-                    line: sym.span.start_line,
-                });
+                if is_default {
+                    sem.default_export_spans
+                        .push((sym.span.start_byte, sym.span.end_byte));
+                    sem.exports.push(Export {
+                        name: "default".to_string(),
+                        line: sym.span.start_line,
+                    });
+                } else {
+                    sem.exports.push(Export {
+                        name: sym.name.clone(),
+                        line: sym.span.start_line,
+                    });
+                }
                 sem.symbols.push(sym);
             }
         }
@@ -572,18 +693,7 @@ fn walk_single_exported(
             }
         }
         "lexical_declaration" | "variable_declaration" => {
-            extract_lexical_decls(
-                child,
-                bytes,
-                DeclScope {
-                    exported: true,
-                    in_test,
-                    owner,
-                    extra_auth_guards,
-                },
-                ctx,
-                sem,
-            );
+            extract_lexical_decls(child, bytes, scope, ctx, sem);
         }
         _ => {}
     }
@@ -604,6 +714,50 @@ fn parse_import(node: Node<'_>, bytes: &[u8]) -> Option<Import> {
         names,
         line: node.start_position().row + 1,
     })
+}
+
+fn collect_import_refs(node: Node<'_>, source: &str, bytes: &[u8], out: &mut Vec<ImportRef>) {
+    let mut dc = node.walk();
+    let stmt_is_type = node.children(&mut dc).any(|c| c.kind() == "type");
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if child.kind() != "import_clause" {
+            continue;
+        }
+        let mut cc = child.walk();
+        for item in child.named_children(&mut cc) {
+            match item.kind() {
+                "identifier" => {
+                    out.push(ImportRef {
+                        source: source.to_string(),
+                        exported_name: "default".to_string(),
+                        is_type: stmt_is_type,
+                    });
+                }
+                "named_imports" => {
+                    let mut nc = item.walk();
+                    for spec in item.named_children(&mut nc) {
+                        if spec.kind() == "import_specifier" {
+                            let mut sc = spec.walk();
+                            let spec_is_type =
+                                stmt_is_type || spec.children(&mut sc).any(|c| c.kind() == "type");
+                            let orig_node = spec
+                                .child_by_field_name("name")
+                                .or_else(|| spec.named_child(0));
+                            if let Some(n) = orig_node {
+                                out.push(ImportRef {
+                                    source: source.to_string(),
+                                    exported_name: node_text(n, bytes).to_string(),
+                                    is_type: spec_is_type,
+                                });
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 fn collect_import_names(node: Node<'_>, bytes: &[u8], out: &mut Vec<String>) {
@@ -803,6 +957,7 @@ fn extract_class(
             extra_auth_guards,
         },
         None,
+        false,
         ctx,
         sem,
     );
@@ -820,6 +975,7 @@ fn extract_class_named(
     bytes: &[u8],
     attrs: DeclAttrs,
     fallback_name: Option<&str>,
+    is_default: bool,
     ctx: &mut TsCtx,
     sem: &mut FileSemantics,
 ) {
@@ -849,10 +1005,19 @@ fn extract_class_named(
     let body_hash = fnv1a_64_tokens(&tokens);
     let span = node_span(node);
     if vis == Visibility::Public {
-        sem.exports.push(Export {
-            name: name.clone(),
-            line: span.start_line,
-        });
+        if is_default {
+            sem.default_export_spans
+                .push((span.start_byte, span.end_byte));
+            sem.exports.push(Export {
+                name: "default".to_string(),
+                line: span.start_line,
+            });
+        } else {
+            sem.exports.push(Export {
+                name: name.clone(),
+                line: span.start_line,
+            });
+        }
     }
     sem.symbols.push(Symbol {
         name: name.clone(),
@@ -1112,6 +1277,54 @@ fn extract_api_param(param: Node<'_>, bytes: &[u8]) -> ApiParam {
     }
 }
 
+fn extract_return_object_type(node: Node<'_>, bytes: &[u8]) -> Option<ApiReturnObject> {
+    let mut wrappers = Vec::new();
+    let mut cur = node;
+    for _ in 0..8 {
+        cur = unwrap_ts_type_parens(cur);
+        if cur.kind() != "generic_type" {
+            break;
+        }
+        let raw_name = cur
+            .child_by_field_name("name")
+            .or_else(|| first_non_comment_named_child(cur))
+            .map(|n| normalize_ws(node_text(n, bytes)))
+            .unwrap_or_default();
+        let wrapper = match raw_name.as_str() {
+            "Promise" | "globalThis.Promise" => "Promise",
+            "PromiseLike" | "globalThis.PromiseLike" => "PromiseLike",
+            "Readonly" => "Readonly",
+            _ => break,
+        };
+        let mut cursor = cur.walk();
+        let Some(type_args) = cur
+            .named_children(&mut cursor)
+            .find(|c| c.kind() == "type_arguments")
+        else {
+            break;
+        };
+        let mut ac = type_args.walk();
+        let args: Vec<Node<'_>> = type_args
+            .named_children(&mut ac)
+            .filter(|c| !is_comment_kind(c.kind()))
+            .collect();
+        if args.len() != 1 {
+            break;
+        }
+        wrappers.push(wrapper.to_string());
+        cur = args[0];
+    }
+    let mut props = Vec::new();
+    let mut rest_parts = Vec::new();
+    let mut saw_object = false;
+    collect_alias_object_type(cur, bytes, &mut props, &mut rest_parts, &mut saw_object);
+    saw_object.then(|| ApiReturnObject {
+        wrappers,
+        props,
+        rest_hash: compute_rest_hash(rest_parts),
+    })
+}
+
 fn extract_callable_api_surface(fn_node: Node<'_>, bytes: &[u8]) -> ApiSurface {
     let mut params = Vec::new();
     if let Some(fp) = fn_node.child_by_field_name("parameters") {
@@ -1124,10 +1337,14 @@ fn extract_callable_api_surface(fn_node: Node<'_>, bytes: &[u8]) -> ApiSurface {
     } else if let Some(p) = fn_node.child_by_field_name("parameter") {
         params.push(extract_api_param(p, bytes));
     }
-    let return_type = fn_node
-        .child_by_field_name("return_type")
-        .map(|n| type_annotation_info(n, bytes).0)
-        .filter(|s| !s.is_empty());
+    let (return_type, return_object) = match fn_node.child_by_field_name("return_type") {
+        Some(n) => {
+            let (rt, inner) = type_annotation_info(n, bytes);
+            let ro = inner.and_then(|t| extract_return_object_type(t, bytes));
+            ((!rt.is_empty()).then_some(rt), ro)
+        }
+        None => (None, None),
+    };
     let type_params = fn_node
         .child_by_field_name("type_parameters")
         .map(|n| expr::comment_free_text(n, bytes))
@@ -1136,6 +1353,7 @@ fn extract_callable_api_surface(fn_node: Node<'_>, bytes: &[u8]) -> ApiSurface {
     ApiSurface::Callable {
         params,
         return_type,
+        return_object,
         type_params,
         is_async,
     }

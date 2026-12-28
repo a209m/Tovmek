@@ -3,9 +3,11 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use rayon::prelude::*;
 use serde::Serialize;
 
+use crate::classify::{FileTier, classify_path};
+use crate::group::js_import_matches_path;
 use crate::ir::{
-    ApiProp, ApiSurface, ConditionInfo, ConditionKind, ErrorSpan, FileSemantics, IgnoreDirective,
-    Import, PrimitiveKind, RiskPrimitive, Span, Symbol, SymbolKind, Visibility,
+    ApiProp, ApiReturnObject, ApiSurface, ConditionInfo, ConditionKind, ErrorSpan, FileSemantics,
+    IgnoreDirective, Import, PrimitiveKind, RiskPrimitive, Span, Symbol, SymbolKind, Visibility,
 };
 use crate::lang::cond::{
     InversionKind, ReplacementDelta, ThresholdDelta, are_logically_equivalent,
@@ -108,6 +110,8 @@ pub struct SymbolDelta {
     #[serde(skip)]
     pub new_call_targets: HashMap<String, usize>,
     pub overlaps_error: bool,
+    #[serde(skip)]
+    pub export_dropped: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -154,6 +158,7 @@ struct CrossCandidate {
     tokens: Vec<String>,
     path: String,
     line: usize,
+    span: Span,
 }
 
 /// Localized syntax-error guard: true if `span` overlaps or lies within `pad_lines`
@@ -228,6 +233,181 @@ pub fn token_containment(needle: &[String], haystack: &[String]) -> f64 {
     inter as f64 / needle.len() as f64
 }
 
+fn is_js_ts_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+fn is_ts_type_kind(kind: SymbolKind) -> bool {
+    matches!(kind, SymbolKind::Interface | SymbolKind::TypeAlias)
+}
+
+fn is_relative_js_specifier(src: &str) -> bool {
+    matches!(src, "." | "..") || src.starts_with("./") || src.starts_with("../")
+}
+
+fn is_default_sym_span(sem: &FileSemantics, span: Span) -> bool {
+    sem.default_export_spans
+        .iter()
+        .any(|&(s, e)| s == span.start_byte && e == span.end_byte)
+}
+
+fn file_exports_symbol(
+    file_idx: usize,
+    sym_name: &str,
+    rem_is_type: bool,
+    items: &[(String, Option<&FileSemantics>, Option<&FileSemantics>)],
+    visited: &mut HashSet<(usize, String)>,
+) -> bool {
+    if !visited.insert((file_idx, sym_name.to_string())) {
+        return false;
+    }
+    let Some(sem) = items[file_idx].2 else {
+        return false;
+    };
+    let has_pub_sym = sym_name != "default"
+        && sem.symbols.iter().any(|s| {
+            s.visibility == Visibility::Public
+                && s.kind != SymbolKind::Method
+                && s.name == sym_name
+                && !is_default_sym_span(sem, s.span)
+                && (rem_is_type || !is_ts_type_kind(s.kind))
+        });
+    if has_pub_sym {
+        return true;
+    }
+    let has_local_export = sem.exports.iter().any(|e| {
+        e.name == sym_name
+            && !sem
+                .reexports
+                .iter()
+                .any(|r| r.line == e.line && r.exported_name == e.name)
+    });
+    if has_local_export {
+        return true;
+    }
+    let from_path = &items[file_idx].0;
+    sem.reexports.iter().any(|r| {
+        if r.is_namespace || (r.is_type && !rem_is_type) {
+            return false;
+        }
+        if !r.is_star && r.exported_name == sym_name {
+            if !is_relative_js_specifier(&r.source) {
+                return true;
+            }
+            let target_name = r.orig_name.as_deref().unwrap_or(sym_name);
+            return items.iter().enumerate().any(|(ti, (tpath, _, _))| {
+                ti != file_idx
+                    && js_import_matches_path(from_path, &r.source, tpath)
+                    && file_exports_symbol(ti, target_name, rem_is_type, items, visited)
+            });
+        }
+        r.is_star
+            && sym_name != "default"
+            && is_relative_js_specifier(&r.source)
+            && items.iter().enumerate().any(|(ti, (tpath, _, _))| {
+                ti != file_idx
+                    && js_import_matches_path(from_path, &r.source, tpath)
+                    && file_exports_symbol(ti, sym_name, rem_is_type, items, visited)
+            })
+    })
+}
+
+fn is_moved_export_preserved(
+    rem: &CrossCandidate,
+    add: &CrossCandidate,
+    items: &[(String, Option<&FileSemantics>, Option<&FileSemantics>)],
+) -> bool {
+    let rem_is_type = is_ts_type_kind(rem.kind);
+    let rem_is_default = rem.name == "default"
+        || items[rem.file_idx]
+            .1
+            .is_some_and(|s| is_default_sym_span(s, rem.span));
+    let rem_export_name = if rem_is_default {
+        "default"
+    } else {
+        rem.name.as_str()
+    };
+    let add_is_default = add.name == "default"
+        || items[add.file_idx]
+            .2
+            .is_some_and(|s| is_default_sym_span(s, add.span));
+    let add_export_name = if add_is_default {
+        "default"
+    } else {
+        add.name.as_str()
+    };
+    // 1 & 2. Local non-reexport definition/export or verified named/star re-export.
+    if file_exports_symbol(
+        rem.file_idx,
+        rem_export_name,
+        rem_is_type,
+        items,
+        &mut HashSet::new(),
+    ) {
+        return true;
+    }
+    // 3. Non-test local consumers in the diff updated from old path to exported destination with none left stale.
+    if !file_exports_symbol(
+        add.file_idx,
+        add_export_name,
+        rem_is_type,
+        items,
+        &mut HashSet::new(),
+    ) {
+        return false;
+    }
+    let mut updated_any = false;
+    let mut stale_any = false;
+    for (path, old_sem, new_sem) in items {
+        if classify_path(path) == FileTier::Test {
+            continue;
+        }
+        let old_has_rem = old_sem.is_some_and(|s| {
+            s.import_refs.iter().any(|imp| {
+                (!imp.is_type || rem_is_type)
+                    && imp.exported_name == rem_export_name
+                    && js_import_matches_path(path, &imp.source, &rem.path)
+            })
+        });
+        let new_has_rem = new_sem.is_some_and(|s| {
+            s.import_refs.iter().any(|imp| {
+                (!imp.is_type || rem_is_type)
+                    && imp.exported_name == rem_export_name
+                    && js_import_matches_path(path, &imp.source, &rem.path)
+            })
+        });
+        let new_reexports_rem = path != &rem.path
+            && new_sem.is_some_and(|s| {
+                s.reexports.iter().any(|r| {
+                    (!r.is_type || rem_is_type)
+                        && js_import_matches_path(path, &r.source, &rem.path)
+                        && (r.is_namespace
+                            || (!r.is_star
+                                && r.orig_name.as_deref().unwrap_or(&r.exported_name)
+                                    == rem_export_name)
+                            || (r.is_star && !rem_is_default))
+                })
+            });
+        let new_has_add = new_sem.is_some_and(|s| {
+            s.import_refs.iter().any(|imp| {
+                (!imp.is_type || rem_is_type)
+                    && imp.exported_name == add_export_name
+                    && js_import_matches_path(path, &imp.source, &add.path)
+            })
+        });
+        if new_has_rem || new_reexports_rem {
+            stale_any = true;
+        }
+        if old_has_rem && new_has_add {
+            updated_any = true;
+        }
+    }
+    updated_any && !stale_any
+}
+
 fn ident_tokens(tokens: &[String]) -> Vec<String> {
     tokens
         .iter()
@@ -269,6 +449,7 @@ pub fn compute_diff_deltas(
                 tokens: sym.normalized_tokens.clone(),
                 path: path.clone(),
                 line: sym.span.start_line,
+                span: sym.span,
             });
         }
         for (sym_idx, orig_sym_idx, sym) in removed_syms {
@@ -283,6 +464,7 @@ pub fn compute_diff_deltas(
                 tokens: sym.normalized_tokens.clone(),
                 path: path.clone(),
                 line: sym.span.start_line,
+                span: sym.span,
             });
         }
         deltas.push(delta);
@@ -397,6 +579,15 @@ pub fn compute_diff_deltas(
                     call_targets_from_tokens(&ns.normalized_tokens, &ns.name);
             }
         }
+        let rem_vis = deltas[rem.file_idx].symbols[rem.sym_idx].visibility;
+        if is_js_ts_path(&rem.path)
+            && rem_vis == Visibility::Public
+            && rem.kind != SymbolKind::Method
+            && items[rem.file_idx].2.is_some()
+            && !is_moved_export_preserved(rem, add, items)
+        {
+            deltas[rem.file_idx].symbols[rem.sym_idx].export_dropped = true;
+        }
     }
 
     for (file_idx, triggered) in moved_triggered_call_targets.into_iter().enumerate() {
@@ -472,8 +663,9 @@ pub fn compute_diff_deltas(
                     | DeltaKind::BodyChanged
             )
         });
+        let has_export_dropped = delta.symbols.iter().any(|s| s.export_dropped);
         delta.has_behavioral_change =
-            has_behavioral_sym || has_unmoved_prim || has_moved_regression;
+            has_behavioral_sym || has_unmoved_prim || has_moved_regression || has_export_dropped;
 
         if delta.had_semantics {
             let all_moved = !delta.symbols.is_empty()
@@ -483,6 +675,7 @@ pub fn compute_diff_deltas(
                     .all(|s| matches!(s.change, DeltaKind::Moved { .. }))
                 && !has_unmoved_prim
                 && !has_moved_regression
+                && !has_export_dropped
                 && unmatched_removed_prims == 0;
             delta.is_pure_move = all_moved;
 
@@ -746,6 +939,7 @@ fn stage_a_file<'a>(
             old_call_targets: HashMap::new(),
             new_call_targets: HashMap::new(),
             overlaps_error,
+            export_dropped: false,
         });
         sym_sources.push((Some(oi), Some(ni)));
     }
@@ -790,6 +984,7 @@ fn stage_a_file<'a>(
             old_call_targets: HashMap::new(),
             new_call_targets: HashMap::new(),
             overlaps_error,
+            export_dropped: false,
         });
         sym_sources.push((Some(oi), None));
         removed_refs.push((idx, oi, os));
@@ -834,6 +1029,7 @@ fn stage_a_file<'a>(
             old_call_targets: HashMap::new(),
             new_call_targets: HashMap::new(),
             overlaps_error,
+            export_dropped: false,
         });
         sym_sources.push((None, Some(ni)));
         added_refs.push((idx, ni, ns));
@@ -1891,6 +2087,8 @@ fn diff_object_props(old_props: &[ApiProp], new_props: &[ApiProp]) -> ObjectProp
 fn classify_return_change(
     old_ret: &Option<String>,
     new_ret: &Option<String>,
+    old_ro: Option<&ApiReturnObject>,
+    new_ro: Option<&ApiReturnObject>,
     old_async: bool,
     new_async: bool,
 ) -> ApiChangeKind {
@@ -1899,8 +2097,13 @@ fn classify_return_change(
     let both_promise = matches!(
         (&old_canon, &new_canon),
         (Some(co), Some(cn))
-            if strip_generic_wrapper(co, "Promise").is_some()
-                && strip_generic_wrapper(cn, "Promise").is_some()
+            if strip_generic_wrapper(co.trim_start_matches("globalThis."), "Promise").is_some()
+                && strip_generic_wrapper(cn.trim_start_matches("globalThis."), "Promise").is_some()
+    ) || matches!(
+        (old_ro, new_ro),
+        (Some(oro), Some(nro))
+            if oro.wrappers.first().map(String::as_str) == Some("Promise")
+                && nro.wrappers.first().map(String::as_str) == Some("Promise")
     );
     if old_async != new_async && !both_promise {
         let detail = if new_async {
@@ -1912,6 +2115,38 @@ fn classify_return_change(
             breaking: true,
             detail,
         };
+    }
+    if let (Some(oro), Some(nro)) = (old_ro, new_ro)
+        && oro.wrappers == nro.wrappers
+        && oro.rest_hash == nro.rest_hash
+    {
+        let d = diff_object_props(&oro.props, &nro.props);
+        let detail = match (&old_canon, &new_canon) {
+            (Some(co), Some(cn)) => format!("{co} -> {cn}"),
+            _ => "object return type changed".to_string(),
+        };
+        if !d.removed_required.is_empty() {
+            return ApiChangeKind::RequiredPropRemoved(d.removed_required);
+        }
+        if !d.type_or_readonly_changed.is_empty()
+            || !d.loosened_to_optional.is_empty()
+            || !d.removed_optional.is_empty()
+        {
+            return ApiChangeKind::ReturnTypeChanged {
+                breaking: true,
+                detail,
+            };
+        }
+        if !d.added_required.is_empty() || !d.tightened_to_required.is_empty() {
+            return ApiChangeKind::RequiredPropAdded(merge_sorted_names(
+                d.added_required,
+                d.tightened_to_required,
+            ));
+        }
+        if !d.added_optional.is_empty() {
+            return ApiChangeKind::OptionalPropAdded(d.added_optional);
+        }
+        return ApiChangeKind::Unchanged;
     }
     match (old_canon, new_canon) {
         (None, None) => ApiChangeKind::Unchanged,
@@ -1981,17 +2216,26 @@ pub fn classify_api_surface_change(old: &ApiSurface, new: &ApiSurface) -> ApiCha
             ApiSurface::Callable {
                 params: old_params,
                 return_type: old_ret,
+                return_object: old_ro,
                 type_params: old_tp,
                 is_async: old_async,
             },
             ApiSurface::Callable {
                 params: new_params,
                 return_type: new_ret,
+                return_object: new_ro,
                 type_params: new_tp,
                 is_async: new_async,
             },
         ) => {
-            let mut combined = classify_return_change(old_ret, new_ret, *old_async, *new_async);
+            let mut combined = classify_return_change(
+                old_ret,
+                new_ret,
+                old_ro.as_ref(),
+                new_ro.as_ref(),
+                *old_async,
+                *new_async,
+            );
             if old_tp != new_tp {
                 combined = combine_api_changes(combined, ApiChangeKind::Other);
             }

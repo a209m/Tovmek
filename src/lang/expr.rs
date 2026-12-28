@@ -1109,6 +1109,212 @@ fn extract_method_call_on<'a, 'b>(
     Some((obj, method, call_positional_args(args)))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SortDir {
+    Asc,
+    Desc,
+}
+
+fn unwrap_ts_sort_expr<'a>(mut node: Node<'a>) -> Node<'a> {
+    loop {
+        match node.kind() {
+            "parenthesized_expression"
+            | "as_expression"
+            | "satisfies_expression"
+            | "non_null_expression" => {
+                let Some(inner) = node
+                    .child_by_field_name("expression")
+                    .or_else(|| first_non_comment_named_child(node))
+                else {
+                    break;
+                };
+                node = inner;
+            }
+            "type_assertion" => {
+                let Some(inner) = node.child_by_field_name("expression").or_else(|| {
+                    let mut c = node.walk();
+                    node.named_children(&mut c)
+                        .filter(|ch| !is_comment_kind(ch.kind()))
+                        .last()
+                }) else {
+                    break;
+                };
+                node = inner;
+            }
+            _ => break,
+        }
+    }
+    node
+}
+
+fn extract_param_prop_key<'a, 'b>(
+    node: Node<'a>,
+    p0: &str,
+    p1: &str,
+    bytes: &'b [u8],
+) -> Option<(u8, Vec<&'b str>)> {
+    let mut cur = unwrap_ts_sort_expr(node);
+    let mut props = Vec::new();
+    while let Some((obj, prop)) = member_parts(cur, bytes) {
+        props.push(prop);
+        cur = unwrap_ts_sort_expr(obj);
+    }
+    if cur.kind() != "identifier" {
+        return None;
+    }
+    let name = node_text(cur, bytes).trim();
+    let idx = if name == p0 {
+        0u8
+    } else if name == p1 {
+        1u8
+    } else {
+        return None;
+    };
+    props.reverse();
+    Some((idx, props))
+}
+
+fn extract_sort_comparator_dir<'b>(
+    cb: Node<'_>,
+    bytes: &'b [u8],
+) -> Option<(SortDir, Vec<&'b str>)> {
+    let fn_node = unwrap_ts_sort_expr(cb);
+    if !matches!(fn_node.kind(), "arrow_function" | "function_expression") {
+        return None;
+    }
+    let params_node = fn_node.child_by_field_name("parameters")?;
+    let mut pc = params_node.walk();
+    let params: Vec<Node<'_>> = params_node
+        .named_children(&mut pc)
+        .filter(|c| !is_comment_kind(c.kind()))
+        .collect();
+    if params.len() != 2 {
+        return None;
+    }
+    let mut pnames = Vec::with_capacity(2);
+    for p in params {
+        let pat = p.child_by_field_name("pattern").unwrap_or(p);
+        if pat.kind() != "identifier" {
+            return None;
+        }
+        pnames.push(node_text(pat, bytes).trim());
+    }
+    if pnames[0].is_empty() || pnames[0] == pnames[1] {
+        return None;
+    }
+    let body = fn_node.child_by_field_name("body")?;
+    let raw_expr = if body.kind() == "statement_block" {
+        let mut bc = body.walk();
+        let stmts: Vec<Node<'_>> = body
+            .named_children(&mut bc)
+            .filter(|c| !is_comment_kind(c.kind()))
+            .collect();
+        if stmts.len() != 1 || stmts[0].kind() != "return_statement" {
+            return None;
+        }
+        first_non_comment_named_child(stmts[0])?
+    } else {
+        body
+    };
+    let mut expr = unwrap_ts_sort_expr(raw_expr);
+    let mut negated = false;
+    while expr.kind() == "unary_expression" {
+        let op = expr
+            .child_by_field_name("operator")
+            .map(|o| node_text(o, bytes).trim())
+            .unwrap_or("");
+        if op != "-" {
+            return None;
+        }
+        let arg = expr.child_by_field_name("argument")?;
+        negated = !negated;
+        expr = unwrap_ts_sort_expr(arg);
+    }
+    let (lhs, "-", rhs) = binary_parts(expr, bytes)? else {
+        return None;
+    };
+    let (li, lprops) = extract_param_prop_key(lhs, pnames[0], pnames[1], bytes)?;
+    let (ri, rprops) = extract_param_prop_key(rhs, pnames[0], pnames[1], bytes)?;
+    if lprops != rprops {
+        return None;
+    }
+    let dir = match (li, ri) {
+        (0, 1) => SortDir::Asc,
+        (1, 0) => SortDir::Desc,
+        _ => return None,
+    };
+    let effective = if negated {
+        match dir {
+            SortDir::Asc => SortDir::Desc,
+            SortDir::Desc => SortDir::Asc,
+        }
+    } else {
+        dir
+    };
+    Some((effective, lprops))
+}
+
+fn unwrap_sort_copy_collection(obj: Node<'_>, bytes: &[u8]) -> String {
+    let n = unwrap_ts_sort_expr(obj);
+    if n.kind() == "array" {
+        let mut cursor = n.walk();
+        let elems: Vec<Node<'_>> = n
+            .named_children(&mut cursor)
+            .filter(|c| !is_comment_kind(c.kind()))
+            .collect();
+        if elems.len() == 1
+            && elems[0].kind() == "spread_element"
+            && let Some(inner) = first_non_comment_named_child(elems[0])
+        {
+            return normalize_collection_text(inner, bytes);
+        }
+    }
+    if let Some((slice_obj, "slice", slice_args)) = extract_method_call_on(n, bytes)
+        && slice_args.is_empty()
+    {
+        return normalize_collection_text(slice_obj, bytes);
+    }
+    normalize_collection_text(n, bytes)
+}
+
+fn extract_sort_call<'a, 'b>(
+    node: Node<'a>,
+    bytes: &'b [u8],
+) -> Option<(Node<'a>, String, Vec<&'b str>, SortDir)> {
+    let call_node = unwrap_ts_sort_expr(node);
+    let (func, args) = extract_call_info(call_node)?;
+    let f = unwrap_generic_func(func);
+    let (obj, method) = member_parts(f, bytes)?;
+    if !matches!(method, "sort" | "toSorted") {
+        return None;
+    }
+    let pos = call_positional_args(args);
+    if pos.len() != 1 {
+        return None;
+    }
+    let (dir, key) = extract_sort_comparator_dir(pos[0], bytes)?;
+    let base_col = unwrap_sort_copy_collection(obj, bytes);
+    if base_col.is_empty() {
+        return None;
+    }
+    Some((call_node, base_col, key, dir))
+}
+
+fn sort_selection_kind(dir: SortDir, is_last: bool) -> SelectionKind {
+    match (dir, is_last) {
+        (SortDir::Asc, false) | (SortDir::Desc, true) => SelectionKind::Min,
+        (SortDir::Desc, false) | (SortDir::Asc, true) => SelectionKind::Max,
+    }
+}
+
+fn format_sort_collection(base_col: String, key: &[&str]) -> String {
+    if key.is_empty() {
+        base_col
+    } else {
+        format!("{base_col}.{}", key.join("."))
+    }
+}
+
 fn extract_sum_or_reduce_collection<'a>(node: Node<'a>, bytes: &[u8]) -> Option<String> {
     let n = unwrap_rust_expr(node);
     if let Some((func, args)) = extract_call_info(n) {
@@ -1217,6 +1423,22 @@ pub fn scan_selection_node(
                     || matches!(idx_un.kind(), "slice" | "slice_expression")
                 {
                     return;
+                }
+                // Compound: C.sort/toSorted(cmp)[0 | C.length - 1] -> Min/Max
+                if let Some((call_node, base_col, key, dir)) = extract_sort_call(obj, bytes) {
+                    let is_last = if is_index_zero(idx, bytes) {
+                        Some(false)
+                    } else if is_index_last(idx, &base_col, bytes) {
+                        Some(true)
+                    } else {
+                        None
+                    };
+                    if let Some(is_last) = is_last {
+                        mark_consumed(call_node, consumed);
+                        let col = format_sort_collection(base_col, &key);
+                        emit_selection(node, bytes, col, sort_selection_kind(dir, is_last), out);
+                        return;
+                    }
                 }
                 // Compound: C.filter(...)[0] -> Find
                 if is_index_zero(idx, bytes)
@@ -1380,6 +1602,26 @@ pub fn scan_selection_node(
             return;
         }
         _ => {}
+    }
+
+    // Compound: C.sort/toSorted(cmp).at(0 | -1) -> Min/Max
+    if method == "at"
+        && pos_args.len() == 1
+        && let Some((call_node, base_col, key, dir)) = extract_sort_call(obj, bytes)
+    {
+        let is_last = if is_index_zero(pos_args[0], bytes) {
+            Some(false)
+        } else if is_index_last(pos_args[0], &base_col, bytes) {
+            Some(true)
+        } else {
+            None
+        };
+        if let Some(is_last) = is_last {
+            mark_consumed(call_node, consumed);
+            let col = format_sort_collection(base_col, &key);
+            emit_selection(node, bytes, col, sort_selection_kind(dir, is_last), out);
+            return;
+        }
     }
 
     // Compound: C.filter(...).at(0) -> Find

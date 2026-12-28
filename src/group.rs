@@ -915,6 +915,55 @@ fn strip_ext(path: &str) -> &str {
     }
 }
 
+fn strip_js_ext(path: &str) -> &str {
+    for ext in [".tsx", ".ts", ".mts", ".cts", ".jsx", ".js", ".mjs", ".cjs"] {
+        if let Some(stem) = path.strip_suffix(ext) {
+            return stem;
+        }
+    }
+    path
+}
+
+pub(crate) fn js_import_matches_path(from_path: &str, import_src: &str, target_path: &str) -> bool {
+    if !matches!(import_src, "." | "..")
+        && !import_src.starts_with("./")
+        && !import_src.starts_with("../")
+    {
+        return false;
+    }
+    let from_norm = from_path.replace('\\', "/");
+    let target_norm = target_path.replace('\\', "/");
+    let from_dir = parent_dir(&from_norm);
+    let mut parts: Vec<&str> = if from_dir.is_empty() {
+        Vec::new()
+    } else {
+        from_dir.split('/').collect()
+    };
+    for seg in import_src.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return false;
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    let resolved = parts.join("/");
+    let resolved_no_ext = strip_js_ext(&resolved);
+    let has_explicit_js_ext = resolved_no_ext != resolved;
+    let target_no_ext = strip_js_ext(&target_norm);
+    let target_index_stem = if target_no_ext == "index" {
+        Some("")
+    } else {
+        target_no_ext.strip_suffix("/index")
+    };
+    resolved_no_ext == target_no_ext
+        || (!has_explicit_js_ext && target_index_stem.is_some_and(|stem| resolved_no_ext == stem))
+        || resolved == target_norm
+}
+
 fn resolve_relative(from_dir: &str, rel: &str) -> String {
     let mut parts: Vec<&str> = if from_dir.is_empty() {
         Vec::new()
@@ -932,4 +981,52 @@ fn resolve_relative(from_dir: &str, rel: &str) -> String {
     }
     let joined = parts.join("/");
     strip_ext(&joined).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::js_import_matches_path;
+
+    #[test]
+    fn js_import_matches_dot_parent_index_and_underflow() {
+        assert!(js_import_matches_path(
+            "src/consumer.ts",
+            ".",
+            "src/index.ts"
+        ));
+        assert!(js_import_matches_path(
+            "src/consumer.ts",
+            ".",
+            "src/index.tsx"
+        ));
+        assert!(!js_import_matches_path(
+            "src/consumer.ts",
+            ".",
+            "src/other.ts"
+        ));
+        assert!(js_import_matches_path(
+            "src/sub/consumer.ts",
+            "..",
+            "src/index.ts"
+        ));
+        assert!(js_import_matches_path("consumer.ts", ".", "index.ts"));
+        assert!(js_import_matches_path("consumer.ts", "./", "index.ts"));
+        assert!(js_import_matches_path("src/consumer.ts", "..", "index.ts"));
+        assert!(js_import_matches_path("src/consumer.ts", "../", "index.ts"));
+        assert!(!js_import_matches_path(
+            "src/consumer.ts",
+            "../../index",
+            "index.ts"
+        ));
+        assert!(js_import_matches_path(
+            "src/index.ts",
+            "./impl.ts",
+            "src/impl.ts"
+        ));
+        assert!(!js_import_matches_path(
+            "src/index.ts",
+            "./impl.ts",
+            "src/impl/index.ts"
+        ));
+    }
 }

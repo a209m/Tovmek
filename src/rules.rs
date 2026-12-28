@@ -1001,6 +1001,31 @@ pub fn evaluate_file_rules_with_config(
                             ),
                         );
                     }
+                    DeltaKind::Moved {
+                        other_path: Some(dst),
+                        ..
+                    } if sym.new_line.is_none() && sym.export_dropped => {
+                        push_if_allowed(
+                            &mut findings,
+                            make_finding(
+                                "public-api-changed",
+                                Severity::High,
+                                FindingKind::Alert,
+                                input.path,
+                                sym.old_line,
+                                sym.old_span.map(|s| s.end_line),
+                                Some(sym.qualified_name.clone()),
+                                format!(
+                                    "Public symbol `{}` moved to `{dst}` without re-export",
+                                    sym.qualified_name
+                                ),
+                                Some(format!(
+                                    "moved {} -> {dst} (export removed)",
+                                    sym.qualified_name
+                                )),
+                            ),
+                        );
+                    }
                     _ => {}
                 }
             }

@@ -243,6 +243,13 @@ pub struct ApiParam {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ApiReturnObject {
+    pub wrappers: Vec<String>,
+    pub props: Vec<ApiProp>,
+    pub rest_hash: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum ApiSurface {
     ObjectType {
         props: Vec<ApiProp>,
@@ -251,6 +258,7 @@ pub enum ApiSurface {
     Callable {
         params: Vec<ApiParam>,
         return_type: Option<String>,
+        return_object: Option<ApiReturnObject>,
         type_params: Option<String>,
         is_async: bool,
     },
@@ -294,6 +302,24 @@ pub struct Import {
 pub struct Export {
     pub name: String,
     pub line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reexport {
+    pub exported_name: String,
+    pub orig_name: Option<String>,
+    pub source: String,
+    pub is_star: bool,
+    pub is_namespace: bool,
+    pub is_type: bool,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportRef {
+    pub source: String,
+    pub exported_name: String,
+    pub is_type: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -365,6 +391,12 @@ pub struct FileSemantics {
     pub file_auth_guard_count: u16,
     #[serde(skip)]
     pub test_spans: Vec<(usize, usize)>,
+    #[serde(skip)]
+    pub reexports: Vec<Reexport>,
+    #[serde(skip)]
+    pub import_refs: Vec<ImportRef>,
+    #[serde(skip)]
+    pub default_export_spans: Vec<(usize, usize)>,
 }
 
 /// Deterministic FNV-1a 64-bit hash (stable across runs and platforms).

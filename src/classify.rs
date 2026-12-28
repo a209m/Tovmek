@@ -176,7 +176,7 @@ pub fn is_minified(bytes: &[u8]) -> bool {
         .any(|line| line.len() > MAX_LINE_LEN)
 }
 
-fn classify_path(path: &str) -> FileTier {
+pub(crate) fn classify_path(path: &str) -> FileTier {
     let orig_name = path.rsplit(['/', '\\']).next().unwrap_or(path);
     let norm = path.replace('\\', "/").to_ascii_lowercase();
     let name = norm.rsplit('/').next().unwrap_or(&norm);

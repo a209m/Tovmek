@@ -798,3 +798,155 @@ fn nested_function_isolation_across_languages() {
     );
     assert!(of_rule(&go, "data-selection-changed").is_empty(), "{go:?}");
 }
+
+#[test]
+fn sort_comparator_with_first_last_selection_positives_and_guardrails() {
+    let positives = [
+        (
+            "sort-bracket-0",
+            "export function top(values: number[]) {\n  return values.sort((a, b) => b - a)[0];\n}\n",
+            "export function top(values: number[]) {\n  return values.sort((a, b) => a - b)[0];\n}\n",
+        ),
+        (
+            "to-sorted-bracket-0",
+            "export function top(values: number[]) {\n  return values.toSorted((a, b) => b - a)[0];\n}\n",
+            "export function top(values: number[]) {\n  return values.toSorted((a, b) => a - b)[0];\n}\n",
+        ),
+        (
+            "sort-at-0",
+            "export function top(values: number[]) {\n  return values.sort((a, b) => b - a).at(0);\n}\n",
+            "export function top(values: number[]) {\n  return values.sort((a, b) => a - b).at(0);\n}\n",
+        ),
+        (
+            "sort-at-neg-1",
+            "export function top(values: number[]) {\n  return values.sort((a, b) => a - b).at(-1);\n}\n",
+            "export function top(values: number[]) {\n  return values.sort((a, b) => b - a).at(-1);\n}\n",
+        ),
+        (
+            "sort-len-minus-1",
+            "export function top(values: number[]) {\n  return values.sort((a, b) => a - b)[values.length - 1];\n}\n",
+            "export function top(values: number[]) {\n  return values.sort((a, b) => b - a)[values.length - 1];\n}\n",
+        ),
+        (
+            "spread-copy-sort",
+            "export function top(values: number[]) {\n  return [...values].sort((a, b) => b - a)[0];\n}\n",
+            "export function top(values: number[]) {\n  return [...values].sort((a, b) => a - b)[0];\n}\n",
+        ),
+        (
+            "slice-copy-sort",
+            "export function top(values: number[]) {\n  return values.slice().sort((a, b) => b - a)[0];\n}\n",
+            "export function top(values: number[]) {\n  return values.slice().sort((a, b) => a - b)[0];\n}\n",
+        ),
+        (
+            "block-arrow-return",
+            "export function top(values: number[]) {\n  return values.sort((a, b) => { return b - a; })[0];\n}\n",
+            "export function top(values: number[]) {\n  return values.sort((a, b) => { return a - b; })[0];\n}\n",
+        ),
+        (
+            "function-expr-return",
+            "export function top(values: number[]) {\n  return values.sort(function(a, b) { return b - a; })[0];\n}\n",
+            "export function top(values: number[]) {\n  return values.sort(function(a, b) { return a - b; })[0];\n}\n",
+        ),
+        (
+            "member-score-sort",
+            "export function top(users: User[]) {\n  return users.sort((a, b) => b.score - a.score)[0];\n}\n",
+            "export function top(users: User[]) {\n  return users.sort((a, b) => a.score - b.score)[0];\n}\n",
+        ),
+        (
+            "unary-negation",
+            "export function top(values: number[]) {\n  return values.sort((a, b) => -(a - b))[0];\n}\n",
+            "export function top(values: number[]) {\n  return values.sort((a, b) => a - b)[0];\n}\n",
+        ),
+        (
+            "optional-chain-at-0",
+            "export function top(values?: number[]) {\n  return values?.sort((a, b) => b - a)?.at(0);\n}\n",
+            "export function top(values?: number[]) {\n  return values?.sort((a, b) => a - b)?.at(0);\n}\n",
+        ),
+        (
+            "same-dir-flip-endpoint",
+            "export function top(values: number[]) {\n  return values.sort((a, b) => a - b)[0];\n}\n",
+            "export function top(values: number[]) {\n  return values.sort((a, b) => a - b).at(-1);\n}\n",
+        ),
+    ];
+
+    for (label, old_src, new_src) in positives {
+        let findings = eval_single("src/sort.ts", Lang::TypeScript, old_src, new_src);
+        let hits = of_rule(&findings, "data-selection-changed");
+        assert_eq!(hits.len(), 1, "{label}: {findings:?}");
+        assert_eq!(hits[0].severity, Severity::Medium, "{label}: {hits:?}");
+    }
+
+    let negatives = [
+        (
+            "param-rename",
+            "export function top(values: number[]) {\n  return values.sort((a, b) => b - a)[0];\n}\n",
+            "export function top(values: number[]) {\n  return values.sort((x, y) => y - x)[0];\n}\n",
+        ),
+        (
+            "member-param-rename",
+            "export function top(users: User[]) {\n  return users.sort((a, b) => b.score - a.score)[0];\n}\n",
+            "export function top(users: User[]) {\n  return users.sort((x, y) => y.score - x.score)[0];\n}\n",
+        ),
+        (
+            "double-flip-equiv",
+            "export function top(values: number[]) {\n  return values.sort((a, b) => b - a)[0];\n}\n",
+            "export function top(values: number[]) {\n  return values.sort((a, b) => a - b).at(-1);\n}\n",
+        ),
+        (
+            "sort-equiv-math-max",
+            "export function top(values: number[]) {\n  return values.sort((a, b) => b - a)[0];\n}\n",
+            "export function top(values: number[]) {\n  return Math.max(...values);\n}\n",
+        ),
+        (
+            "different-prop-key-no-cross-pair",
+            "export function top(users: User[]) {\n  return users.sort((a, b) => b.score - a.score)[0];\n}\n",
+            "export function top(users: User[]) {\n  return users.sort((a, b) => a.age - b.age)[0];\n}\n",
+        ),
+        (
+            "standalone-sort",
+            "export function order(values: number[]) {\n  return values.sort((a, b) => b - a);\n}\n",
+            "export function order(values: number[]) {\n  return values.sort((a, b) => a - b);\n}\n",
+        ),
+        (
+            "zero-arg-sort",
+            "export function first(values: string[]) {\n  return values.sort()[0];\n}\n",
+            "export function first(values: string[]) {\n  return values.toSorted()[0];\n}\n",
+        ),
+        (
+            "non-first-last-index-1",
+            "export function second(values: number[]) {\n  return values.sort((a, b) => b - a)[1];\n}\n",
+            "export function second(values: number[]) {\n  return values.sort((a, b) => a - b)[1];\n}\n",
+        ),
+        (
+            "non-first-last-at-neg-2",
+            "export function penult(values: number[]) {\n  return values.sort((a, b) => b - a).at(-2);\n}\n",
+            "export function penult(values: number[]) {\n  return values.sort((a, b) => a - b).at(-2);\n}\n",
+        ),
+    ];
+
+    for (label, old_src, new_src) in negatives {
+        let findings = eval_single("src/sort.ts", Lang::TypeScript, old_src, new_src);
+        let hits = of_rule(&findings, "data-selection-changed");
+        assert!(hits.is_empty(), "{label}: expected 0 hits, got {hits:?}");
+        if label == "double-flip-equiv" {
+            assert!(
+                findings.is_empty(),
+                "{label}: expected 0 total findings (no arithmetic-operator-changed), got {findings:?}"
+            );
+        }
+    }
+
+    // Ensure single emission (no duplicate selection entries from inner sort/copy).
+    let sem = extract_src(
+        Lang::TypeScript,
+        "export function top(values: number[]) {\n  return [...values].sort((a, b) => b - a)[0];\n}\n",
+    );
+    assert_eq!(
+        sem.symbols[0].selections.len(),
+        1,
+        "{:?}",
+        sem.symbols[0].selections
+    );
+    assert_eq!(sem.symbols[0].selections[0].kind, SelectionKind::Max);
+    assert_eq!(sem.symbols[0].selections[0].collection, "values");
+}
