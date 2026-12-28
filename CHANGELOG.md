@@ -2,6 +2,24 @@
 
 All notable changes to `tovmek` are documented in this file.
 
+## [0.3.2] - 2026-12-28
+
+TypeScript/JS detection and precision release covering array callback and JSX conditions, Promise `.then()` rejection swallowing, boolean witness values, dropped-export move detection, object return-type calibration, and reversed `.sort`/`.toSorted` selection detection.
+
+### Added
+- **Array predicate callback & JSX conditional rendering (`src/lang/ts.rs`):** extracts condition changes inside `.filter()`, `.find()`, `.some()`, `.every()`, and related callbacks (concise arrows and explicit `return` blocks) as well as JSX conditional rendering expressions while keeping De Morgan rewrites quiet.
+- **Promise `.then()` empty rejection swallowing (`src/lang/ts.rs`):** flags empty second handlers in `.then(onFulfilled, () => {})` as `empty-error-swallow` when receiver evidence indicates a Promise, leaving non-empty handlers (such as `console.warn(error)`) quiet.
+- **Boolean/logical witness values (`src/lang/cond.rs`, `src/rules.rs`):** generates concrete distinguishing witness values in `suggested_check` for logical inversions (e.g., `&&` <-> `||`).
+- **Dropped-export detection on cross-file JS/TS moves (`src/delta.rs`, `src/group.rs`, `src/rules.rs`):** emits `High` `public-api-changed` instead of `pure-move` when moving an exported symbol without a valid re-export or updated local consumers (still quiet when re-exported or all non-test consumers update).
+- **Reversed `.sort` / `.toSorted` selection detection (`src/lang/expr.rs`):** normalizes `.sort`/`.toSorted` comparators chained with first/last selection (`[0]`, `.at(0)`, `.at(-1)`, `[col.length - 1]`) to `SelectionKind::Min`/`Max` (`data-selection-changed`, `Medium`) with parameter-rename and double-flip invariance.
+
+### Changed
+- **Structural object-literal return-type diffing (`src/lang/ts.rs`, `src/delta.rs`):** compares object-literal return types (direct and unwrapped inside `Promise`/`PromiseLike`/`Readonly`) by property name, type, and optionality so pure field reordering stays quiet, adding optional properties emits `Info`, and required-field type changes or removals remain `High`.
+
+### Fixed
+- **Move export resolution edge cases (`src/ir.rs`, `src/lang/ts.rs`, `src/delta.rs`):** isolated default-export spans so named `export default` declarations cannot satisfy named export lookups, keyed recursive re-export cycle checks by `(file_idx, sym_name)`, and tracked `export * as ns` namespace re-exports as stale barrel references.
+- **Debug viewport highlight test (`64306df`):** relaxed debug viewport highlight threshold and added delta/parse regressions.
+
 ## [0.3.1] - 2026-12-27
 
 Release performance optimizations (~35% faster release parse/extract) and macOS Intel CI benchmark budget calibration.
