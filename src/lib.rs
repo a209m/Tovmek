@@ -195,9 +195,11 @@ fn run_analysis(
             let lang = Lang::from_path_with_bytes(&file.path, new_b.or(old_b));
             let skip_diff = matches!(
                 cls.ast_skipped,
-                Some(SkipReason::Binary | SkipReason::NonBlob)
+                Some(SkipReason::Binary | SkipReason::NonBlob | SkipReason::Oversized)
             ) || (cls.ast_skipped == Some(SkipReason::DeletedOrUnmerged)
-                && !new_b.is_some_and(|b| !crate::classify::is_binary(b)));
+                && !new_b.is_some_and(|b| {
+                    b.len() <= crate::classify::MAX_AST_BYTES && !crate::classify::is_binary(b)
+                }));
             let line_diff = if skip_diff {
                 LineDiffSummary::default()
             } else {

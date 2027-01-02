@@ -651,7 +651,7 @@ fn read_worktree_file(repo_root: &Path, rel_path: &str) -> Option<Vec<u8>> {
 
 /// Normalize CRLF to LF for text blobs (leaves binary and oversized blobs untouched).
 fn normalize_text_eol(bytes: &[u8]) -> Vec<u8> {
-    if bytes.len() > MAX_READ_BYTES || crate::classify::is_binary(bytes) {
+    if bytes.len() > crate::classify::MAX_AST_BYTES || crate::classify::is_binary(bytes) {
         return bytes.to_vec();
     }
     let Some(first) = bytes.windows(2).position(|w| w == b"\r\n") else {
@@ -674,7 +674,7 @@ fn normalize_text_eol(bytes: &[u8]) -> Vec<u8> {
 }
 
 fn normalize_text_eol_owned(mut bytes: Vec<u8>) -> Vec<u8> {
-    if bytes.len() > MAX_READ_BYTES || crate::classify::is_binary(&bytes) {
+    if bytes.len() > crate::classify::MAX_AST_BYTES || crate::classify::is_binary(&bytes) {
         return bytes;
     }
     let Some(first) = bytes.windows(2).position(|w| w == b"\r\n") else {

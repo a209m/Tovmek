@@ -130,13 +130,65 @@ struct Rusage {
     _ru_nivcsw: core::ffi::c_long,
 }
 
-#[cfg(unix)]
-unsafe extern "C" {
-    fn getrusage(who: core::ffi::c_int, usage: *mut Rusage) -> core::ffi::c_int;
+#[cfg(windows)]
+fn query_windows_peak_mb(raw_handle: *mut core::ffi::c_void) -> f64 {
+    let mut pmc = ProcessMemoryCounters {
+        cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
+        page_fault_count: 0,
+        peak_working_set_size: 0,
+        working_set_size: 0,
+        quota_peak_paged_pool_usage: 0,
+        quota_paged_pool_usage: 0,
+        quota_peak_non_paged_pool_usage: 0,
+        quota_non_paged_pool_usage: 0,
+        pagefile_usage: 0,
+        peak_pagefile_usage: 0,
+    };
+    let ok = unsafe { K32GetProcessMemoryInfo(raw_handle, &mut pmc, pmc.cb) };
+    if ok != 0 {
+        pmc.peak_working_set_size as f64 / (1024.0 * 1024.0)
+    } else {
+        0.0
+    }
 }
 
 #[cfg(unix)]
-const RUSAGE_CHILDREN: core::ffi::c_int = -1;
+unsafe extern "C" {
+    fn wait4(
+        pid: core::ffi::c_int,
+        status: *mut core::ffi::c_int,
+        options: core::ffi::c_int,
+        rusage: *mut Rusage,
+    ) -> core::ffi::c_int;
+}
+
+#[cfg(unix)]
+fn wait_child_rusage(child: &std::process::Child) -> (std::process::ExitStatus, f64) {
+    use std::os::unix::process::ExitStatusExt;
+    let pid = core::ffi::c_int::try_from(child.id()).expect("child pid fits in pid_t");
+    let mut raw_status: core::ffi::c_int = 0;
+    let mut usage: Rusage = unsafe { std::mem::zeroed() };
+    loop {
+        let rc = unsafe { wait4(pid, &mut raw_status, 0, &mut usage) };
+        if rc == pid {
+            break;
+        }
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            panic!("wait4({pid}) failed: {err}");
+        }
+        panic!("wait4({pid}) returned unexpected pid {rc}");
+    }
+    let peak_mb = if cfg!(target_os = "macos") {
+        usage.ru_maxrss as f64 / (1024.0 * 1024.0)
+    } else {
+        usage.ru_maxrss as f64 / 1024.0
+    };
+    (std::process::ExitStatus::from_raw(raw_status), peak_mb)
+}
 
 fn run_timed(exe: &Path, cwd: &Path, args: &[&str]) -> (f64, String, f64) {
     use std::io::Read;
@@ -158,7 +210,7 @@ fn run_timed(exe: &Path, cwd: &Path, args: &[&str]) -> (f64, String, f64) {
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-    let (status, stdout, stderr) = std::thread::scope(|s| {
+    let (status, stdout, stderr, peak_mb) = std::thread::scope(|s| {
         let out_handle = s.spawn(move || {
             let mut buf = Vec::new();
             if let Some(mut out) = stdout_pipe {
@@ -173,52 +225,21 @@ fn run_timed(exe: &Path, cwd: &Path, args: &[&str]) -> (f64, String, f64) {
             }
             String::from_utf8_lossy(&buf).into_owned()
         });
-        let status = child.wait().expect("wait child");
+        #[cfg(unix)]
+        let (status, peak_mb) = wait_child_rusage(&child);
+        #[cfg(windows)]
+        let (status, peak_mb) = {
+            let status = child.wait().expect("wait child");
+            (status, query_windows_peak_mb(raw_handle))
+        };
+        #[cfg(not(any(unix, windows)))]
+        let (status, peak_mb) = (child.wait().expect("wait child"), 0.0);
         let stdout = out_handle.join().expect("join stdout reader");
         let stderr = err_handle.join().expect("join stderr reader");
-        (status, stdout, stderr)
+        (status, stdout, stderr, peak_mb)
     });
 
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-
-    #[cfg(windows)]
-    let peak_mb = {
-        let mut pmc = ProcessMemoryCounters {
-            cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
-            page_fault_count: 0,
-            peak_working_set_size: 0,
-            working_set_size: 0,
-            quota_peak_paged_pool_usage: 0,
-            quota_paged_pool_usage: 0,
-            quota_peak_non_paged_pool_usage: 0,
-            quota_non_paged_pool_usage: 0,
-            pagefile_usage: 0,
-            peak_pagefile_usage: 0,
-        };
-        let ok = unsafe { K32GetProcessMemoryInfo(raw_handle, &mut pmc, pmc.cb) };
-        if ok != 0 {
-            pmc.peak_working_set_size as f64 / (1024.0 * 1024.0)
-        } else {
-            0.0
-        }
-    };
-    #[cfg(unix)]
-    let peak_mb = {
-        // RUSAGE_CHILDREN tracks the cumulative high-water mark across waited-for children.
-        let mut usage: Rusage = unsafe { std::mem::zeroed() };
-        let rc = unsafe { getrusage(RUSAGE_CHILDREN, &mut usage) };
-        if rc == 0 {
-            if cfg!(target_os = "macos") {
-                usage.ru_maxrss as f64 / (1024.0 * 1024.0)
-            } else {
-                usage.ru_maxrss as f64 / 1024.0
-            }
-        } else {
-            0.0
-        }
-    };
-    #[cfg(not(any(windows, unix)))]
-    let peak_mb = 0.0;
 
     assert!(status.success(), "binary failed: {status}\n{stderr}");
 

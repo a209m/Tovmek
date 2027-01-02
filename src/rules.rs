@@ -2857,6 +2857,9 @@ fn is_suppressed(ignores: &[IgnoreDirective], rule_id: &str, line: Option<usize>
 
 fn extract_raw_ignores(bytes: &[u8]) -> Vec<IgnoreDirective> {
     let text = String::from_utf8_lossy(bytes);
+    if !text.contains("tovmek-ignore:") {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     for (idx, line) in text.lines().enumerate() {
         let mut search_from = 0usize;

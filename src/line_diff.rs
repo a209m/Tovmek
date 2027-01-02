@@ -32,9 +32,55 @@ pub fn diff_lines_for_path(path: &str, old_bytes: &[u8], new_bytes: &[u8]) -> Li
     diff_lines_inner(old_bytes, new_bytes, indent_sensitive)
 }
 
+fn count_lines(bytes: &[u8]) -> usize {
+    if bytes.is_empty() {
+        return 0;
+    }
+    let newlines = bytes.iter().filter(|&&b| b == b'\n').count();
+    if bytes.ends_with(b"\n") {
+        newlines
+    } else {
+        newlines + 1
+    }
+}
+
 fn diff_lines_inner(old_bytes: &[u8], new_bytes: &[u8], indent_sensitive: bool) -> LineDiffSummary {
     if old_bytes == new_bytes {
         return LineDiffSummary::default();
+    }
+    if old_bytes.is_empty() {
+        let added_lines = count_lines(new_bytes);
+        let is_whitespace_only = new_bytes.iter().all(|b| b.is_ascii_whitespace());
+        return LineDiffSummary {
+            hunks: vec![LineHunk {
+                old_start: 1,
+                old_count: 0,
+                new_start: 1,
+                new_count: u32::try_from(added_lines).unwrap_or(u32::MAX),
+                is_whitespace_only,
+            }],
+            added_lines,
+            removed_lines: 0,
+            meaningful_lines: if is_whitespace_only { 0 } else { added_lines },
+            mechanical_lines: if is_whitespace_only { added_lines } else { 0 },
+        };
+    }
+    if new_bytes.is_empty() {
+        let removed_lines = count_lines(old_bytes);
+        let is_whitespace_only = old_bytes.iter().all(|b| b.is_ascii_whitespace());
+        return LineDiffSummary {
+            hunks: vec![LineHunk {
+                old_start: 1,
+                old_count: u32::try_from(removed_lines).unwrap_or(u32::MAX),
+                new_start: 1,
+                new_count: 0,
+                is_whitespace_only,
+            }],
+            added_lines: 0,
+            removed_lines,
+            meaningful_lines: if is_whitespace_only { 0 } else { removed_lines },
+            mechanical_lines: if is_whitespace_only { removed_lines } else { 0 },
+        };
     }
 
     let input = InternedInput::new(old_bytes, new_bytes);
@@ -522,5 +568,75 @@ mod tests {
             estimate_unified_diff_bytes("old.rs", Some(deleted), Some(b""), &del_summary.hunks),
             expected_del
         );
+    }
+
+    #[test]
+    fn empty_side_fast_path_matches_imara_diff() {
+        let reference = |old_bytes: &[u8], new_bytes: &[u8], indent_sensitive: bool| {
+            let input = InternedInput::new(old_bytes, new_bytes);
+            let mut diff = Diff::compute(Algorithm::Histogram, &input);
+            diff.postprocess_lines(&input);
+            let mut hunks = Vec::new();
+            let mut added_lines = 0usize;
+            let mut removed_lines = 0usize;
+            let mut meaningful_lines = 0usize;
+            let mut mechanical_lines = 0usize;
+            for hunk in diff.hunks() {
+                let old_count = hunk.before.end.saturating_sub(hunk.before.start);
+                let new_count = hunk.after.end.saturating_sub(hunk.after.start);
+                let is_whitespace_only = is_ws_only_change(
+                    &input.interner,
+                    slice_tokens(&input.before, hunk.before.start, hunk.before.end),
+                    slice_tokens(&input.after, hunk.after.start, hunk.after.end),
+                    indent_sensitive,
+                );
+                let changed = (old_count + new_count) as usize;
+                removed_lines += old_count as usize;
+                added_lines += new_count as usize;
+                if is_whitespace_only {
+                    mechanical_lines += changed;
+                } else {
+                    meaningful_lines += changed;
+                }
+                hunks.push(LineHunk {
+                    old_start: hunk.before.start + 1,
+                    old_count,
+                    new_start: hunk.after.start + 1,
+                    new_count,
+                    is_whitespace_only,
+                });
+            }
+            LineDiffSummary {
+                hunks,
+                added_lines,
+                removed_lines,
+                meaningful_lines,
+                mechanical_lines,
+            }
+        };
+
+        let samples: &[&[u8]] = &[
+            b"alpha\nbeta\n",
+            b"first\nsecond",
+            b"single",
+            b"\n",
+            b"   \n\t\n",
+            b"    def f():\n        return 1\n",
+            b"  \n  ",
+        ];
+        for &sample in samples {
+            for &indent_sensitive in &[false, true] {
+                assert_eq!(
+                    diff_lines_inner(b"", sample, indent_sensitive),
+                    reference(b"", sample, indent_sensitive),
+                    "pure add mismatch for {sample:?} indent_sensitive={indent_sensitive}"
+                );
+                assert_eq!(
+                    diff_lines_inner(sample, b"", indent_sensitive),
+                    reference(sample, b"", indent_sensitive),
+                    "pure delete mismatch for {sample:?} indent_sensitive={indent_sensitive}"
+                );
+            }
+        }
     }
 }
