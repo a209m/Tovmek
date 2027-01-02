@@ -188,7 +188,7 @@ pub fn legacy_swallow(res: Result<(), ()>) {
     write_file(
         root,
         "src/old_mod.rs",
-        "pub fn unrelated_remaining() -> i32 { 42 }\n",
+        "pub use crate::new_mod::legacy_swallow;\npub fn unrelated_remaining() -> i32 { 42 }\n",
     );
     write_file(
         root,

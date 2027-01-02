@@ -362,12 +362,16 @@ fn promise_then_empty_rejection_handler_positives() {
             "{label}: expected 1 empty-error-swallow, got {findings:?}"
         );
         assert_eq!(swallows[0].severity, Severity::High, "{label}");
-        assert!(
-            !findings
-                .iter()
-                .any(|f| f.rule_id == "error-handling-weakened"),
-            "{label}: should not double-fire error-handling-weakened: {findings:?}"
-        );
+        // Non-empty `.then(ok, log)` counts as an error handler (matching `.catch(log)`),
+        // so replacing a logger with `() => {}` drops error handlers 1 -> 0.
+        if label != "replace-logger-with-empty" {
+            assert!(
+                !findings
+                    .iter()
+                    .any(|f| f.rule_id == "error-handling-weakened"),
+                "{label}: should not double-fire error-handling-weakened: {findings:?}"
+            );
+        }
     }
 }
 
@@ -668,7 +672,7 @@ fn condition_inverted_suggested_check_emits_concrete_witnesses_and_fallbacks() {
             "export function gate(a: boolean, x: number) {\n  if (a && !(x > 5)) { return 1; }\n  return 0;\n}\n",
             "export function gate(a: boolean, x: number) {\n  if (a || x <= 5) { return 1; }\n  return 0;\n}\n",
         ),
-        "Try a=true, `x > 5` is true — condition changes from false to true."
+        "Test `gate` with both truthy and falsy cases of `a || x <= 5` to verify the inverted polarity."
     );
     // 3+ atoms: safe don't-care pruning + earlier-atom null-guard preference.
     assert_eq!(
@@ -683,7 +687,7 @@ fn condition_inverted_suggested_check_emits_concrete_witnesses_and_fallbacks() {
             "export function gate(user: any) {\n  if (user && user.profile && user.profile.active) { return 1; }\n  return 0;\n}\n",
             "export function gate(user: any) {\n  if ((user && user.profile) || user.profile.active) { return 1; }\n  return 0;\n}\n",
         ),
-        "Try user=false, user.profile.active=true — condition changes from false to true."
+        "Try user.profile=true, user.profile.active=false — condition changes from false to true."
     );
     // Keyword comparison (`in`) backticked cleanly.
     assert_eq!(

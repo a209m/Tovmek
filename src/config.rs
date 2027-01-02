@@ -109,10 +109,16 @@ impl Config {
 /// `**` as a full path segment matches zero or more directories; `*` matches zero or more
 /// non-`/` characters; `?` matches any single non-`/` character.
 pub fn glob_match(pattern: &str, path: &str) -> bool {
-    let norm_pat = pattern.replace('\\', "/");
-    let norm_pat = norm_pat.strip_prefix("./").unwrap_or(&norm_pat);
-    let norm_path = path.replace('\\', "/");
-    let norm_path = norm_path.strip_prefix("./").unwrap_or(&norm_path);
+    let raw_pat = pattern.replace('\\', "/");
+    let mut norm_pat = raw_pat.as_str();
+    while let Some(rest) = norm_pat.strip_prefix("./") {
+        norm_pat = rest;
+    }
+    let raw_path = path.replace('\\', "/");
+    let mut norm_path = raw_path.as_str();
+    while let Some(rest) = norm_path.strip_prefix("./") {
+        norm_path = rest;
+    }
 
     let pat_segs: Vec<&str> = norm_pat.split('/').filter(|s| !s.is_empty()).collect();
     let path_segs: Vec<&str> = norm_path.split('/').filter(|s| !s.is_empty()).collect();
@@ -150,6 +156,17 @@ pub fn glob_match(pattern: &str, path: &str) -> bool {
     dp[m][n]
 }
 
+fn chars_match(pat_ch: char, text_ch: char) -> bool {
+    #[cfg(windows)]
+    {
+        pat_ch.eq_ignore_ascii_case(&text_ch)
+    }
+    #[cfg(not(windows))]
+    {
+        pat_ch == text_ch
+    }
+}
+
 fn seg_match(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
@@ -157,7 +174,7 @@ fn seg_match(pattern: &str, text: &str) -> bool {
     let (mut star_pi, mut star_ti) = (None, 0usize);
 
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+        if pi < p.len() && (p[pi] == '?' || chars_match(p[pi], t[ti])) {
             pi += 1;
             ti += 1;
         } else if pi < p.len() && p[pi] == '*' {

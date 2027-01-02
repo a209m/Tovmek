@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -91,6 +91,7 @@ pub struct AppState {
     pub diff_scroll: usize,
     pub collapsed_groups: BTreeMap<String, bool>,
     pub reviewed: BTreeSet<String>,
+    pub staged_paths: HashSet<String>,
     pub status_toast: Option<String>,
     pub items: Vec<ListItem>,
     pub active_file_path: Option<String>,
@@ -123,6 +124,7 @@ impl AppState {
             diff_scroll: 0,
             collapsed_groups,
             reviewed: BTreeSet::new(),
+            staged_paths: HashSet::new(),
             status_toast: None,
             items: Vec::new(),
             active_file_path: None,
@@ -217,6 +219,14 @@ impl AppState {
             }
         }
         (high, other)
+    }
+
+    pub fn is_staged(&self, path: &str) -> bool {
+        self.staged_paths.contains(path)
+            || self
+                .file_report(path)
+                .and_then(|f| f.old_path.as_deref())
+                .is_some_and(|op| self.staged_paths.contains(op))
     }
 
     pub fn reviewed_count(&self) -> usize {
@@ -573,6 +583,11 @@ impl AppState {
                     return ActionRequest::None;
                 }
                 if let Some(hunk_index) = self.focused_hunk_index() {
+                    if self.is_staged(&path) {
+                        self.set_toast(format!(
+                            "Warning: {path} has staged changes — confirm discard?"
+                        ));
+                    }
                     self.modal = Modal::ConfirmDiscard { path, hunk_index };
                 } else {
                     self.set_toast("No hunk to discard");
@@ -776,23 +791,12 @@ impl AppState {
         let path = self.active_file_path.as_deref()?;
         let findings = self.findings_for_file(path);
         let src = self.sources.get(path);
-        let has_removed = findings.iter().any(|f| {
-            f.message.contains("removed")
-                && f.line.is_some_and(|l| {
-                    src.and_then(|s| s.new_bytes.as_deref())
-                        .is_none_or(|nb| nb.split(|&b| b == b'\n').count() < l)
-                })
-        });
-        let source = src.and_then(|s| {
-            if has_removed {
-                s.old_bytes.as_deref().or(s.new_bytes.as_deref())
-            } else {
-                s.new_bytes.as_deref().or(s.old_bytes.as_deref())
-            }
-        });
+        let old_bytes = src.and_then(|s| s.old_bytes.as_deref());
+        let new_bytes = src.and_then(|s| s.new_bytes.as_deref());
+        let change = self.file_report(path).map(|f| f.change).unwrap_or("M");
         let focus_line = Some(self.focused_line());
-        Some(crate::tui::actions::format_agent_prompt(
-            path, &findings, source, focus_line,
+        Some(crate::tui::actions::format_agent_prompt_with_sources(
+            path, &findings, old_bytes, new_bytes, focus_line, change,
         ))
     }
 }

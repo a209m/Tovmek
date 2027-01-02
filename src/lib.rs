@@ -1,3 +1,4 @@
+pub mod baseline;
 pub mod classify;
 pub mod config;
 pub mod delta;
@@ -6,6 +7,8 @@ pub mod ingest;
 pub mod ir;
 pub mod lang;
 pub mod line_diff;
+#[cfg(feature = "mcp")]
+pub mod mcp;
 pub mod parse;
 pub mod report;
 pub mod rules;
@@ -18,11 +21,13 @@ use std::time::Instant;
 
 use rayon::prelude::*;
 
-use crate::classify::{Classification, FileTier, SkipReason, classify};
+use crate::classify::{
+    Classification, FileTier, SkipReason, classify, classify_path, is_generated_header,
+};
 use crate::config::Config;
 use crate::delta::{DeltaKind, compute_diff_deltas};
 use crate::group::{GroupFileInput, ReviewBucket, cluster_files};
-use crate::ingest::{ChangeKind, DiffTarget, IngestError, ingest};
+use crate::ingest::{ChangeKind, ChangedFile, DiffTarget, IngestError, ingest};
 use crate::ir::{FileSemantics, SymbolKind};
 use crate::line_diff::{LineDiffSummary, diff_lines_for_path};
 use crate::parse::{Lang, ParseExtractJob, parallel_parse_extract};
@@ -30,7 +35,7 @@ use crate::report::{
     CoverageSummary, FileReport, ReportSummary, ReviewReport, SCHEMA_VERSION, Timings, UnmappedFile,
 };
 use crate::rules::{
-    Finding, FindingKind, RuleFileInput, Severity, evaluate_file_rules_with_config,
+    Finding, FindingKind, RuleFileInput, Severity, evaluate_file_rules_full,
     is_file_finding_suppressed, make_scope_outlier_finding, sort_findings,
 };
 
@@ -57,7 +62,16 @@ pub fn analyze_with_config(
     target: &DiffTarget,
     config: &Config,
 ) -> Result<ReviewReport, IngestError> {
-    Ok(run_analysis(repo_root, target, config, false)?.report)
+    analyze_with_config_and_baseline_path(repo_root, target, config, None)
+}
+
+pub fn analyze_with_config_and_baseline_path(
+    repo_root: &Path,
+    target: &DiffTarget,
+    config: &Config,
+    baseline_rel_path: Option<&str>,
+) -> Result<ReviewReport, IngestError> {
+    Ok(run_analysis(repo_root, target, config, false, baseline_rel_path)?.report)
 }
 
 pub fn analyze_with_sources(
@@ -65,7 +79,22 @@ pub fn analyze_with_sources(
     target: &DiffTarget,
     config: &Config,
 ) -> Result<AnalysisBundle, IngestError> {
-    run_analysis(repo_root, target, config, true)
+    run_analysis(repo_root, target, config, true, None)
+}
+
+fn normalize_policy_rel_path(path: &str) -> String {
+    let replaced = path.replace('\\', "/");
+    let mut rest = replaced.as_str();
+    loop {
+        if let Some(stripped) = rest.strip_prefix("./") {
+            rest = stripped;
+        } else if let Some(stripped) = rest.strip_prefix('/') {
+            rest = stripped;
+        } else {
+            break;
+        }
+    }
+    rest.to_string()
 }
 
 fn run_analysis(
@@ -73,14 +102,86 @@ fn run_analysis(
     target: &DiffTarget,
     config: &Config,
     keep_sources: bool,
+    exempt_baseline_path: Option<&str>,
 ) -> Result<AnalysisBundle, IngestError> {
     let total_start = Instant::now();
 
     let ingest_start = Instant::now();
-    let mut changed = ingest(repo_root, target)?;
-    if !config.paths.ignore.is_empty() {
-        changed.retain(|f| !config.is_ignored_path(&f.path));
+    let changed = ingest(repo_root, target)?;
+    let norm_exempt_baseline = exempt_baseline_path
+        .map(normalize_policy_rel_path)
+        .filter(|p| !p.is_empty());
+    let is_exempt_policy_file = |path: &str| {
+        let is_cfg = path
+            .rsplit(['/', '\\'])
+            .next()
+            .is_some_and(|n| n.eq_ignore_ascii_case(crate::config::DEFAULT_CONFIG_FILE));
+        let is_named_baseline = crate::baseline::is_baseline_filename(path);
+        let is_active_baseline = norm_exempt_baseline.as_deref().is_some_and(|bp| {
+            let norm = normalize_policy_rel_path(path);
+            #[cfg(windows)]
+            {
+                norm.eq_ignore_ascii_case(bp)
+            }
+            #[cfg(not(windows))]
+            {
+                norm == bp
+            }
+        });
+        is_cfg || is_named_baseline || is_active_baseline
+    };
+    let mut expanded = Vec::with_capacity(changed.len());
+    for f in changed {
+        let new_ignored = !config.paths.ignore.is_empty()
+            && !is_exempt_policy_file(&f.path)
+            && config.is_ignored_path(&f.path);
+        if let ChangeKind::Renamed { ref old_path } = f.kind {
+            let old_ignored = !config.paths.ignore.is_empty()
+                && !is_exempt_policy_file(old_path)
+                && config.is_ignored_path(old_path);
+            if old_ignored && new_ignored {
+                continue;
+            }
+            let old_tier = classify_path(old_path);
+            let new_tier = classify_path(&f.path);
+            let dest_demotes = matches!(
+                old_tier,
+                FileTier::Prod | FileTier::Ci | FileTier::Migration
+            ) && (matches!(
+                new_tier,
+                FileTier::Test | FileTier::Generated | FileTier::Docs | FileTier::Config
+            ) || f.new_bytes.as_deref().is_some_and(is_generated_header));
+            if dest_demotes || (!old_ignored && new_ignored) {
+                let old_path = old_path.clone();
+                let entry_kind = f.entry_kind;
+                if !old_ignored {
+                    expanded.push(ChangedFile {
+                        path: old_path,
+                        old_path: None,
+                        kind: ChangeKind::Deleted,
+                        entry_kind,
+                        old_bytes: f.old_bytes,
+                        new_bytes: None,
+                    });
+                }
+                if !new_ignored {
+                    expanded.push(ChangedFile {
+                        path: f.path,
+                        old_path: None,
+                        kind: ChangeKind::Added,
+                        entry_kind,
+                        old_bytes: None,
+                        new_bytes: f.new_bytes,
+                    });
+                }
+                continue;
+            }
+        } else if new_ignored {
+            continue;
+        }
+        expanded.push(f);
     }
+    let changed = expanded;
     let ingest_ms = ingest_start.elapsed().as_secs_f64() * 1000.0;
 
     let diff_start = Instant::now();
@@ -94,23 +195,20 @@ fn run_analysis(
             let lang = Lang::from_path_with_bytes(&file.path, new_b.or(old_b));
             let skip_diff = matches!(
                 cls.ast_skipped,
-                Some(
-                    SkipReason::Binary
-                        | SkipReason::NonBlob
-                        | SkipReason::Oversized
-                        | SkipReason::Minified
-                )
+                Some(SkipReason::Binary | SkipReason::NonBlob)
             ) || (cls.ast_skipped == Some(SkipReason::DeletedOrUnmerged)
-                && !new_b.is_some_and(|b| {
-                    b.len() <= crate::classify::MAX_AST_BYTES
-                        && !crate::classify::is_binary(b)
-                        && !crate::classify::is_minified(b)
-                }));
+                && !new_b.is_some_and(|b| !crate::classify::is_binary(b)));
             let line_diff = if skip_diff {
                 LineDiffSummary::default()
             } else {
                 diff_lines_for_path(&file.path, old_b.unwrap_or(&[]), new_b.unwrap_or(&[]))
             };
+            let raw_diff_bytes = crate::line_diff::estimate_unified_diff_bytes(
+                &file.path,
+                old_b,
+                new_b,
+                &line_diff.hunks,
+            );
             PreparedFile {
                 path: file.path.clone(),
                 old_path: file.old_path.clone(),
@@ -119,6 +217,7 @@ fn run_analysis(
                 lang,
                 ast_skipped: cls.ast_skipped,
                 line_diff,
+                raw_diff_bytes,
                 old_parsed: false,
                 new_parsed: false,
                 old_has_errors: false,
@@ -164,9 +263,20 @@ fn run_analysis(
     let parse_ms = parse_start.elapsed().as_secs_f64() * 1000.0;
 
     let analyze_start = Instant::now();
+    let one_sided_parse_failed: Vec<bool> = prepared
+        .iter()
+        .map(|p| p.change == "M" && p.old_sem.is_some() && p.new_sem.is_none())
+        .collect();
     let delta_inputs: Vec<(String, Option<&FileSemantics>, Option<&FileSemantics>)> = prepared
         .iter()
-        .map(|p| (p.path.clone(), p.old_sem.as_ref(), p.new_sem.as_ref()))
+        .zip(&one_sided_parse_failed)
+        .map(|(p, &failed)| {
+            if failed {
+                (p.path.clone(), None, None)
+            } else {
+                (p.path.clone(), p.old_sem.as_ref(), p.new_sem.as_ref())
+            }
+        })
         .collect();
     let deltas = compute_diff_deltas(&delta_inputs);
 
@@ -183,13 +293,29 @@ fn run_analysis(
                 delta: &deltas[i],
                 new_parsed: p.new_parsed,
             };
-            let mut findings = evaluate_file_rules_with_config(
+            let mut findings = evaluate_file_rules_full(
                 &input,
+                changed[i].old_bytes.as_deref(),
                 &config.paths.sensitive,
                 &config.boundaries,
             );
             if !config.rules.disable.is_empty() {
-                findings.retain(|f| !config.is_rule_disabled(f.rule_id));
+                let is_tovmek_config =
+                    p.path.rsplit(['/', '\\']).next().is_some_and(|n| {
+                        n.eq_ignore_ascii_case(crate::config::DEFAULT_CONFIG_FILE)
+                    });
+                let is_baseline_file = is_exempt_policy_file(&p.path) && !is_tovmek_config;
+                findings.retain(|f| {
+                    if is_tovmek_config
+                        && matches!(f.rule_id, "ci-gate-weakened" | "sensitive-surface-touched")
+                    {
+                        return true;
+                    }
+                    if is_baseline_file && f.rule_id == "sensitive-surface-touched" {
+                        return true;
+                    }
+                    !config.is_rule_disabled(f.rule_id)
+                });
             }
             findings
         })
@@ -251,14 +377,16 @@ fn run_analysis(
     };
     let mut files = Vec::with_capacity(prepared.len());
 
-    for (((p, delta), bucket), reason_tags) in prepared
+    for ((((p, delta), bucket), reason_tags), parse_failed) in prepared
         .into_iter()
         .zip(deltas)
         .zip(grouping.file_buckets)
         .zip(grouping.file_reason_tags)
+        .zip(one_sided_parse_failed)
     {
         summary.lines_added += p.line_diff.added_lines;
         summary.lines_removed += p.line_diff.removed_lines;
+        summary.raw_diff_bytes += p.raw_diff_bytes;
         if bucket == ReviewBucket::MechanicalNoise {
             summary.files_mechanical += 1;
         } else {
@@ -271,13 +399,13 @@ fn run_analysis(
             matches!(
                 s.kind,
                 SymbolKind::Function | SymbolKind::Method | SymbolKind::Test
-            ) && matches!(
+            ) && (matches!(
                 s.change,
                 DeltaKind::Added
                     | DeltaKind::Removed
                     | DeltaKind::SignatureChanged { .. }
                     | DeltaKind::BodyChanged
-            )
+            ) || crate::delta::is_moved_symbol_regressed(s))
         });
         let is_behavioral = bucket == ReviewBucket::Behavioral
             || (bucket == ReviewBucket::HighRisk && p.tier == FileTier::Prod);
@@ -290,6 +418,8 @@ fn run_analysis(
         } else {
             let reason = if let Some(skip) = p.ast_skipped {
                 skip_reason_label(skip)
+            } else if parse_failed {
+                "parse-failed"
             } else if p.old_has_errors || p.new_has_errors {
                 "syntax-errors"
             } else if bucket == ReviewBucket::MechanicalNoise {
@@ -400,6 +530,7 @@ struct PreparedFile {
     lang: Option<Lang>,
     ast_skipped: Option<SkipReason>,
     line_diff: LineDiffSummary,
+    raw_diff_bytes: usize,
     old_parsed: bool,
     new_parsed: bool,
     old_has_errors: bool,

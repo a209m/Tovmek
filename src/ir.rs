@@ -97,6 +97,7 @@ pub struct ConditionInfo {
     pub consequence_hash: u64,
     pub alternative_hash: Option<u64>,
     pub fallthrough_hash: Option<u64>,
+    pub has_trailing_sibling: bool,
     pub expr: ConditionExpr,
 }
 
@@ -109,6 +110,12 @@ pub enum ArithOp {
     FloorDiv,
     Rem,
     Pow,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    UShr,
 }
 
 impl ArithOp {
@@ -121,11 +128,20 @@ impl ArithOp {
             Self::FloorDiv => "//",
             Self::Rem => "%",
             Self::Pow => "**",
+            Self::BitAnd => "&",
+            Self::BitOr => "|",
+            Self::BitXor => "^",
+            Self::Shl => "<<",
+            Self::Shr => ">>",
+            Self::UShr => ">>>",
         }
     }
 
     pub fn is_commutative(self) -> bool {
-        matches!(self, Self::Add | Self::Mul)
+        matches!(
+            self,
+            Self::Add | Self::Mul | Self::BitAnd | Self::BitOr | Self::BitXor
+        )
     }
 }
 
@@ -136,6 +152,12 @@ pub enum ExprSlot {
     Condition,
     CallArg,
     Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ArithTree {
+    Leaf(String),
+    Bin(u8, Vec<ArithTree>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -150,6 +172,8 @@ pub struct ArithOpInfo {
     pub slot: ExprSlot,
     pub is_compound: bool,
     pub target_name: Option<String>,
+    #[serde(skip)]
+    pub arith_tree: Option<ArithTree>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -169,6 +193,8 @@ pub enum SelectionKind {
     Filter,
     Some,
     Every,
+    SortAsc,
+    SortDesc,
 }
 
 impl SelectionKind {
@@ -189,6 +215,8 @@ impl SelectionKind {
             Self::Filter => "filter",
             Self::Some => "some",
             Self::Every => "every",
+            Self::SortAsc => "sort_asc",
+            Self::SortDesc => "sort_desc",
         }
     }
 
@@ -209,6 +237,8 @@ impl SelectionKind {
             Self::Filter => "filter",
             Self::Some => "some",
             Self::Every => "every",
+            Self::SortAsc => "ascending sort",
+            Self::SortDesc => "descending sort",
         }
     }
 }
@@ -233,6 +263,16 @@ pub struct ApiProp {
     pub type_text: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub enum ParamPassMode {
+    #[default]
+    Positional,
+    PositionalOrKeyword,
+    KeywordOnly,
+    VarPositional,
+    VarKeyword,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ApiParam {
     pub name: String,
@@ -240,6 +280,7 @@ pub struct ApiParam {
     pub type_text: String,
     pub object_props: Vec<ApiProp>,
     pub object_rest_hash: Option<u64>,
+    pub pass_mode: ParamPassMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -336,6 +377,8 @@ pub enum PrimitiveKind {
     CorsWildcardCredentials,
     UnsafeHtmlSink,
     BlockingInAsync,
+    UnsafeEval,
+    UnsafeDeserialization,
 }
 
 impl PrimitiveKind {
@@ -353,6 +396,8 @@ impl PrimitiveKind {
             Self::CorsWildcardCredentials => "cors_wildcard_credentials",
             Self::UnsafeHtmlSink => "unsafe_html_sink",
             Self::BlockingInAsync => "blocking_in_async",
+            Self::UnsafeEval => "unsafe_eval",
+            Self::UnsafeDeserialization => "unsafe_deserialization",
         }
     }
 }
@@ -397,6 +442,8 @@ pub struct FileSemantics {
     pub import_refs: Vec<ImportRef>,
     #[serde(skip)]
     pub default_export_spans: Vec<(usize, usize)>,
+    #[serde(skip)]
+    pub local_export_aliases: Vec<(usize, usize, String)>,
 }
 
 /// Deterministic FNV-1a 64-bit hash (stable across runs and platforms).

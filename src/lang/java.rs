@@ -1,10 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use tree_sitter::{Node, Tree};
 
 use crate::ir::{
-    ArithOpInfo, ConditionInfo, Export, FileSemantics, Import, PrimitiveKind, Symbol, SymbolKind,
-    Visibility, fnv1a_64_str, fnv1a_64_tokens,
+    ArithOpInfo, ConditionInfo, Export, FileSemantics, Import, PrimitiveKind, SelectionInfo,
+    Symbol, SymbolKind, Visibility, fnv1a_64_str, fnv1a_64_tokens,
 };
 
 use super::{
@@ -24,6 +24,8 @@ struct BodyStats {
     error_handler_count: u32,
     conditions: Vec<ConditionInfo>,
     arith_ops: Vec<ArithOpInfo>,
+    selections: Vec<SelectionInfo>,
+    consumed_selection_spans: HashSet<(usize, usize)>,
 }
 
 #[derive(Clone, Default)]
@@ -119,7 +121,7 @@ fn walk_declarations(
                         record_java_var_decl(ch, bytes, &mut ctx.vars);
                         if let Some(val) = ch.child_by_field_name("value") {
                             let mut dummy = BodyStats::default();
-                            scan_node_for_stats(val, bytes, in_test, &mut dummy, ctx, sem);
+                            scan_node_for_stats(val, bytes, in_test, &mut dummy, ctx, sem, 0);
                         }
                     }
                 }
@@ -277,7 +279,7 @@ fn extract_method(
     let mut stats = BodyStats::default();
     let (tokens, body_hash) = if let Some(b) = body {
         check_java_cors_block(b, bytes, in_test || is_test_method, sem);
-        scan_body_stats(b, bytes, in_test || is_test_method, &mut stats, ctx, sem);
+        scan_body_stats(b, bytes, in_test || is_test_method, &mut stats, ctx, sem, 0);
         let t = collect_normalized_tokens(b, bytes);
         let h = fnv1a_64_tokens(&t);
         (t, h)
@@ -306,7 +308,7 @@ fn extract_method(
         error_handler_count: stats.error_handler_count,
         conditions: stats.conditions,
         arith_ops: stats.arith_ops,
-        selections: Vec::new(),
+        selections: stats.selections,
         api_surface: None,
     });
 }
@@ -401,10 +403,14 @@ fn scan_body_stats(
     stats: &mut BodyStats,
     ctx: &mut JavaCtx,
     sem: &mut FileSemantics,
+    depth: usize,
 ) {
+    if depth >= super::MAX_AST_DEPTH {
+        return;
+    }
     let mut cursor = body.walk();
     for child in body.named_children(&mut cursor) {
-        scan_node_for_stats(child, bytes, in_test, stats, ctx, sem);
+        scan_node_for_stats(child, bytes, in_test, stats, ctx, sem, depth);
     }
 }
 
@@ -415,25 +421,52 @@ fn scan_node_for_stats(
     stats: &mut BodyStats,
     ctx: &mut JavaCtx,
     sem: &mut FileSemantics,
+    depth: usize,
 ) {
+    if depth >= super::MAX_AST_DEPTH {
+        return;
+    }
     if !in_test {
-        expr::scan_arith_node(node, bytes, &mut stats.arith_ops);
+        expr::scan_selection_node(
+            node,
+            bytes,
+            &mut stats.selections,
+            &mut stats.consumed_selection_spans,
+        );
+        if !expr::is_within_consumed_spans(node, &stats.consumed_selection_spans) {
+            expr::scan_arith_node(node, bytes, &mut stats.arith_ops);
+        }
     }
     match node.kind() {
-        "lambda_expression" | "class_declaration" | "anonymous_class_body" => {
+        k if matches!(k, "lambda_expression" | "class_declaration")
+            || (k == "class_body"
+                && node
+                    .parent()
+                    .is_some_and(|p| p.kind() == "object_creation_expression")) =>
+        {
             let saved_guards = stats.guard_count;
             let saved_conds = stats.conditions.len();
             let saved_arith = stats.arith_ops.len();
+            let saved_sel = stats.selections.len();
             let mut inner_ctx = ctx.clone();
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
                 if !is_comment_kind(child.kind()) {
-                    scan_node_for_stats(child, bytes, in_test, stats, &mut inner_ctx, sem);
+                    scan_node_for_stats(
+                        child,
+                        bytes,
+                        in_test,
+                        stats,
+                        &mut inner_ctx,
+                        sem,
+                        depth + 1,
+                    );
                 }
             }
             stats.guard_count = saved_guards;
             stats.conditions.truncate(saved_conds);
             stats.arith_ops.truncate(saved_arith);
+            stats.selections.truncate(saved_sel);
             return;
         }
         "variable_declarator" => {
@@ -508,7 +541,7 @@ fn scan_node_for_stats(
                 } else if !empty {
                     stats.error_handler_count += 1;
                 }
-                scan_body_stats(body, bytes, in_test, stats, ctx, sem);
+                scan_body_stats(body, bytes, in_test, stats, ctx, sem, depth + 1);
             }
             return;
         }
@@ -642,7 +675,7 @@ fn scan_node_for_stats(
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         if !is_comment_kind(child.kind()) {
-            scan_node_for_stats(child, bytes, in_test, stats, ctx, sem);
+            scan_node_for_stats(child, bytes, in_test, stats, ctx, sem, depth + 1);
         }
     }
 }

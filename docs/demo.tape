@@ -1,7 +1,7 @@
 # Charm VHS demo script for tovmek (~25s)
 # Run from repo root: vhs docs/demo.tape
 
-Output docs/demo.gif
+Output assets/demo.gif
 
 Require tovmek
 Require git

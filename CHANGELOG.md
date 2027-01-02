@@ -2,6 +2,14 @@
 
 All notable changes to `tovmek` are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Unsafe eval & deserialization rules (`src/rules.rs`, `src/lang/`):** expanded `RULE_CATALOG` from 31 to 33 rules (19 high alerts, 14 review signals) with `unsafe-eval-added` (dynamic `eval`/`Function`/`exec`/`instance_eval`/`class_eval`/`module_eval` in JS/TS, Python, PHP, and Ruby) and `unsafe-deserialization-added` (Python `pickle`/`marshal`/`dill`/`shelve`/`yaml.load`, PHP `unserialize`, Ruby `Marshal.load`/`YAML.load`/`Psych.load`, and C# `BinaryFormatter`).
+- **Baseline ratchet (`--baseline`, `--write-baseline`):** added baseline recording and matching to suppress pre-existing findings in CI while never suppressing `verified-secret` or `merge-conflict-marker` and emitting `sensitive-surface-touched` when a baseline file changes.
+- **Compression stats (`--stats`):** added diff-to-prompt byte and estimated-token compression statistics.
+- **Feature-gated MCP stdio server (`--features mcp`, `tovmek mcp`):** added a zero-extra-dependency JSON-RPC 2.0 stdio MCP server exposing 3 read-only tools (`analyze_diff`, `explain_finding`, `list_rules`).
+
 ## [0.3.2] - 2026-12-28
 
 TypeScript/JS detection and precision release covering array callback and JSX conditions, Promise `.then()` rejection swallowing, boolean witness values, dropped-export move detection, object return-type calibration, and reversed `.sort`/`.toSorted` selection detection.
@@ -35,7 +43,7 @@ End-to-end QA audit release resolving `B01`–`B30` across extraction parity, di
 
 ### Added
 - **5-language condition & arithmetic parity (`src/lang/{java,csharp,c_cpp,php,ruby,cond,expr}.rs`):** wired `conditions` and `arith_ops` extraction into Java, C#, C/C++, PHP, and Ruby with strict nested-closure isolation, `while`/ternary/`return` coverage, C/C++ `condition_clause`, C# `is_pattern_expression` (`null` / `not null`), Ruby `binary`/`hash` coalescing and negated `unless` guards, and expanded JS/TS/Py/Go/Rs loop & ternary conditions.
-- **Audit regression suite (`tests/audit_regressions.rs`):** added 15 deterministic regression tests covering `B01`–`B30`, cross-file move regressions, SQL schema/quote edge cases, CI `shell -c` bypasses, `ingest` typechange/unmerged handling, 5-format parity, and TUI reload/staging/tab-highlight behavior.
+- **Audit regression suite (`tests/audit_regressions.rs`):** added 17 deterministic regression tests covering `B01`–`B30`, cross-file move regressions, SQL schema/quote edge cases, CI `shell -c` bypasses, `ingest` typechange/unmerged handling, 5-format parity, and TUI reload/staging/tab-highlight behavior.
 
 ### Changed
 - **Output format parity & safety (`src/report.rs`, `src/tui/actions.rs`, `src/main.rs`):** SARIF 2.1.0 now omits `region` on line-less findings and attaches `symbol`, `oldLine`, `newLine`, and `fullEvidence` (capped at 1,024 chars); `--format prompt` warns on `syntax-error` findings while preserving `(N info omitted)`; Markdown uses safe multi-backtick `md_inline_code` and table cell escaping; TUI agent prompts use neutral verify-intent framing; CLI exits `0` on `BrokenPipe`.

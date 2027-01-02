@@ -142,7 +142,109 @@ fn parse_number(node: Node<'_>, bytes: &[u8]) -> ConditionExpr {
     ConditionExpr::Number { raw, is_int }
 }
 
-fn member_chain_path(node: Node<'_>, bytes: &[u8]) -> Option<String> {
+fn is_zero_arg_ruby_call(node: Node<'_>) -> bool {
+    node.kind() == "call"
+        && node.child_by_field_name("arguments").is_none()
+        && node.child_by_field_name("block").is_none()
+        && node.child_by_field_name("receiver").is_some()
+        && node.child_by_field_name("method").is_some()
+}
+
+fn is_member_chain_node(node: Node<'_>) -> bool {
+    matches!(
+        node.kind(),
+        "member_expression"
+            | "attribute"
+            | "field_expression"
+            | "selector_expression"
+            | "member_access_expression"
+            | "nullsafe_member_access_expression"
+            | "field_access"
+    ) || is_zero_arg_ruby_call(node)
+}
+
+fn extract_unary_op<'a>(node: Node<'a>, bytes: &'a [u8]) -> &'a str {
+    node.child_by_field_name("operator")
+        .map(|o| node_text(o, bytes).trim())
+        .or_else(|| {
+            let mut cursor = node.walk();
+            node.children(&mut cursor)
+                .find(|c| !is_comment_kind(c.kind()))
+                .map(|o| node_text(o, bytes).trim())
+        })
+        .unwrap_or("")
+}
+
+fn extract_unary_arg<'a>(node: Node<'a>) -> Option<Node<'a>> {
+    match node.kind() {
+        "unary_op_expression" => node.child_by_field_name("argument"),
+        "unary" => node.child_by_field_name("operand"),
+        _ => node
+            .child_by_field_name("argument")
+            .or_else(|| node.child_by_field_name("operand"))
+            .or_else(|| node.child_by_field_name("value")),
+    }
+    .or_else(|| {
+        let mut cursor = node.walk();
+        node.named_children(&mut cursor)
+            .filter(|c| !is_comment_kind(c.kind()))
+            .last()
+    })
+}
+
+fn member_chain_path_depth(node: Node<'_>, bytes: &[u8], depth: usize) -> Option<String> {
+    if depth >= super::MAX_AST_DEPTH {
+        return None;
+    }
+    if is_zero_arg_ruby_call(node) {
+        let base = node.child_by_field_name("receiver")?;
+        let prop = node.child_by_field_name("method")?;
+        if !matches!(
+            prop.kind(),
+            "identifier"
+                | "constant"
+                | "property_identifier"
+                | "field_identifier"
+                | "private_property_identifier"
+                | "name"
+        ) {
+            return None;
+        }
+        let base_unwrapped = unwrap_parens(base);
+        let base_path =
+            member_chain_path_depth(base_unwrapped, bytes, depth + 1).or_else(|| {
+                matches!(
+                    base_unwrapped.kind(),
+                    "subscript_expression"
+                        | "subscript"
+                        | "index_expression"
+                        | "element_access_expression"
+                        | "non_null_expression"
+                        | "call_expression"
+                        | "call"
+                        | "invocation_expression"
+                )
+                .then(|| {
+                    let t = normalize_ws(node_text(base_unwrapped, bytes));
+                    (!t.is_empty()).then_some(t)
+                })
+                .flatten()
+            })?;
+        let prop_text = node_text(prop, bytes).trim();
+        if prop_text.is_empty() {
+            return None;
+        }
+        let between = bytes
+            .get(base.end_byte()..prop.start_byte())
+            .and_then(|s| std::str::from_utf8(s).ok())
+            .unwrap_or(".");
+        let sep = if between.contains('?') || between.contains("&.") {
+            "?."
+        } else {
+            "."
+        };
+        return Some(format!("{base_path}{sep}{prop_text}"));
+    }
     match node.kind() {
         "identifier"
         | "property_identifier"
@@ -163,6 +265,7 @@ fn member_chain_path(node: Node<'_>, bytes: &[u8]) -> Option<String> {
         | "field_expression"
         | "selector_expression"
         | "member_access_expression"
+        | "nullsafe_member_access_expression"
         | "field_access" => {
             let base = node
                 .child_by_field_name("object")
@@ -192,24 +295,25 @@ fn member_chain_path(node: Node<'_>, bytes: &[u8]) -> Option<String> {
                 return None;
             }
             let base_unwrapped = unwrap_parens(base);
-            let base_path = member_chain_path(base_unwrapped, bytes).or_else(|| {
-                matches!(
-                    base_unwrapped.kind(),
-                    "subscript_expression"
-                        | "subscript"
-                        | "index_expression"
-                        | "element_access_expression"
-                        | "non_null_expression"
-                        | "call_expression"
-                        | "call"
-                        | "invocation_expression"
-                )
-                .then(|| {
-                    let t = normalize_ws(node_text(base_unwrapped, bytes));
-                    (!t.is_empty()).then_some(t)
-                })
-                .flatten()
-            })?;
+            let base_path =
+                member_chain_path_depth(base_unwrapped, bytes, depth + 1).or_else(|| {
+                    matches!(
+                        base_unwrapped.kind(),
+                        "subscript_expression"
+                            | "subscript"
+                            | "index_expression"
+                            | "element_access_expression"
+                            | "non_null_expression"
+                            | "call_expression"
+                            | "call"
+                            | "invocation_expression"
+                    )
+                    .then(|| {
+                        let t = normalize_ws(node_text(base_unwrapped, bytes));
+                        (!t.is_empty()).then_some(t)
+                    })
+                    .flatten()
+                })?;
             let prop_text = node_text(prop, bytes).trim();
             if prop_text.is_empty() {
                 return None;
@@ -225,19 +329,12 @@ fn member_chain_path(node: Node<'_>, bytes: &[u8]) -> Option<String> {
     }
 }
 
-fn collect_refs(node: Node<'_>, bytes: &[u8], out: &mut Vec<String>) {
-    if is_comment_kind(node.kind()) {
+fn collect_refs_depth(node: Node<'_>, bytes: &[u8], out: &mut Vec<String>, depth: usize) {
+    if depth >= super::MAX_AST_DEPTH || is_comment_kind(node.kind()) {
         return;
     }
-    if matches!(
-        node.kind(),
-        "member_expression"
-            | "attribute"
-            | "field_expression"
-            | "selector_expression"
-            | "member_access_expression"
-            | "field_access"
-    ) && let Some(path) = member_chain_path(node, bytes)
+    if is_member_chain_node(node)
+        && let Some(path) = member_chain_path_depth(node, bytes, depth)
     {
         out.push(path);
         return;
@@ -254,14 +351,14 @@ fn collect_refs(node: Node<'_>, bytes: &[u8], out: &mut Vec<String>) {
     }
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
-        collect_refs(child, bytes, out);
+        collect_refs_depth(child, bytes, out, depth + 1);
     }
 }
 
-fn other_expr(node: Node<'_>, bytes: &[u8]) -> ConditionExpr {
+fn other_expr(node: Node<'_>, bytes: &[u8], depth: usize) -> ConditionExpr {
     let normalized = normalize_ws(node_text(node, bytes));
     let mut refs = Vec::new();
-    collect_refs(node, bytes, &mut refs);
+    collect_refs_depth(node, bytes, &mut refs, depth);
     refs.sort();
     refs.dedup();
     ConditionExpr::Other { normalized, refs }
@@ -286,6 +383,16 @@ fn parse_compare_op(op: &str) -> Option<CompareOp> {
 }
 
 pub fn parse_condition_expr(node: Node<'_>, bytes: &[u8]) -> ConditionExpr {
+    parse_condition_expr_depth(node, bytes, 0)
+}
+
+fn parse_condition_expr_depth(node: Node<'_>, bytes: &[u8], depth: usize) -> ConditionExpr {
+    if depth >= super::MAX_AST_DEPTH {
+        return ConditionExpr::Other {
+            normalized: normalize_ws(node_text(node, bytes)),
+            refs: Vec::new(),
+        };
+    }
     let n = unwrap_parens(node);
     match n.kind() {
         "not_operator" => {
@@ -293,30 +400,24 @@ pub fn parse_condition_expr(node: Node<'_>, bytes: &[u8]) -> ConditionExpr {
                 .child_by_field_name("argument")
                 .or_else(|| first_non_comment_named_child(n))
             {
-                ConditionExpr::Not(Box::new(parse_condition_expr(arg, bytes)))
+                ConditionExpr::Not(Box::new(parse_condition_expr_depth(arg, bytes, depth + 1)))
             } else {
-                other_expr(n, bytes)
+                other_expr(n, bytes, depth)
             }
         }
-        "unary_expression" | "prefix_unary_expression" | "unary_operator" => {
-            let op = n
-                .child_by_field_name("operator")
-                .map(|o| node_text(o, bytes).trim())
-                .or_else(|| {
-                    let mut cursor = n.walk();
-                    n.children(&mut cursor)
-                        .find(|c| !is_comment_kind(c.kind()))
-                        .map(|o| node_text(o, bytes).trim())
-                })
-                .unwrap_or("");
-            let arg = n
-                .child_by_field_name("argument")
-                .or_else(|| n.child_by_field_name("operand"))
-                .or_else(|| n.child_by_field_name("value"))
-                .or_else(|| first_non_comment_named_child(n));
-            if let Some(arg_node) = arg {
-                if op == "!" {
-                    return ConditionExpr::Not(Box::new(parse_condition_expr(arg_node, bytes)));
+        "unary_expression"
+        | "prefix_unary_expression"
+        | "unary_operator"
+        | "unary_op_expression"
+        | "unary" => {
+            let op = extract_unary_op(n, bytes);
+            if let Some(arg_node) = extract_unary_arg(n) {
+                if matches!(op, "!" | "not") {
+                    return ConditionExpr::Not(Box::new(parse_condition_expr_depth(
+                        arg_node,
+                        bytes,
+                        depth + 1,
+                    )));
                 }
                 if matches!(op, "-" | "+") {
                     let inner = unwrap_parens(arg_node);
@@ -331,7 +432,7 @@ pub fn parse_condition_expr(node: Node<'_>, bytes: &[u8]) -> ConditionExpr {
                     }
                 }
             }
-            other_expr(n, bytes)
+            other_expr(n, bytes, depth)
         }
         "boolean_operator" => {
             let (Some(op_n), Some(left), Some(right)) = (
@@ -339,17 +440,17 @@ pub fn parse_condition_expr(node: Node<'_>, bytes: &[u8]) -> ConditionExpr {
                 n.child_by_field_name("left"),
                 n.child_by_field_name("right"),
             ) else {
-                return other_expr(n, bytes);
+                return other_expr(n, bytes, depth);
             };
             let op = match node_text(op_n, bytes).trim() {
                 "and" => LogicalOp::And,
                 "or" => LogicalOp::Or,
-                _ => return other_expr(n, bytes),
+                _ => return other_expr(n, bytes, depth),
             };
             ConditionExpr::Logical {
                 op,
-                left: Box::new(parse_condition_expr(left, bytes)),
-                right: Box::new(parse_condition_expr(right, bytes)),
+                left: Box::new(parse_condition_expr_depth(left, bytes, depth + 1)),
+                right: Box::new(parse_condition_expr_depth(right, bytes, depth + 1)),
             }
         }
         "condition_clause" => {
@@ -357,9 +458,9 @@ pub fn parse_condition_expr(node: Node<'_>, bytes: &[u8]) -> ConditionExpr {
                 .child_by_field_name("value")
                 .or_else(|| first_non_comment_named_child(n))
             {
-                parse_condition_expr(val, bytes)
+                parse_condition_expr_depth(val, bytes, depth + 1)
             } else {
-                other_expr(n, bytes)
+                other_expr(n, bytes, depth)
             }
         }
         "is_pattern_expression" => {
@@ -371,20 +472,20 @@ pub fn parse_condition_expr(node: Node<'_>, bytes: &[u8]) -> ConditionExpr {
                 if pat_txt == "null" {
                     ConditionExpr::Compare {
                         op: CompareOp::Eq,
-                        left: Box::new(parse_condition_expr(expr_n, bytes)),
+                        left: Box::new(parse_condition_expr_depth(expr_n, bytes, depth + 1)),
                         right: Box::new(ConditionExpr::MemberOrIdent("null".to_string())),
                     }
                 } else if pat_txt == "not null" {
                     ConditionExpr::Compare {
                         op: CompareOp::NotEq,
-                        left: Box::new(parse_condition_expr(expr_n, bytes)),
+                        left: Box::new(parse_condition_expr_depth(expr_n, bytes, depth + 1)),
                         right: Box::new(ConditionExpr::MemberOrIdent("null".to_string())),
                     }
                 } else {
-                    other_expr(n, bytes)
+                    other_expr(n, bytes, depth)
                 }
             } else {
-                other_expr(n, bytes)
+                other_expr(n, bytes, depth)
             }
         }
         "binary_expression" | "binary" => {
@@ -393,29 +494,29 @@ pub fn parse_condition_expr(node: Node<'_>, bytes: &[u8]) -> ConditionExpr {
                 n.child_by_field_name("left"),
                 n.child_by_field_name("right"),
             ) else {
-                return other_expr(n, bytes);
+                return other_expr(n, bytes, depth);
             };
             let op_text = node_text(op_n, bytes).trim();
             match op_text {
                 "&&" | "and" => ConditionExpr::Logical {
                     op: LogicalOp::And,
-                    left: Box::new(parse_condition_expr(left, bytes)),
-                    right: Box::new(parse_condition_expr(right, bytes)),
+                    left: Box::new(parse_condition_expr_depth(left, bytes, depth + 1)),
+                    right: Box::new(parse_condition_expr_depth(right, bytes, depth + 1)),
                 },
                 "||" | "or" => ConditionExpr::Logical {
                     op: LogicalOp::Or,
-                    left: Box::new(parse_condition_expr(left, bytes)),
-                    right: Box::new(parse_condition_expr(right, bytes)),
+                    left: Box::new(parse_condition_expr_depth(left, bytes, depth + 1)),
+                    right: Box::new(parse_condition_expr_depth(right, bytes, depth + 1)),
                 },
                 _ => {
                     if let Some(op) = parse_compare_op(op_text) {
                         ConditionExpr::Compare {
                             op,
-                            left: Box::new(parse_condition_expr(left, bytes)),
-                            right: Box::new(parse_condition_expr(right, bytes)),
+                            left: Box::new(parse_condition_expr_depth(left, bytes, depth + 1)),
+                            right: Box::new(parse_condition_expr_depth(right, bytes, depth + 1)),
                         }
                     } else {
-                        other_expr(n, bytes)
+                        other_expr(n, bytes, depth)
                     }
                 }
             }
@@ -427,7 +528,7 @@ pub fn parse_condition_expr(node: Node<'_>, bytes: &[u8]) -> ConditionExpr {
                 .filter(|c| !is_comment_kind(c.kind()))
                 .collect();
             if named.len() != 2 {
-                return other_expr(n, bytes);
+                return other_expr(n, bytes, depth);
             }
             let between = bytes
                 .get(named[0].end_byte()..named[1].start_byte())
@@ -437,11 +538,11 @@ pub fn parse_condition_expr(node: Node<'_>, bytes: &[u8]) -> ConditionExpr {
             if let Some(op) = parse_compare_op(&op_text) {
                 ConditionExpr::Compare {
                     op,
-                    left: Box::new(parse_condition_expr(named[0], bytes)),
-                    right: Box::new(parse_condition_expr(named[1], bytes)),
+                    left: Box::new(parse_condition_expr_depth(named[0], bytes, depth + 1)),
+                    right: Box::new(parse_condition_expr_depth(named[1], bytes, depth + 1)),
                 }
             } else {
-                other_expr(n, bytes)
+                other_expr(n, bytes, depth)
             }
         }
         "true" => ConditionExpr::Bool(true),
@@ -449,7 +550,7 @@ pub fn parse_condition_expr(node: Node<'_>, bytes: &[u8]) -> ConditionExpr {
         "boolean_literal" | "boolean" => match node_text(n, bytes).trim() {
             "true" => ConditionExpr::Bool(true),
             "false" => ConditionExpr::Bool(false),
-            _ => other_expr(n, bytes),
+            _ => other_expr(n, bytes, depth),
         },
         k if is_number_kind(k) => parse_number(n, bytes),
         "identifier"
@@ -459,19 +560,14 @@ pub fn parse_condition_expr(node: Node<'_>, bytes: &[u8]) -> ConditionExpr {
         | "variable_name"
         | "this"
         | "self" => ConditionExpr::MemberOrIdent(node_text(n, bytes).trim().to_string()),
-        "member_expression"
-        | "attribute"
-        | "field_expression"
-        | "selector_expression"
-        | "member_access_expression"
-        | "field_access" => {
-            if let Some(path) = member_chain_path(n, bytes) {
+        _ if is_member_chain_node(n) => {
+            if let Some(path) = member_chain_path_depth(n, bytes, depth) {
                 ConditionExpr::MemberOrIdent(path)
             } else {
-                other_expr(n, bytes)
+                other_expr(n, bytes, depth)
             }
         }
-        _ => other_expr(n, bytes),
+        _ => other_expr(n, bytes, depth),
     }
 }
 
@@ -486,6 +582,13 @@ fn truncate_chars(s: &str, max: usize) -> String {
 }
 
 fn find_first_exit_action(cons: Node<'_>, bytes: &[u8]) -> Option<String> {
+    find_first_exit_action_depth(cons, bytes, 0)
+}
+
+fn find_first_exit_action_depth(cons: Node<'_>, bytes: &[u8], depth: usize) -> Option<String> {
+    if depth >= super::MAX_AST_DEPTH {
+        return None;
+    }
     let is_exit = |n: Node<'_>| match n.kind() {
         "return_statement" | "throw_statement" | "raise_statement" | "return_expression" => true,
         "expression_statement" => n.named_child(0).is_some_and(|e| {
@@ -516,7 +619,7 @@ fn find_first_exit_action(cons: Node<'_>, bytes: &[u8]) -> Option<String> {
             ));
         }
         if child.kind() == "statement_list"
-            && let Some(found) = find_first_exit_action(child, bytes)
+            && let Some(found) = find_first_exit_action_depth(child, bytes, depth + 1)
         {
             return Some(found);
         }
@@ -588,6 +691,17 @@ fn compute_fallthrough_hash(if_node: Node<'_>, bytes: &[u8]) -> Option<u64> {
     }
 }
 
+fn has_non_comment_following_sibling(node: Node<'_>) -> bool {
+    let mut next = node.next_named_sibling();
+    while let Some(sib) = next {
+        if !is_comment_kind(sib.kind()) {
+            return true;
+        }
+        next = sib.next_named_sibling();
+    }
+    false
+}
+
 pub fn extract_condition_info(
     if_node: Node<'_>,
     cond_node: Node<'_>,
@@ -626,11 +740,15 @@ pub fn extract_condition_info(
         consequence_hash,
         alternative_hash,
         fallthrough_hash,
+        has_trailing_sibling: has_non_comment_following_sibling(if_node),
         expr,
     }
 }
 
-fn has_value_coalescing_operand(node: Node<'_>, bytes: &[u8]) -> bool {
+fn has_value_coalescing_operand(node: Node<'_>, bytes: &[u8], depth: usize) -> bool {
+    if depth >= super::MAX_AST_DEPTH {
+        return false;
+    }
     let n = unwrap_parens(node);
     if matches!(
         n.kind(),
@@ -641,15 +759,14 @@ fn has_value_coalescing_operand(node: Node<'_>, bytes: &[u8]) -> bool {
         n.child_by_field_name("right"),
     ) && matches!(node_text(op_n, bytes).trim(), "&&" | "||" | "and" | "or")
     {
-        return has_value_coalescing_operand(left, bytes)
-            || has_value_coalescing_operand(right, bytes);
+        return has_value_coalescing_operand(left, bytes, depth + 1)
+            || has_value_coalescing_operand(right, bytes, depth + 1);
     }
     matches!(
         n.kind(),
         // TS/JS
         "jsx_element"
             | "jsx_self_closing_element"
-            | "jsx_fragment"
             | "string"
             | "template_string"
             | "number"
@@ -697,22 +814,19 @@ pub fn extract_return_condition_info(
     bytes: &[u8],
 ) -> Option<ConditionInfo> {
     let n = unwrap_parens(expr_node);
-    match n.kind() {
-        "not_operator" | "comparison_operator" | "boolean_operator" | "is_pattern_expression" => {}
-        "unary_expression" | "prefix_unary_expression" | "unary_operator" => {
-            let op = n
-                .child_by_field_name("operator")
-                .map(|o| node_text(o, bytes).trim())
-                .or_else(|| {
-                    let mut cursor = n.walk();
-                    n.children(&mut cursor)
-                        .find(|c| !is_comment_kind(c.kind()))
-                        .map(|o| node_text(o, bytes).trim())
-                })
-                .unwrap_or("");
-            if op != "!" {
+    let is_bare_member_or_ident = match n.kind() {
+        "not_operator" | "comparison_operator" | "boolean_operator" | "is_pattern_expression" => {
+            false
+        }
+        "unary_expression"
+        | "prefix_unary_expression"
+        | "unary_operator"
+        | "unary_op_expression"
+        | "unary" => {
+            if !matches!(extract_unary_op(n, bytes), "!" | "not") {
                 return None;
             }
+            false
         }
         "binary_expression" | "binary" => {
             let op_n = n.child_by_field_name("operator")?;
@@ -721,19 +835,95 @@ pub fn extract_return_condition_info(
             {
                 return None;
             }
+            false
         }
+        "identifier"
+        | "variable_name"
+        | "scoped_identifier"
+        | "member_expression"
+        | "attribute"
+        | "field_expression"
+        | "selector_expression"
+        | "member_access_expression"
+        | "nullsafe_member_access_expression"
+        | "field_access" => true,
+        _ if is_zero_arg_ruby_call(n) => true,
         _ => return None,
+    };
+    let expr = parse_condition_expr(expr_node, bytes);
+    if is_bare_member_or_ident {
+        if !matches!(expr, ConditionExpr::MemberOrIdent(_)) {
+            return None;
+        }
+    } else {
+        if !matches!(
+            expr,
+            ConditionExpr::Logical { .. } | ConditionExpr::Compare { .. } | ConditionExpr::Not(_)
+        ) {
+            return None;
+        }
+        if matches!(expr, ConditionExpr::Logical { .. })
+            && has_value_coalescing_operand(expr_node, bytes, 0)
+        {
+            return None;
+        }
+    }
+    let raw = strip_outer_parens(&normalize_ws(node_text(expr_node, bytes))).to_string();
+    Some(ConditionInfo {
+        line: stmt_node.start_position().row + 1,
+        end_line: stmt_node.end_position().row + 1,
+        kind: ConditionKind::Return,
+        raw,
+        action: "return".to_string(),
+        consequence_hash: 0,
+        alternative_hash: None,
+        fallthrough_hash: None,
+        has_trailing_sibling: false,
+        expr,
+    })
+}
+
+pub fn extract_predicate_return_info(
+    stmt_node: Node<'_>,
+    expr_node: Node<'_>,
+    bytes: &[u8],
+) -> Option<ConditionInfo> {
+    if let Some(info) = extract_return_condition_info(stmt_node, expr_node, bytes) {
+        return Some(info);
+    }
+    let n = unwrap_parens(expr_node);
+    if !matches!(
+        n.kind(),
+        "identifier"
+            | "variable_name"
+            | "scoped_identifier"
+            | "member_expression"
+            | "optional_chain"
+            | "call_expression"
+            | "call"
+            | "subscript_expression"
+            | "subscript"
+            | "index_expression"
+            | "element_access_expression"
+            | "non_null_expression"
+            | "attribute"
+            | "field_expression"
+            | "selector_expression"
+            | "member_access_expression"
+            | "member_call_expression"
+            | "nullsafe_member_access_expression"
+            | "nullsafe_member_call_expression"
+            | "field_access"
+            | "method_invocation"
+            | "invocation_expression"
+    ) {
+        return None;
     }
     let expr = parse_condition_expr(expr_node, bytes);
     if !matches!(
         expr,
-        ConditionExpr::Logical { .. } | ConditionExpr::Compare { .. } | ConditionExpr::Not(_)
+        ConditionExpr::MemberOrIdent(_) | ConditionExpr::Other { .. }
     ) {
-        return None;
-    }
-    if matches!(expr, ConditionExpr::Logical { .. })
-        && has_value_coalescing_operand(expr_node, bytes)
-    {
         return None;
     }
     let raw = strip_outer_parens(&normalize_ws(node_text(expr_node, bytes))).to_string();
@@ -746,6 +936,7 @@ pub fn extract_return_condition_info(
         consequence_hash: 0,
         alternative_hash: None,
         fallthrough_hash: None,
+        has_trailing_sibling: false,
         expr,
     })
 }
@@ -783,10 +974,6 @@ fn swap_op_opt(op: CompareOp) -> Option<CompareOp> {
     }
 }
 
-fn swap_op(op: CompareOp) -> CompareOp {
-    swap_op_opt(op).unwrap_or(op)
-}
-
 fn direction_flip(op: CompareOp) -> Option<CompareOp> {
     match op {
         CompareOp::Lt => Some(CompareOp::Gt),
@@ -798,9 +985,21 @@ fn direction_flip(op: CompareOp) -> Option<CompareOp> {
 }
 
 fn to_nnf(expr: &ConditionExpr) -> ConditionExpr {
+    to_nnf_depth(expr, false, 0)
+}
+
+fn to_nnf_depth(expr: &ConditionExpr, preserve_double_neg: bool, depth: usize) -> ConditionExpr {
+    if depth >= super::MAX_AST_DEPTH {
+        return expr.clone();
+    }
     match expr {
         ConditionExpr::Not(inner) => match inner.as_ref() {
-            ConditionExpr::Not(x) => to_nnf(x),
+            ConditionExpr::Not(x) if !preserve_double_neg => {
+                to_nnf_depth(x, preserve_double_neg, depth + 1)
+            }
+            ConditionExpr::Not(x) => ConditionExpr::Not(Box::new(ConditionExpr::Not(Box::new(
+                to_nnf_depth(x, preserve_double_neg, depth + 1),
+            )))),
             ConditionExpr::Bool(b) => ConditionExpr::Bool(!b),
             ConditionExpr::Logical { op, left, right } => {
                 let flipped = match op {
@@ -809,32 +1008,51 @@ fn to_nnf(expr: &ConditionExpr) -> ConditionExpr {
                 };
                 ConditionExpr::Logical {
                     op: flipped,
-                    left: Box::new(to_nnf(&ConditionExpr::Not(left.clone()))),
-                    right: Box::new(to_nnf(&ConditionExpr::Not(right.clone()))),
+                    left: Box::new(to_nnf_depth(
+                        &ConditionExpr::Not(left.clone()),
+                        preserve_double_neg,
+                        depth + 1,
+                    )),
+                    right: Box::new(to_nnf_depth(
+                        &ConditionExpr::Not(right.clone()),
+                        preserve_double_neg,
+                        depth + 1,
+                    )),
                 }
             }
             ConditionExpr::Compare { op, left, right } => ConditionExpr::Compare {
                 op: strict_complement(*op),
-                left: Box::new(to_nnf(left)),
-                right: Box::new(to_nnf(right)),
+                left: Box::new(to_nnf_depth(left, preserve_double_neg, depth + 1)),
+                right: Box::new(to_nnf_depth(right, preserve_double_neg, depth + 1)),
             },
-            other => ConditionExpr::Not(Box::new(to_nnf(other))),
+            other => ConditionExpr::Not(Box::new(to_nnf_depth(
+                other,
+                preserve_double_neg,
+                depth + 1,
+            ))),
         },
         ConditionExpr::Logical { op, left, right } => ConditionExpr::Logical {
             op: *op,
-            left: Box::new(to_nnf(left)),
-            right: Box::new(to_nnf(right)),
+            left: Box::new(to_nnf_depth(left, preserve_double_neg, depth + 1)),
+            right: Box::new(to_nnf_depth(right, preserve_double_neg, depth + 1)),
         },
         ConditionExpr::Compare { op, left, right } => ConditionExpr::Compare {
             op: *op,
-            left: Box::new(to_nnf(left)),
-            right: Box::new(to_nnf(right)),
+            left: Box::new(to_nnf_depth(left, preserve_double_neg, depth + 1)),
+            right: Box::new(to_nnf_depth(right, preserve_double_neg, depth + 1)),
         },
         leaf => leaf.clone(),
     }
 }
 
 fn eq_nnf(a: &ConditionExpr, b: &ConditionExpr) -> bool {
+    eq_nnf_depth(a, b, 0)
+}
+
+fn eq_nnf_depth(a: &ConditionExpr, b: &ConditionExpr, depth: usize) -> bool {
+    if depth >= super::MAX_AST_DEPTH {
+        return false;
+    }
     match (a, b) {
         (
             ConditionExpr::Compare {
@@ -848,8 +1066,10 @@ fn eq_nnf(a: &ConditionExpr, b: &ConditionExpr) -> bool {
                 right: rb,
             },
         ) => {
-            (*oa == *ob && eq_nnf(la, lb) && eq_nnf(ra, rb))
-                || (swap_op_opt(*oa) == Some(*ob) && eq_nnf(la, rb) && eq_nnf(ra, lb))
+            (*oa == *ob && eq_nnf_depth(la, lb, depth + 1) && eq_nnf_depth(ra, rb, depth + 1))
+                || (swap_op_opt(*oa) == Some(*ob)
+                    && eq_nnf_depth(la, rb, depth + 1)
+                    && eq_nnf_depth(ra, lb, depth + 1))
         }
         (
             ConditionExpr::Logical {
@@ -862,8 +1082,8 @@ fn eq_nnf(a: &ConditionExpr, b: &ConditionExpr) -> bool {
                 left: lb,
                 right: rb,
             },
-        ) => *oa == *ob && eq_nnf(la, lb) && eq_nnf(ra, rb),
-        (ConditionExpr::Not(x), ConditionExpr::Not(y)) => eq_nnf(x, y),
+        ) => *oa == *ob && eq_nnf_depth(la, lb, depth + 1) && eq_nnf_depth(ra, rb, depth + 1),
+        (ConditionExpr::Not(x), ConditionExpr::Not(y)) => eq_nnf_depth(x, y, depth + 1),
         (ConditionExpr::Number { raw: ra, .. }, ConditionExpr::Number { raw: rb, .. }) => {
             match (parse_numeric(ra), parse_numeric(rb)) {
                 (Some(va), Some(vb)) => va == vb,
@@ -884,6 +1104,22 @@ pub fn are_logically_equivalent(a: &ConditionExpr, b: &ConditionExpr) -> bool {
     eq_nnf(&to_nnf(a), &to_nnf(b))
 }
 
+/// Checks condition equivalence while preserving double negation (`!!x` vs `x`)
+/// for JSX render conditions (`action == "render"`), where `0 && <X />` renders `0`
+/// whereas `!!0 && <X />` renders nothing.
+pub fn are_conditions_equivalent(old: &ConditionInfo, new: &ConditionInfo) -> bool {
+    if old.action == "render" || new.action == "render" {
+        let o = to_nnf_depth(&old.expr, true, 0);
+        let n = to_nnf_depth(&new.expr, true, 0);
+        return eq_nnf_depth(&o, &n, 0)
+            || is_strictness_equivalent_nnf_depth(&o, &n, 0)
+            || is_int_boundary_equivalent_nnf_depth(&o, &n, 0);
+    }
+    are_logically_equivalent(&old.expr, &new.expr)
+        || is_strictness_equivalent(&old.expr, &new.expr)
+        || is_int_boundary_equivalent(&old.expr, &new.expr)
+}
+
 fn effective_compare_op_strictness(
     la: &ConditionExpr,
     ra: &ConditionExpr,
@@ -894,7 +1130,7 @@ fn effective_compare_op_strictness(
     if is_strictness_equivalent_nnf(la, lb) && is_strictness_equivalent_nnf(ra, rb) {
         Some(ob)
     } else if is_strictness_equivalent_nnf(la, rb) && is_strictness_equivalent_nnf(ra, lb) {
-        Some(swap_op(ob))
+        swap_op_opt(ob)
     } else {
         None
     }
@@ -911,12 +1147,21 @@ fn is_bool_literal_flip(
     let flipped = |a: &ConditionExpr, b: &ConditionExpr| matches!((a, b), (ConditionExpr::Bool(x), ConditionExpr::Bool(y)) if *x == !*y);
     let same_dir = ops_strictness_compat(oa, ob, la, ra, lb, rb)
         && ((eq_nnf(la, lb) && flipped(ra, rb)) || (eq_nnf(ra, rb) && flipped(la, lb)));
-    let swapped = ops_strictness_compat(swap_op(oa), ob, la, ra, lb, rb)
-        && ((eq_nnf(la, rb) && flipped(ra, lb)) || (eq_nnf(ra, lb) && flipped(la, rb)));
+    let swapped = swap_op_opt(oa).is_some_and(|so| {
+        ops_strictness_compat(so, ob, la, ra, lb, rb)
+            && ((eq_nnf(la, rb) && flipped(ra, lb)) || (eq_nnf(ra, lb) && flipped(la, rb)))
+    });
     same_dir || swapped
 }
 
-fn detect_exact_inversion_nnf(o: &ConditionExpr, n: &ConditionExpr) -> Option<InversionKind> {
+fn detect_exact_inversion_nnf(
+    o: &ConditionExpr,
+    n: &ConditionExpr,
+    depth: usize,
+) -> Option<InversionKind> {
+    if depth >= super::MAX_AST_DEPTH {
+        return None;
+    }
     if eq_nnf(o, n) || is_strictness_equivalent_nnf(o, n) {
         return None;
     }
@@ -990,10 +1235,13 @@ fn detect_exact_inversion_nnf(o: &ConditionExpr, n: &ConditionExpr) -> Option<In
         }
         if *oa == *ob {
             if is_strictness_equivalent_nnf(la, lb) {
-                return detect_exact_inversion_nnf(ra, rb);
+                return detect_exact_inversion_nnf(ra, rb, depth + 1);
             }
             if is_strictness_equivalent_nnf(ra, rb) {
-                return detect_exact_inversion_nnf(la, lb);
+                return detect_exact_inversion_nnf(la, lb, depth + 1);
+            }
+            if let Some(kind) = detect_partial_negation_reorder_nnf(*oa, o, n) {
+                return Some(kind);
             }
         }
     }
@@ -1001,10 +1249,115 @@ fn detect_exact_inversion_nnf(o: &ConditionExpr, n: &ConditionExpr) -> Option<In
     None
 }
 
-fn detect_literal_changing_range_inversion_nnf(
+fn flatten_logical_atoms<'a>(
+    expr: &'a ConditionExpr,
+    op: LogicalOp,
+    out: &mut Vec<&'a ConditionExpr>,
+    depth: usize,
+) {
+    if depth >= super::MAX_AST_DEPTH {
+        out.push(expr);
+        return;
+    }
+    if let ConditionExpr::Logical {
+        op: child_op,
+        left,
+        right,
+    } = expr
+        && *child_op == op
+    {
+        flatten_logical_atoms(left, op, out, depth + 1);
+        flatten_logical_atoms(right, op, out, depth + 1);
+    } else {
+        out.push(expr);
+    }
+}
+
+/// Detects partial/total atom negation combined with operand reordering when the
+/// top-level NNF logical operator matches and the atom multiset matches modulo
+/// polarity (e.g. `!(a && b)` -> `!b || a`, `a && b` -> `!b && a`).
+/// Returns `None` for pure reorder / De Morgan equivalences (`flipped == 0`).
+fn detect_partial_negation_reorder_nnf(
+    op: LogicalOp,
     o: &ConditionExpr,
     n: &ConditionExpr,
 ) -> Option<InversionKind> {
+    let mut old_atoms = Vec::new();
+    let mut new_atoms = Vec::new();
+    flatten_logical_atoms(o, op, &mut old_atoms, 0);
+    flatten_logical_atoms(n, op, &mut new_atoms, 0);
+    if old_atoms.len() != new_atoms.len() || old_atoms.len() < 2 || old_atoms.len() > 64 {
+        return None;
+    }
+
+    let mut old_used = vec![false; old_atoms.len()];
+    let mut new_used = vec![false; new_atoms.len()];
+
+    // Match identical-polarity atoms first so duplicates like `a && !a` -> `!a && a`
+    // are recognized as pure reorders (`flipped == 0`).
+    for (oi, oa) in old_atoms.iter().enumerate() {
+        for (ni, na) in new_atoms.iter().enumerate() {
+            if !new_used[ni] && is_strictness_equivalent_nnf(oa, na) {
+                old_used[oi] = true;
+                new_used[ni] = true;
+                break;
+            }
+        }
+    }
+
+    let mut flipped_pairs: Vec<(&ConditionExpr, &ConditionExpr)> = Vec::new();
+    for (oi, oa) in old_atoms.iter().enumerate() {
+        if old_used[oi] {
+            continue;
+        }
+        let neg_oa = to_nnf(&ConditionExpr::Not(Box::new((*oa).clone())));
+        let mut matched = false;
+        for (ni, na) in new_atoms.iter().enumerate() {
+            if !new_used[ni] && is_strictness_equivalent_nnf(&neg_oa, na) {
+                old_used[oi] = true;
+                new_used[ni] = true;
+                flipped_pairs.push((oa, na));
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            return None;
+        }
+    }
+
+    if flipped_pairs.is_empty() {
+        return None;
+    }
+    if let [(first, second)] = flipped_pairs.as_slice()
+        && let (
+            ConditionExpr::Compare {
+                op: oa,
+                left: la,
+                right: ra,
+            },
+            ConditionExpr::Compare {
+                op: ob,
+                left: lb,
+                right: rb,
+            },
+        ) = (*first, *second)
+        && effective_compare_op_strictness(la, ra, *ob, lb, rb)
+            .is_some_and(|eff_ob| eq_class(eff_ob) == eq_class(strict_complement(*oa)))
+    {
+        return Some(InversionKind::ComparisonFlipped);
+    }
+    Some(InversionKind::NegationToggled)
+}
+
+fn detect_literal_changing_range_inversion_nnf(
+    o: &ConditionExpr,
+    n: &ConditionExpr,
+    depth: usize,
+) -> Option<InversionKind> {
+    if depth >= super::MAX_AST_DEPTH {
+        return None;
+    }
     if let (
         ConditionExpr::Compare {
             op: oa,
@@ -1038,7 +1391,7 @@ fn detect_literal_changing_range_inversion_nnf(
 
     match (o, n) {
         (ConditionExpr::Not(x), ConditionExpr::Not(y)) => {
-            detect_literal_changing_range_inversion_nnf(x, y)
+            detect_literal_changing_range_inversion_nnf(x, y, depth + 1)
         }
         (
             ConditionExpr::Logical {
@@ -1053,9 +1406,9 @@ fn detect_literal_changing_range_inversion_nnf(
             },
         ) if *oa == *ob => {
             if is_strictness_equivalent_nnf(la, lb) {
-                detect_literal_changing_range_inversion_nnf(ra, rb)
+                detect_literal_changing_range_inversion_nnf(ra, rb, depth + 1)
             } else if is_strictness_equivalent_nnf(ra, rb) {
-                detect_literal_changing_range_inversion_nnf(la, lb)
+                detect_literal_changing_range_inversion_nnf(la, lb, depth + 1)
             } else {
                 None
             }
@@ -1065,14 +1418,14 @@ fn detect_literal_changing_range_inversion_nnf(
 }
 
 pub fn detect_exact_inversion(old: &ConditionExpr, new: &ConditionExpr) -> Option<InversionKind> {
-    detect_exact_inversion_nnf(&to_nnf(old), &to_nnf(new))
+    detect_exact_inversion_nnf(&to_nnf(old), &to_nnf(new), 0)
 }
 
 pub fn detect_literal_changing_range_inversion(
     old: &ConditionExpr,
     new: &ConditionExpr,
 ) -> Option<InversionKind> {
-    detect_literal_changing_range_inversion_nnf(&to_nnf(old), &to_nnf(new))
+    detect_literal_changing_range_inversion_nnf(&to_nnf(old), &to_nnf(new), 0)
 }
 
 pub fn detect_inversion(old: &ConditionExpr, new: &ConditionExpr) -> Option<InversionKind> {
@@ -1105,13 +1458,16 @@ pub fn is_true_logical_complement(old: &ConditionExpr, new: &ConditionExpr) -> b
 }
 
 pub fn expr_refs(expr: &ConditionExpr) -> HashSet<&str> {
-    fn walk<'a>(e: &'a ConditionExpr, out: &mut HashSet<&'a str>) {
+    fn walk<'a>(e: &'a ConditionExpr, out: &mut HashSet<&'a str>, depth: usize) {
+        if depth >= super::MAX_AST_DEPTH {
+            return;
+        }
         match e {
-            ConditionExpr::Not(inner) => walk(inner, out),
+            ConditionExpr::Not(inner) => walk(inner, out, depth + 1),
             ConditionExpr::Logical { left, right, .. }
             | ConditionExpr::Compare { left, right, .. } => {
-                walk(left, out);
-                walk(right, out);
+                walk(left, out, depth + 1);
+                walk(right, out, depth + 1);
             }
             ConditionExpr::MemberOrIdent(s) => {
                 out.insert(s.as_str());
@@ -1125,7 +1481,7 @@ pub fn expr_refs(expr: &ConditionExpr) -> HashSet<&str> {
         }
     }
     let mut out = HashSet::new();
-    walk(expr, &mut out);
+    walk(expr, &mut out, 0);
     out
 }
 
@@ -1237,12 +1593,48 @@ fn eq_class(op: CompareOp) -> CompareOp {
 fn is_nullish_expr(e: &ConditionExpr) -> bool {
     match e {
         ConditionExpr::MemberOrIdent(s) => {
-            matches!(s.as_str(), "null" | "undefined" | "None" | "nil")
+            matches!(s.as_str(), "null" | "undefined" | "None" | "nil" | "void 0")
         }
         ConditionExpr::Other { normalized, .. } => {
-            matches!(normalized.as_str(), "null" | "undefined" | "None" | "nil")
+            matches!(
+                normalized.as_str(),
+                "null" | "undefined" | "None" | "nil" | "void 0"
+            )
         }
         _ => false,
+    }
+}
+
+fn is_loosening(oa: CompareOp, ob: CompareOp) -> bool {
+    matches!(
+        (oa, ob),
+        (CompareOp::StrictEq, CompareOp::Eq) | (CompareOp::StrictNotEq, CompareOp::NotEq)
+    )
+}
+
+fn is_non_coercing_string_literal(e: &ConditionExpr) -> bool {
+    let ConditionExpr::Other { normalized, refs } = e else {
+        return false;
+    };
+    if !refs.is_empty() {
+        return false;
+    }
+    let s = normalized.as_str();
+    let Some(inner) = s
+        .strip_prefix('\'')
+        .and_then(|r| r.strip_suffix('\''))
+        .or_else(|| s.strip_prefix('"').and_then(|r| r.strip_suffix('"')))
+        .or_else(|| s.strip_prefix('`').and_then(|r| r.strip_suffix('`')))
+    else {
+        return false;
+    };
+    !inner.trim().is_empty() && !inner.contains("${") && parse_numeric(inner).is_none()
+}
+
+fn can_coerce_in_loose_eq(e: &ConditionExpr) -> bool {
+    match e {
+        ConditionExpr::Other { .. } => !is_non_coercing_string_literal(e),
+        _ => true,
     }
 }
 
@@ -1260,10 +1652,88 @@ fn ops_strictness_compat(
     if eq_class(oa) != eq_class(ob) {
         return false;
     }
-    !(is_nullish_expr(la) || is_nullish_expr(ra) || is_nullish_expr(lb) || is_nullish_expr(rb))
+    if is_nullish_expr(la) || is_nullish_expr(ra) || is_nullish_expr(lb) || is_nullish_expr(rb) {
+        return false;
+    }
+    if is_loosening(oa, ob)
+        && (can_coerce_in_loose_eq(la)
+            || can_coerce_in_loose_eq(ra)
+            || can_coerce_in_loose_eq(lb)
+            || can_coerce_in_loose_eq(rb))
+    {
+        return false;
+    }
+    true
+}
+
+fn has_strictness_loosening_nnf(a: &ConditionExpr, b: &ConditionExpr, depth: usize) -> bool {
+    if depth >= super::MAX_AST_DEPTH {
+        return false;
+    }
+    match (a, b) {
+        (
+            ConditionExpr::Compare {
+                op: oa,
+                left: la,
+                right: ra,
+            },
+            ConditionExpr::Compare {
+                op: ob,
+                left: lb,
+                right: rb,
+            },
+        ) => {
+            !is_nullish_expr(la)
+                && !is_nullish_expr(ra)
+                && !is_nullish_expr(lb)
+                && !is_nullish_expr(rb)
+                && (can_coerce_in_loose_eq(la)
+                    || can_coerce_in_loose_eq(ra)
+                    || can_coerce_in_loose_eq(lb)
+                    || can_coerce_in_loose_eq(rb))
+                && ((is_loosening(*oa, *ob)
+                    && eq_nnf_depth(la, lb, depth + 1)
+                    && eq_nnf_depth(ra, rb, depth + 1))
+                    || (swap_op_opt(*oa).is_some_and(|so| is_loosening(so, *ob))
+                        && eq_nnf_depth(la, rb, depth + 1)
+                        && eq_nnf_depth(ra, lb, depth + 1)))
+        }
+        (
+            ConditionExpr::Logical {
+                op: oa,
+                left: la,
+                right: ra,
+            },
+            ConditionExpr::Logical {
+                op: ob,
+                left: lb,
+                right: rb,
+            },
+        ) if *oa == *ob => {
+            let check_pair = |x1, y1, x2, y2| {
+                let l_eq = eq_nnf_depth(x1, y1, depth + 1);
+                let l_loose = has_strictness_loosening_nnf(x1, y1, depth + 1);
+                let r_eq = eq_nnf_depth(x2, y2, depth + 1);
+                let r_loose = has_strictness_loosening_nnf(x2, y2, depth + 1);
+                (l_loose && (r_eq || r_loose)) || (r_loose && (l_eq || l_loose))
+            };
+            check_pair(la, lb, ra, rb) || check_pair(la, rb, ra, lb)
+        }
+        (ConditionExpr::Not(x), ConditionExpr::Not(y)) => {
+            has_strictness_loosening_nnf(x, y, depth + 1)
+        }
+        _ => false,
+    }
 }
 
 fn is_strictness_equivalent_nnf(a: &ConditionExpr, b: &ConditionExpr) -> bool {
+    is_strictness_equivalent_nnf_depth(a, b, 0)
+}
+
+fn is_strictness_equivalent_nnf_depth(a: &ConditionExpr, b: &ConditionExpr, depth: usize) -> bool {
+    if depth >= super::MAX_AST_DEPTH {
+        return false;
+    }
     match (a, b) {
         (
             ConditionExpr::Compare {
@@ -1278,11 +1748,12 @@ fn is_strictness_equivalent_nnf(a: &ConditionExpr, b: &ConditionExpr) -> bool {
             },
         ) => {
             (ops_strictness_compat(*oa, *ob, la, ra, lb, rb)
-                && is_strictness_equivalent_nnf(la, lb)
-                && is_strictness_equivalent_nnf(ra, rb))
-                || (ops_strictness_compat(swap_op(*oa), *ob, la, ra, lb, rb)
-                    && is_strictness_equivalent_nnf(la, rb)
-                    && is_strictness_equivalent_nnf(ra, lb))
+                && is_strictness_equivalent_nnf_depth(la, lb, depth + 1)
+                && is_strictness_equivalent_nnf_depth(ra, rb, depth + 1))
+                || (swap_op_opt(*oa)
+                    .is_some_and(|so| ops_strictness_compat(so, *ob, la, ra, lb, rb))
+                    && is_strictness_equivalent_nnf_depth(la, rb, depth + 1)
+                    && is_strictness_equivalent_nnf_depth(ra, lb, depth + 1))
         }
         (
             ConditionExpr::Logical {
@@ -1297,11 +1768,13 @@ fn is_strictness_equivalent_nnf(a: &ConditionExpr, b: &ConditionExpr) -> bool {
             },
         ) => {
             *oa == *ob
-                && is_strictness_equivalent_nnf(la, lb)
-                && is_strictness_equivalent_nnf(ra, rb)
+                && is_strictness_equivalent_nnf_depth(la, lb, depth + 1)
+                && is_strictness_equivalent_nnf_depth(ra, rb, depth + 1)
         }
-        (ConditionExpr::Not(x), ConditionExpr::Not(y)) => is_strictness_equivalent_nnf(x, y),
-        _ => eq_nnf(a, b),
+        (ConditionExpr::Not(x), ConditionExpr::Not(y)) => {
+            is_strictness_equivalent_nnf_depth(x, y, depth + 1)
+        }
+        _ => eq_nnf_depth(a, b, depth),
     }
 }
 
@@ -1440,7 +1913,7 @@ fn canon_int_compare<'a>(
             Some((left, op, raw.as_str(), parse_int_i128(raw)?))
         }
         (ConditionExpr::Number { raw, is_int: true }, _) => {
-            Some((right, swap_op(op), raw.as_str(), parse_int_i128(raw)?))
+            Some((right, swap_op_opt(op)?, raw.as_str(), parse_int_i128(raw)?))
         }
         _ => None,
     }
@@ -1495,12 +1968,21 @@ fn is_int_boundary_pair_nnf(a: &ConditionExpr, b: &ConditionExpr) -> bool {
     (has_int_literal_suffix(raw_a) && has_int_literal_suffix(raw_b)) || is_integer_domain_expr(xa)
 }
 
-fn is_int_boundary_equivalent_nnf(a: &ConditionExpr, b: &ConditionExpr) -> bool {
+fn is_int_boundary_equivalent_nnf_depth(
+    a: &ConditionExpr,
+    b: &ConditionExpr,
+    depth: usize,
+) -> bool {
+    if depth >= super::MAX_AST_DEPTH {
+        return false;
+    }
     if is_int_boundary_pair_nnf(a, b) {
         return true;
     }
     match (a, b) {
-        (ConditionExpr::Not(x), ConditionExpr::Not(y)) => is_int_boundary_equivalent_nnf(x, y),
+        (ConditionExpr::Not(x), ConditionExpr::Not(y)) => {
+            is_int_boundary_equivalent_nnf_depth(x, y, depth + 1)
+        }
         (
             ConditionExpr::Logical {
                 op: oa,
@@ -1513,8 +1995,8 @@ fn is_int_boundary_equivalent_nnf(a: &ConditionExpr, b: &ConditionExpr) -> bool 
                 right: rb,
             },
         ) if *oa == *ob => {
-            let l_int = is_int_boundary_equivalent_nnf(la, lb);
-            let r_int = is_int_boundary_equivalent_nnf(ra, rb);
+            let l_int = is_int_boundary_equivalent_nnf_depth(la, lb, depth + 1);
+            let r_int = is_int_boundary_equivalent_nnf_depth(ra, rb, depth + 1);
             let l_eq = l_int || is_strictness_equivalent_nnf(la, lb);
             let r_eq = r_int || is_strictness_equivalent_nnf(ra, rb);
             (l_int && r_eq) || (l_eq && r_int)
@@ -1524,7 +2006,7 @@ fn is_int_boundary_equivalent_nnf(a: &ConditionExpr, b: &ConditionExpr) -> bool 
 }
 
 pub fn is_int_boundary_equivalent(a: &ConditionExpr, b: &ConditionExpr) -> bool {
-    is_int_boundary_equivalent_nnf(&to_nnf(a), &to_nnf(b))
+    is_int_boundary_equivalent_nnf_depth(&to_nnf(a), &to_nnf(b), 0)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1655,7 +2137,7 @@ fn canon_num_compare<'a>(
             Some((left, op, raw.as_str(), parse_numeric(raw)?))
         }
         (ConditionExpr::Number { raw, .. }, _) if !matches!(right, ConditionExpr::Bool(_)) => {
-            Some((right, swap_op(op), raw.as_str(), parse_numeric(raw)?))
+            Some((right, swap_op_opt(op)?, raw.as_str(), parse_numeric(raw)?))
         }
         _ => None,
     }
@@ -1725,8 +2207,15 @@ fn calc_magnitude(old_val: f64, new_val: f64) -> (String, bool) {
     }
 }
 
-fn detect_threshold_change_nnf(o: &ConditionExpr, n: &ConditionExpr) -> Option<ThresholdDelta> {
-    if is_strictness_equivalent_nnf(o, n) || is_int_boundary_equivalent_nnf(o, n) {
+fn detect_threshold_change_nnf(
+    o: &ConditionExpr,
+    n: &ConditionExpr,
+    depth: usize,
+) -> Option<ThresholdDelta> {
+    if depth >= super::MAX_AST_DEPTH {
+        return None;
+    }
+    if is_strictness_equivalent_nnf(o, n) || is_int_boundary_equivalent_nnf_depth(o, n, 0) {
         return None;
     }
 
@@ -1747,16 +2236,18 @@ fn detect_threshold_change_nnf(o: &ConditionExpr, n: &ConditionExpr) -> Option<T
             canon_num_compare(*oa, la, ra),
             canon_num_compare(*ob, lb, rb),
         ) else {
-            let (lhs, rhs, old_op, new_op) = if eq_nnf(la, lb)
-                && eq_nnf(ra, rb)
-                && is_inclusivity_tweak(*oa, *ob)
-            {
-                (la, ra, *oa, *ob)
-            } else if eq_nnf(la, rb) && eq_nnf(ra, lb) && is_inclusivity_tweak(*oa, swap_op(*ob)) {
-                (la, ra, *oa, swap_op(*ob))
-            } else {
-                return None;
-            };
+            let (lhs, rhs, old_op, new_op) =
+                if eq_nnf(la, lb) && eq_nnf(ra, rb) && is_inclusivity_tweak(*oa, *ob) {
+                    (la, ra, *oa, *ob)
+                } else if let Some(swapped_ob) = swap_op_opt(*ob)
+                    && eq_nnf(la, rb)
+                    && eq_nnf(ra, lb)
+                    && is_inclusivity_tweak(*oa, swapped_ob)
+                {
+                    (la, ra, *oa, swapped_ob)
+                } else {
+                    return None;
+                };
             let lhs_ident = expr_ident_label(lhs);
             let rhs_label = expr_ident_label(rhs);
             if lhs_ident.is_empty() || rhs_label.is_empty() {
@@ -1857,7 +2348,9 @@ fn detect_threshold_change_nnf(o: &ConditionExpr, n: &ConditionExpr) -> Option<T
     }
 
     match (o, n) {
-        (ConditionExpr::Not(x), ConditionExpr::Not(y)) => detect_threshold_change_nnf(x, y),
+        (ConditionExpr::Not(x), ConditionExpr::Not(y)) => {
+            detect_threshold_change_nnf(x, y, depth + 1)
+        }
         (
             ConditionExpr::Logical {
                 op: oa,
@@ -1870,11 +2363,14 @@ fn detect_threshold_change_nnf(o: &ConditionExpr, n: &ConditionExpr) -> Option<T
                 right: rb,
             },
         ) if *oa == *ob => {
-            if is_strictness_equivalent_nnf(la, lb) || is_int_boundary_equivalent_nnf(la, lb) {
-                detect_threshold_change_nnf(ra, rb)
-            } else if is_strictness_equivalent_nnf(ra, rb) || is_int_boundary_equivalent_nnf(ra, rb)
+            if is_strictness_equivalent_nnf(la, lb)
+                || is_int_boundary_equivalent_nnf_depth(la, lb, 0)
             {
-                detect_threshold_change_nnf(la, lb)
+                detect_threshold_change_nnf(ra, rb, depth + 1)
+            } else if is_strictness_equivalent_nnf(ra, rb)
+                || is_int_boundary_equivalent_nnf_depth(ra, rb, 0)
+            {
+                detect_threshold_change_nnf(la, lb, depth + 1)
             } else {
                 None
             }
@@ -1887,7 +2383,7 @@ pub fn detect_threshold_change(old: &ConditionExpr, new: &ConditionExpr) -> Opti
     if is_int_boundary_equivalent(old, new) {
         return None;
     }
-    detect_threshold_change_nnf(&to_nnf(old), &to_nnf(new))
+    detect_threshold_change_nnf(&to_nnf(old), &to_nnf(new), 0)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1896,9 +2392,12 @@ pub struct ReplacementDelta {
     pub new_refs: Vec<String>,
 }
 
-fn same_skeleton_nnf(a: &ConditionExpr, b: &ConditionExpr) -> bool {
+fn same_skeleton_nnf(a: &ConditionExpr, b: &ConditionExpr, depth: usize) -> bool {
+    if depth >= super::MAX_AST_DEPTH {
+        return false;
+    }
     match (a, b) {
-        (ConditionExpr::Not(x), ConditionExpr::Not(y)) => same_skeleton_nnf(x, y),
+        (ConditionExpr::Not(x), ConditionExpr::Not(y)) => same_skeleton_nnf(x, y, depth + 1),
         (
             ConditionExpr::Logical {
                 op: oa,
@@ -1910,7 +2409,11 @@ fn same_skeleton_nnf(a: &ConditionExpr, b: &ConditionExpr) -> bool {
                 left: lb,
                 right: rb,
             },
-        ) => *oa == *ob && same_skeleton_nnf(la, lb) && same_skeleton_nnf(ra, rb),
+        ) => {
+            *oa == *ob
+                && same_skeleton_nnf(la, lb, depth + 1)
+                && same_skeleton_nnf(ra, rb, depth + 1)
+        }
         (
             ConditionExpr::Compare {
                 op: oa,
@@ -1924,11 +2427,11 @@ fn same_skeleton_nnf(a: &ConditionExpr, b: &ConditionExpr) -> bool {
             },
         ) => {
             (eq_class(*oa) == eq_class(*ob)
-                && same_skeleton_nnf(la, lb)
-                && same_skeleton_nnf(ra, rb))
-                || (eq_class(swap_op(*oa)) == eq_class(*ob)
-                    && same_skeleton_nnf(la, rb)
-                    && same_skeleton_nnf(ra, lb))
+                && same_skeleton_nnf(la, lb, depth + 1)
+                && same_skeleton_nnf(ra, rb, depth + 1))
+                || (swap_op_opt(*oa).is_some_and(|so| eq_class(so) == eq_class(*ob))
+                    && same_skeleton_nnf(la, rb, depth + 1)
+                    && same_skeleton_nnf(ra, lb, depth + 1))
         }
         (ConditionExpr::MemberOrIdent(_), ConditionExpr::MemberOrIdent(_)) => true,
         (ConditionExpr::Number { .. }, ConditionExpr::Number { .. }) => true,
@@ -1954,7 +2457,7 @@ fn same_skeleton_nnf(a: &ConditionExpr, b: &ConditionExpr) -> bool {
 }
 
 pub fn same_skeleton(a: &ConditionExpr, b: &ConditionExpr) -> bool {
-    same_skeleton_nnf(&to_nnf(a), &to_nnf(b))
+    same_skeleton_nnf(&to_nnf(a), &to_nnf(b), 0)
 }
 
 fn split_root_suffix(r: &str) -> (&str, &str) {
@@ -2084,6 +2587,28 @@ pub fn detect_replacement(
     if old.kind != new.kind {
         return None;
     }
+    if let (
+        ConditionExpr::Compare {
+            op: oa @ (CompareOp::In | CompareOp::NotIn),
+            left: la,
+            right: ra,
+        },
+        ConditionExpr::Compare {
+            op: ob,
+            left: lb,
+            right: rb,
+        },
+    ) = (&old.expr, &new.expr)
+        && oa == ob
+        && eq_nnf(la, rb)
+        && eq_nnf(ra, lb)
+        && !eq_nnf(la, ra)
+    {
+        return Some(ReplacementDelta {
+            old_refs: vec![old.raw.clone()],
+            new_refs: vec![new.raw.clone()],
+        });
+    }
     let eligible = old.consequence_hash == new.consequence_hash
         || (old.kind == ConditionKind::Guard && old.action == new.action)
         || same_skeleton(&old.expr, &new.expr);
@@ -2141,6 +2666,14 @@ pub fn detect_replacement(
                 new_refs: vec![nb.clone()],
             });
         }
+        // Catch strict-to-loose equality loosening (`===` -> `==`, `!==` -> `!=`) on coercible operands,
+        // including inside compound logical expressions (e.g. `ok && a === 0` -> `ok && a == 0`).
+        if has_strictness_loosening_nnf(&to_nnf(&old.expr), &to_nnf(&new.expr), 0) {
+            return Some(ReplacementDelta {
+                old_refs: vec![old.raw.clone()],
+                new_refs: vec![new.raw.clone()],
+            });
+        }
         return None;
     }
 
@@ -2170,11 +2703,14 @@ pub struct BoolWitness {
 const MAX_WITNESS_ATOMS: usize = 6;
 const MAX_WITNESS_ATOM_CHARS: usize = 40;
 
-fn has_logical_or_not(expr: &ConditionExpr) -> bool {
+fn has_logical_or_not(expr: &ConditionExpr, depth: usize) -> bool {
+    if depth >= super::MAX_AST_DEPTH {
+        return false;
+    }
     match expr {
         ConditionExpr::Logical { .. } | ConditionExpr::Not(_) => true,
         ConditionExpr::Compare { left, right, .. } => {
-            has_logical_or_not(left) || has_logical_or_not(right)
+            has_logical_or_not(left, depth + 1) || has_logical_or_not(right, depth + 1)
         }
         _ => false,
     }
@@ -2188,13 +2724,85 @@ fn is_compare_complement(
     lb: &ConditionExpr,
     rb: &ConditionExpr,
 ) -> bool {
+    // Float NaN breaks ordered complements (NaN makes both `x > 5` and `x <= 5` false).
+    if is_range_op(oa) {
+        let is_int_safe = |e: &ConditionExpr| {
+            is_integer_domain_expr(e) || matches!(e, ConditionExpr::Number { is_int: true, .. })
+        };
+        if !(is_int_safe(la) && is_int_safe(ra)) {
+            return false;
+        }
+    }
     let comp = strict_complement(oa);
     let same_dir = comp == ob && eq_nnf(la, lb) && eq_nnf(ra, rb);
     let swapped = swap_op_opt(comp) == Some(ob) && eq_nnf(la, rb) && eq_nnf(ra, lb);
     same_dir || swapped
 }
 
-fn format_witness_subexpr(expr: &ConditionExpr) -> Option<String> {
+/// Returns a concrete distinguishing boundary assignment (e.g. `"x = 10"`) when
+/// a single ordered comparison flips inclusivity (`<` <-> `<=` or `>` <-> `>=`)
+/// on the same expression and numeric literal.
+pub fn find_boundary_witness(old: &ConditionExpr, new: &ConditionExpr) -> Option<String> {
+    let o = to_nnf(old);
+    let n = to_nnf(new);
+    let (
+        ConditionExpr::Compare {
+            op: oa,
+            left: la,
+            right: ra,
+        },
+        ConditionExpr::Compare {
+            op: ob,
+            left: lb,
+            right: rb,
+        },
+    ) = (&o, &n)
+    else {
+        return None;
+    };
+    let (lhs_a, oa_c, raw_a, val_a) = canon_num_compare(*oa, la, ra)?;
+    let (lhs_b, ob_c, _, val_b) = canon_num_compare(*ob, lb, rb)?;
+    if !eq_nnf(lhs_a, lhs_b) || val_a != val_b || !is_inclusivity_tweak(oa_c, ob_c) {
+        return None;
+    }
+    let label = expr_ident_label(lhs_a);
+    (!label.is_empty()).then(|| format!("{label} = {raw_a}"))
+}
+
+fn is_member_prefix(prefix: &str, path: &str) -> bool {
+    path.strip_prefix(prefix).is_some_and(|rest| {
+        rest.starts_with('.') || rest.starts_with("?.") || rest.starts_with('[')
+    })
+}
+
+fn root_receiver(r: &str) -> &str {
+    let root = split_root_suffix(r).0;
+    root.split('[').next().unwrap_or(root)
+}
+
+fn atom_has_other_or_subscript(expr: &ConditionExpr, label: &str) -> bool {
+    if label.contains('[') {
+        return true;
+    }
+    matches!(expr, ConditionExpr::Other { .. })
+        || matches!(
+            expr,
+            ConditionExpr::Compare { left, right, .. }
+                if matches!(left.as_ref(), ConditionExpr::Other { refs, .. } if !refs.is_empty())
+                    || matches!(right.as_ref(), ConditionExpr::Other { refs, .. } if !refs.is_empty())
+        )
+}
+
+fn is_valid_witness_mask(mask: u64, prefix_deps: &[(usize, usize)]) -> bool {
+    prefix_deps
+        .iter()
+        .all(|&(i, j)| !((((mask >> i) & 1) == 0) && (((mask >> j) & 1) == 1)))
+}
+
+fn format_witness_subexpr(expr: &ConditionExpr, depth: usize) -> Option<String> {
+    if depth >= super::MAX_AST_DEPTH {
+        return None;
+    }
     match expr {
         ConditionExpr::MemberOrIdent(s) => (!s.contains('\n')).then(|| s.clone()),
         ConditionExpr::Number { raw, .. } => Some(raw.clone()),
@@ -2203,8 +2811,8 @@ fn format_witness_subexpr(expr: &ConditionExpr) -> Option<String> {
             && normalized.chars().count() <= MAX_WITNESS_ATOM_CHARS)
             .then(|| normalized.clone()),
         ConditionExpr::Compare { op, left, right } => {
-            let l = format_witness_subexpr(left)?;
-            let r = format_witness_subexpr(right)?;
+            let l = format_witness_subexpr(left, depth + 1)?;
+            let r = format_witness_subexpr(right, depth + 1)?;
             let s = format!("{l} {} {r}", op_str(*op));
             (!s.contains('\n') && s.chars().count() <= MAX_WITNESS_ATOM_CHARS).then_some(s)
         }
@@ -2221,7 +2829,7 @@ fn format_witness_atom(expr: &ConditionExpr) -> Option<String> {
         ConditionExpr::Other { normalized, .. } => (!normalized.contains('\n')
             && normalized.chars().count() <= MAX_WITNESS_ATOM_CHARS)
             .then(|| normalized.clone()),
-        ConditionExpr::Compare { .. } => format_witness_subexpr(expr),
+        ConditionExpr::Compare { .. } => format_witness_subexpr(expr, 0),
         _ => None,
     }
 }
@@ -2255,13 +2863,17 @@ fn collect_witness_atoms(
     expr: &ConditionExpr,
     atoms: &mut Vec<ConditionExpr>,
     labels: &mut Vec<String>,
+    depth: usize,
 ) -> Option<()> {
+    if depth >= super::MAX_AST_DEPTH {
+        return None;
+    }
     match expr {
         ConditionExpr::Bool(_) => Some(()),
-        ConditionExpr::Not(inner) => collect_witness_atoms(inner, atoms, labels),
+        ConditionExpr::Not(inner) => collect_witness_atoms(inner, atoms, labels, depth + 1),
         ConditionExpr::Logical { left, right, .. } => {
-            collect_witness_atoms(left, atoms, labels)?;
-            collect_witness_atoms(right, atoms, labels)
+            collect_witness_atoms(left, atoms, labels, depth + 1)?;
+            collect_witness_atoms(right, atoms, labels, depth + 1)
         }
         ConditionExpr::Number { .. } => None,
         ConditionExpr::MemberOrIdent(_)
@@ -2281,13 +2893,21 @@ fn collect_witness_atoms(
     }
 }
 
-fn eval_witness_bool(expr: &ConditionExpr, atoms: &[ConditionExpr], mask: u64) -> Option<bool> {
+fn eval_witness_bool(
+    expr: &ConditionExpr,
+    atoms: &[ConditionExpr],
+    mask: u64,
+    depth: usize,
+) -> Option<bool> {
+    if depth >= super::MAX_AST_DEPTH {
+        return None;
+    }
     match expr {
         ConditionExpr::Bool(b) => Some(*b),
-        ConditionExpr::Not(inner) => eval_witness_bool(inner, atoms, mask).map(|v| !v),
+        ConditionExpr::Not(inner) => eval_witness_bool(inner, atoms, mask, depth + 1).map(|v| !v),
         ConditionExpr::Logical { op, left, right } => {
-            let l = eval_witness_bool(left, atoms, mask)?;
-            let r = eval_witness_bool(right, atoms, mask)?;
+            let l = eval_witness_bool(left, atoms, mask, depth + 1)?;
+            let r = eval_witness_bool(right, atoms, mask, depth + 1)?;
             Some(match op {
                 LogicalOp::And => l && r,
                 LogicalOp::Or => l || r,
@@ -2305,6 +2925,7 @@ fn prune_dont_care_keep_mask(
     old: &ConditionExpr,
     new: &ConditionExpr,
     atoms: &[ConditionExpr],
+    prefix_deps: &[(usize, usize)],
     best_mask: u64,
     target_old: bool,
     target_new: bool,
@@ -2323,11 +2944,11 @@ fn prune_dont_care_keep_mask(
         }
         let fixed_bits = best_mask & keep;
         let all_match = (0..(1u64 << n)).all(|cand| {
-            if (cand & keep) != fixed_bits {
+            if (cand & keep) != fixed_bits || !is_valid_witness_mask(cand, prefix_deps) {
                 return true;
             }
-            eval_witness_bool(old, atoms, cand) == Some(target_old)
-                && eval_witness_bool(new, atoms, cand) == Some(target_new)
+            eval_witness_bool(old, atoms, cand, 0) == Some(target_old)
+                && eval_witness_bool(new, atoms, cand, 0) == Some(target_new)
         });
         if all_match {
             best_keep = keep;
@@ -2338,20 +2959,28 @@ fn prune_dont_care_keep_mask(
 }
 
 pub fn find_boolean_witness(old: &ConditionExpr, new: &ConditionExpr) -> Option<BoolWitness> {
-    if !has_logical_or_not(old) && !has_logical_or_not(new) {
+    if !has_logical_or_not(old, 0) && !has_logical_or_not(new, 0) {
         return None;
     }
     let mut atoms = Vec::new();
     let mut labels = Vec::new();
-    collect_witness_atoms(old, &mut atoms, &mut labels)?;
-    collect_witness_atoms(new, &mut atoms, &mut labels)?;
+    collect_witness_atoms(old, &mut atoms, &mut labels, 0)?;
+    collect_witness_atoms(new, &mut atoms, &mut labels, 0)?;
     if atoms.is_empty() || atoms.len() > MAX_WITNESS_ATOMS {
         return None;
     }
-    // Reject conflicting atom pairs sharing refs (e.g. x > 0 and x < 0, or user && user !== null).
+    // Reject conflicting atom pairs sharing refs (e.g. x > 0 and x < 0, or user && user !== null),
+    // or pairs sharing a root receiver when at least one is `Other` or subscripted (`[`).
     for (i, atom_i) in atoms.iter().enumerate() {
         let refs_i = expr_refs(atom_i);
-        for atom_j in atoms.iter().skip(i + 1) {
+        let roots_i: HashSet<&str> = refs_i
+            .iter()
+            .map(|r| root_receiver(r))
+            .filter(|r| !r.is_empty())
+            .collect();
+        let other_or_sub_i = atom_has_other_or_subscript(atom_i, &labels[i]);
+        for (j, atom_j) in atoms.iter().enumerate().skip(i + 1) {
+            let refs_j = expr_refs(atom_j);
             let conflicts = match (atom_i, atom_j) {
                 (ConditionExpr::Compare { .. }, ConditionExpr::Compare { .. }) => true,
                 (ConditionExpr::MemberOrIdent(_), ConditionExpr::Compare { left, right, .. })
@@ -2360,8 +2989,38 @@ pub fn find_boolean_witness(old: &ConditionExpr, new: &ConditionExpr) -> Option<
                 }
                 _ => false,
             };
-            if conflicts && !refs_i.is_disjoint(&expr_refs(atom_j)) {
+            if conflicts && !refs_i.is_disjoint(&refs_j) {
                 return None;
+            }
+            if (other_or_sub_i || atom_has_other_or_subscript(atom_j, &labels[j]))
+                && refs_j.iter().any(|r| {
+                    let root = root_receiver(r);
+                    !root.is_empty() && roots_i.contains(root)
+                })
+            {
+                return None;
+            }
+        }
+    }
+    // Record (prefix, member) pairs so masks with prefix=false and member=true are rejected.
+    let mut prefix_deps: Vec<(usize, usize)> = Vec::new();
+    for (i, atom_i) in atoms.iter().enumerate() {
+        let ConditionExpr::MemberOrIdent(pi) = atom_i else {
+            continue;
+        };
+        for (j, atom_j) in atoms.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            let dep = match atom_j {
+                ConditionExpr::MemberOrIdent(pj) => is_member_prefix(pi, pj),
+                ConditionExpr::Compare { .. } => {
+                    expr_refs(atom_j).iter().any(|r| is_member_prefix(pi, r))
+                }
+                _ => false,
+            };
+            if dep {
+                prefix_deps.push((i, j));
             }
         }
     }
@@ -2369,8 +3028,11 @@ pub fn find_boolean_witness(old: &ConditionExpr, new: &ConditionExpr) -> Option<
     type WitnessRank = (bool, usize, Vec<bool>);
     let mut best: Option<(WitnessRank, u64, bool, bool)> = None;
     for mask in 0..(1u64 << n) {
-        let old_res = eval_witness_bool(old, &atoms, mask)?;
-        let new_res = eval_witness_bool(new, &atoms, mask)?;
+        if !is_valid_witness_mask(mask, &prefix_deps) {
+            continue;
+        }
+        let old_res = eval_witness_bool(old, &atoms, mask, 0)?;
+        let new_res = eval_witness_bool(new, &atoms, mask, 0)?;
         if old_res == new_res {
             continue;
         }
@@ -2386,7 +3048,15 @@ pub fn find_boolean_witness(old: &ConditionExpr, new: &ConditionExpr) -> Option<
     }
     let (_, best_mask, old_result, new_result) = best?;
     let keep_mask = if n >= 3 {
-        prune_dont_care_keep_mask(old, new, &atoms, best_mask, old_result, new_result)
+        prune_dont_care_keep_mask(
+            old,
+            new,
+            &atoms,
+            &prefix_deps,
+            best_mask,
+            old_result,
+            new_result,
+        )
     } else {
         (1u64 << n) - 1
     };

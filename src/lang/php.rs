@@ -1,10 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use tree_sitter::{Node, Tree};
 
 use crate::ir::{
-    ArithOpInfo, ConditionInfo, Export, FileSemantics, Import, PrimitiveKind, Symbol, SymbolKind,
-    Visibility, fnv1a_64_str, fnv1a_64_tokens,
+    ArithOpInfo, ConditionInfo, Export, FileSemantics, Import, PrimitiveKind, SelectionInfo,
+    Symbol, SymbolKind, Visibility, fnv1a_64_str, fnv1a_64_tokens,
 };
 
 use super::{
@@ -24,12 +24,14 @@ struct BodyStats {
     error_handler_count: u32,
     conditions: Vec<ConditionInfo>,
     arith_ops: Vec<ArithOpInfo>,
+    selections: Vec<SelectionInfo>,
+    consumed_selection_spans: HashSet<(usize, usize)>,
 }
 
 #[derive(Clone, Default)]
 struct PhpCtx {
     vars: HashMap<String, LocalVarKind>,
-    sql_vars: std::collections::HashSet<String>,
+    sql_vars: HashSet<String>,
     class_auth_guards: u16,
 }
 
@@ -112,7 +114,7 @@ fn walk_statements(
             "const_declaration" => {
                 record_php_consts(child, bytes, ctx);
                 let mut dummy = BodyStats::default();
-                scan_node_for_stats(child, bytes, in_test, &mut dummy, ctx, sem);
+                scan_node_for_stats(child, bytes, in_test, &mut dummy, ctx, sem, 0);
             }
             "function_definition" => {
                 let mut fn_ctx = ctx.clone();
@@ -131,12 +133,12 @@ fn walk_statements(
                     && !try_extract_pest_test(expr, bytes, in_test, owner, ctx, sem)
                 {
                     let mut dummy = BodyStats::default();
-                    scan_node_for_stats(expr, bytes, in_test, &mut dummy, ctx, sem);
+                    scan_node_for_stats(expr, bytes, in_test, &mut dummy, ctx, sem, 0);
                 }
             }
             "try_statement" | "if_statement" | "return_statement" | "property_declaration" => {
                 let mut dummy = BodyStats::default();
-                scan_node_for_stats(child, bytes, in_test, &mut dummy, ctx, sem);
+                scan_node_for_stats(child, bytes, in_test, &mut dummy, ctx, sem, 0);
             }
             _ => {}
         }
@@ -244,7 +246,7 @@ fn extract_function(
     let signature = extract_signature(node, body, bytes);
     let mut stats = BodyStats::default();
     let (tokens, body_hash) = if let Some(b) = body {
-        scan_body_stats(b, bytes, in_test || is_test_fn, &mut stats, ctx, sem);
+        scan_body_stats(b, bytes, in_test || is_test_fn, &mut stats, ctx, sem, 0);
         let t = collect_normalized_tokens(b, bytes);
         let h = fnv1a_64_tokens(&t);
         (t, h)
@@ -281,7 +283,7 @@ fn extract_function(
         error_handler_count: stats.error_handler_count,
         conditions: stats.conditions,
         arith_ops: stats.arith_ops,
-        selections: Vec::new(),
+        selections: stats.selections,
         api_surface: None,
     });
 }
@@ -322,7 +324,7 @@ fn extract_method(
     let signature = extract_signature(node, body, bytes);
     let mut stats = BodyStats::default();
     let (tokens, body_hash) = if let Some(b) = body {
-        scan_body_stats(b, bytes, in_test || is_test_method, &mut stats, ctx, sem);
+        scan_body_stats(b, bytes, in_test || is_test_method, &mut stats, ctx, sem, 0);
         let t = collect_normalized_tokens(b, bytes);
         let h = fnv1a_64_tokens(&t);
         (t, h)
@@ -353,7 +355,7 @@ fn extract_method(
         error_handler_count: stats.error_handler_count,
         conditions: stats.conditions,
         arith_ops: stats.arith_ops,
-        selections: Vec::new(),
+        selections: stats.selections,
         api_surface: None,
     });
 }
@@ -427,7 +429,7 @@ fn try_extract_pest_test(
     let mut stats = BodyStats::default();
     let cb = arg_nodes[1];
     let mut cb_ctx = ctx.clone();
-    scan_node_for_stats(cb, bytes, true, &mut stats, &mut cb_ctx, sem);
+    scan_node_for_stats(cb, bytes, true, &mut stats, &mut cb_ctx, sem, 0);
     let tokens = collect_normalized_tokens(cb, bytes);
     let body_hash = fnv1a_64_tokens(&tokens);
     let signature = format!("{callee}('{title}')");
@@ -449,7 +451,7 @@ fn try_extract_pest_test(
         error_handler_count: stats.error_handler_count,
         conditions: stats.conditions,
         arith_ops: stats.arith_ops,
-        selections: Vec::new(),
+        selections: stats.selections,
         api_surface: None,
     });
     true
@@ -473,10 +475,27 @@ fn method_visibility(node: Node<'_>, bytes: &[u8]) -> Visibility {
 fn has_test_attribute(node: Node<'_>, bytes: &[u8]) -> bool {
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
-        if child.kind() == "attribute_list" {
-            let txt = node_text(child, bytes);
-            if txt.contains("Test") {
-                return true;
+        if child.kind() != "attribute_list" {
+            continue;
+        }
+        let mut lc = child.walk();
+        for group in child.named_children(&mut lc) {
+            if group.kind() != "attribute_group" {
+                continue;
+            }
+            let mut gc = group.walk();
+            for attr in group.named_children(&mut gc) {
+                if attr.kind() != "attribute" {
+                    continue;
+                }
+                let name = attr
+                    .named_child(0)
+                    .map(|n| node_text(n, bytes).trim())
+                    .unwrap_or("");
+                let short = name.rsplit('\\').next().unwrap_or(name);
+                if short == "Test" || short == "TestCase" {
+                    return true;
+                }
             }
         }
     }
@@ -502,8 +521,7 @@ fn count_auth_attributes(node: Node<'_>, bytes: &[u8]) -> u16 {
                 }
                 let txt = normalize_ws(node_text(attr, bytes));
                 let name = attr
-                    .child_by_field_name("name")
-                    .or_else(|| attr.named_child(0))
+                    .named_child(0)
                     .map(|n| node_text(n, bytes))
                     .unwrap_or("");
                 let short = name.rsplit('\\').next().unwrap_or(name);
@@ -539,10 +557,14 @@ fn scan_body_stats(
     stats: &mut BodyStats,
     ctx: &mut PhpCtx,
     sem: &mut FileSemantics,
+    depth: usize,
 ) {
+    if depth >= super::MAX_AST_DEPTH {
+        return;
+    }
     let mut cursor = body.walk();
     for child in body.named_children(&mut cursor) {
-        scan_node_for_stats(child, bytes, in_test, stats, ctx, sem);
+        scan_node_for_stats(child, bytes, in_test, stats, ctx, sem, depth);
     }
 }
 
@@ -553,25 +575,47 @@ fn scan_node_for_stats(
     stats: &mut BodyStats,
     ctx: &mut PhpCtx,
     sem: &mut FileSemantics,
+    depth: usize,
 ) {
+    if depth >= super::MAX_AST_DEPTH {
+        return;
+    }
     if !in_test {
-        expr::scan_arith_node(node, bytes, &mut stats.arith_ops);
+        expr::scan_selection_node(
+            node,
+            bytes,
+            &mut stats.selections,
+            &mut stats.consumed_selection_spans,
+        );
+        if !expr::is_within_consumed_spans(node, &stats.consumed_selection_spans) {
+            expr::scan_arith_node(node, bytes, &mut stats.arith_ops);
+        }
     }
     match node.kind() {
         "anonymous_function" | "arrow_function" => {
             let saved_guards = stats.guard_count;
             let saved_conds = stats.conditions.len();
             let saved_arith = stats.arith_ops.len();
+            let saved_sel = stats.selections.len();
             let mut inner_ctx = ctx.clone();
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
                 if !is_comment_kind(child.kind()) {
-                    scan_node_for_stats(child, bytes, in_test, stats, &mut inner_ctx, sem);
+                    scan_node_for_stats(
+                        child,
+                        bytes,
+                        in_test,
+                        stats,
+                        &mut inner_ctx,
+                        sem,
+                        depth + 1,
+                    );
                 }
             }
             stats.guard_count = saved_guards;
             stats.conditions.truncate(saved_conds);
             stats.arith_ops.truncate(saved_arith);
+            stats.selections.truncate(saved_sel);
             return;
         }
         "assignment_expression" => {
@@ -633,7 +677,7 @@ fn scan_node_for_stats(
                 } else if !empty {
                     stats.error_handler_count += 1;
                 }
-                scan_body_stats(body, bytes, in_test, stats, ctx, sem);
+                scan_body_stats(body, bytes, in_test, stats, ctx, sem, depth + 1);
             }
             return;
         }
@@ -699,7 +743,7 @@ fn scan_node_for_stats(
                 ));
             }
         }
-        "member_call_expression" | "scoped_call_expression" => {
+        "member_call_expression" | "nullsafe_member_call_expression" | "scoped_call_expression" => {
             check_php_method_call(node, bytes, in_test, ctx, sem);
             if let Some(name_node) = node.child_by_field_name("name") {
                 let name = node_text(name_node, bytes);
@@ -738,7 +782,7 @@ fn scan_node_for_stats(
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         if !is_comment_kind(child.kind()) {
-            scan_node_for_stats(child, bytes, in_test, stats, ctx, sem);
+            scan_node_for_stats(child, bytes, in_test, stats, ctx, sem, depth + 1);
         }
     }
 }
@@ -947,11 +991,107 @@ fn is_php_static_or_placeholder(
     }
 }
 
+fn split_top_level_args(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut in_quote: Option<u8> = None;
+    let mut start = 0usize;
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+        } else {
+            match b {
+                b'\'' | b'"' => in_quote = Some(b),
+                b'(' | b'[' => depth += 1,
+                b')' | b']' => depth = depth.saturating_sub(1),
+                b',' if depth == 0 => {
+                    out.push(s[start..i].trim());
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+fn is_php_marker_lit(tok: &str) -> bool {
+    let t = tok.trim();
+    let inner = if let Some(r) = t.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        r
+    } else if let Some(r) = t.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        r
+    } else {
+        return false;
+    };
+    matches!(inner, "?" | "%s")
+        || (inner.starts_with('$')
+            && inner.len() >= 2
+            && inner[1..].bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_php_array_fill_placeholder(s: &str) -> bool {
+    let Some(rest) = s
+        .strip_prefix("array_fill(")
+        .and_then(|r| r.strip_suffix(')'))
+    else {
+        return false;
+    };
+    let args = split_top_level_args(rest);
+    args.len() >= 3 && is_php_marker_lit(args[2])
+}
+
 fn is_php_placeholder_expr(text: &str) -> bool {
     let s = normalize_ws(text).to_ascii_lowercase();
-    (s.contains("array_fill") && s.contains('?'))
-        || (s.contains("str_repeat") && s.contains('?'))
-        || (s.contains("implode(") && s.contains('?'))
+    if is_php_array_fill_placeholder(&s) {
+        return true;
+    }
+    if let Some(rest) = s
+        .strip_prefix("str_repeat(")
+        .and_then(|r| r.strip_suffix(')'))
+    {
+        let args = split_top_level_args(rest);
+        if let Some(first) = args.first()
+            && !first.contains('$')
+            && (first.contains('?') || first.contains("%s"))
+        {
+            return true;
+        }
+        return false;
+    }
+    if let Some(rest) = s.strip_prefix("implode(").and_then(|r| r.strip_suffix(')')) {
+        let args = split_top_level_args(rest);
+        let Some(&arr) = args.get(1).or_else(|| args.first()) else {
+            return false;
+        };
+        if is_php_array_fill_placeholder(arr) {
+            return true;
+        }
+        if let Some(inner) = arr
+            .strip_prefix('[')
+            .and_then(|r| r.strip_suffix(']'))
+            .or_else(|| arr.strip_prefix("array(").and_then(|r| r.strip_suffix(')')))
+        {
+            let elems = split_top_level_args(inner);
+            return !elems.is_empty() && elems.iter().all(|e| is_php_marker_lit(e));
+        }
+        return is_placeholder_expr(arr.trim_start_matches('$'));
+    }
+    false
 }
 
 fn flatten_php_concat<'a>(node: Node<'a>, bytes: &'a [u8], out: &mut Vec<Node<'a>>) -> bool {
@@ -1357,6 +1497,40 @@ fn check_php_method_call(
     }
 }
 
+fn php_array_disables_allowed_classes(node: Node<'_>, bytes: &[u8]) -> bool {
+    let arr = unwrap_php_parens(node);
+    if arr.kind() != "array_creation_expression" {
+        return false;
+    }
+    let mut disabled = false;
+    let mut cursor = arr.walk();
+    for elem in arr.named_children(&mut cursor) {
+        if is_comment_kind(elem.kind()) {
+            continue;
+        }
+        if elem.kind() != "array_element_initializer" {
+            disabled = false;
+            continue;
+        }
+        let mut ec = elem.walk();
+        let has_unpack = elem
+            .named_children(&mut ec)
+            .any(|c| c.kind() == "variadic_unpacking");
+        if has_unpack {
+            disabled = false;
+            continue;
+        }
+        if let (Some(key), Some(val)) = php_array_kv(elem, bytes)
+            && key == "allowed_classes"
+        {
+            let v = unwrap_php_parens(val);
+            disabled =
+                v.kind() == "boolean" && node_text(v, bytes).trim().eq_ignore_ascii_case("false");
+        }
+    }
+    disabled
+}
+
 fn check_php_fn_call(
     call: Node<'_>,
     bytes: &[u8],
@@ -1397,6 +1571,53 @@ fn check_php_fn_call(
                 normalize_ws(node_text(call, bytes)),
             ));
         }
+    }
+
+    // SqlInterpolation: procedural mysqli_query($conn, $sql) / pg_query($conn, $sql)
+    if matches!(bare, "mysqli_query" | "pg_query")
+        && let Some(&sql_arg) = args.get(1)
+        && matches!(
+            classify_php_expr(sql_arg, bytes, &ctx.vars),
+            LocalVarKind::DynamicSql
+        )
+    {
+        sem.primitives.push(make_primitive(
+            PrimitiveKind::SqlInterpolation,
+            node_span(call),
+            in_test,
+            normalize_ws(node_text(call, bytes)),
+        ));
+    }
+
+    // UnsafeEval: eval($expr) (parsed as function_call_expression in tree-sitter-php)
+    if bare.eq_ignore_ascii_case("eval")
+        && let Some(&expr) = args.first()
+        && !matches!(
+            classify_php_expr(expr, bytes, &ctx.vars),
+            LocalVarKind::StaticLiteral
+        )
+    {
+        sem.primitives.push(make_primitive(
+            PrimitiveKind::UnsafeEval,
+            node_span(call),
+            in_test,
+            normalize_ws(node_text(call, bytes)),
+        ));
+    }
+
+    // UnsafeDeserialization: unserialize($data) unless 2nd arg sets 'allowed_classes' => false
+    if bare.eq_ignore_ascii_case("unserialize")
+        && !args.is_empty()
+        && !args
+            .get(1)
+            .is_some_and(|opts| php_array_disables_allowed_classes(*opts, bytes))
+    {
+        sem.primitives.push(make_primitive(
+            PrimitiveKind::UnsafeDeserialization,
+            node_span(call),
+            in_test,
+            normalize_ws(node_text(call, bytes)),
+        ));
     }
 
     // CommandInjection (PHP 7.4+ `proc_open([...])` with an argv array bypasses the shell).

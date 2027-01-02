@@ -570,6 +570,17 @@ fn split_lines_with_offsets(text: &str) -> Vec<RawLine<'_>> {
     lines
 }
 
+/// Return true when a finding anchors to the old file version (deleted file,
+/// old-only context line, or removed public export) rather than the new file.
+pub(crate) fn is_old_side_finding(change: &str, f: &Finding) -> bool {
+    change == "D"
+        || f.context
+            .as_ref()
+            .is_some_and(|c| c.old_line.is_some() && c.new_line.is_none())
+        || (f.rule_id == "public-api-changed"
+            && (f.message.contains("removed") || f.message.contains("without re-export")))
+}
+
 /// Build unified diff rows with 3 context lines and inline finding banners.
 pub fn build_file_diff(
     old_bytes: Option<&[u8]>,
@@ -606,21 +617,43 @@ pub fn build_file_diff(
     let old_lines = split_lines_with_offsets(&old_text);
     let new_lines = split_lines_with_offsets(&new_text);
 
-    // Map findings by target line (new-side 1-indexed line). File-level findings go at top.
-    let mut file_level_findings: Vec<(usize, &Finding)> = Vec::new();
-    let mut line_findings: HashMap<usize, Vec<(usize, &Finding)>> = HashMap::new();
+    let mut emitted_findings = vec![false; findings.len()];
+
+    // Map findings by target line: old-side findings attach to Removed rows via old_line,
+    // new-side findings attach to Context/Added rows via new_line. File-level findings go at top.
+    let change = if is_deleted_file { "D" } else { "M" };
+    let mut file_level_findings: Vec<(usize, &Finding, bool)> = Vec::new();
+    let mut new_line_findings: HashMap<usize, Vec<(usize, &Finding)>> = HashMap::new();
+    let mut old_line_findings: HashMap<usize, Vec<(usize, &Finding)>> = HashMap::new();
     for (idx, f) in findings.iter().enumerate() {
-        match f.line {
-            Some(line) if line > 0 => {
-                line_findings.entry(line).or_default().push((idx, f));
+        let is_old = is_old_side_finding(change, f);
+        if is_old {
+            let target_line = f.context.as_ref().and_then(|c| c.old_line).or(f.line);
+            match target_line {
+                Some(line) if line > 0 => {
+                    old_line_findings.entry(line).or_default().push((idx, f));
+                }
+                _ => {
+                    emitted_findings[idx] = true;
+                    file_level_findings.push((idx, f, true));
+                }
             }
-            _ => file_level_findings.push((idx, f)),
+        } else {
+            match f.line {
+                Some(line) if line > 0 => {
+                    new_line_findings.entry(line).or_default().push((idx, f));
+                }
+                _ => {
+                    emitted_findings[idx] = true;
+                    file_level_findings.push((idx, f, false));
+                }
+            }
         }
     }
 
     let mut rows = Vec::new();
-    for (idx, f) in file_level_findings {
-        rows.push(make_finding_banner(idx, f, None));
+    for (idx, f, is_old) in file_level_findings {
+        rows.push(make_finding_banner(idx, f, None, is_old));
     }
 
     if old_text == new_text {
@@ -678,7 +711,6 @@ pub fn build_file_diff(
     }
 
     let mut hunks = Vec::with_capacity(groups.len());
-    let mut emitted_findings = vec![false; findings.len()];
 
     for (hunk_idx, edits) in groups.into_iter().enumerate() {
         let first = edits[0];
@@ -726,10 +758,10 @@ pub fn build_file_diff(
                 let ol = &old_lines[cur_old];
                 let nl = &new_lines[cur_new];
                 let new_no = cur_new + 1;
-                if let Some(fs) = line_findings.get(&new_no) {
+                if let Some(fs) = new_line_findings.get(&new_no) {
                     for &(f_idx, f) in fs {
                         emitted_findings[f_idx] = true;
-                        rows.push(make_finding_banner(f_idx, f, Some(hunk_idx)));
+                        rows.push(make_finding_banner(f_idx, f, Some(hunk_idx), false));
                     }
                 }
                 patch_lines.push(PatchLine {
@@ -756,6 +788,12 @@ pub fn build_file_diff(
             while cur_old < e_old_e {
                 let ol = &old_lines[cur_old];
                 let old_no = cur_old + 1;
+                if let Some(fs) = old_line_findings.get(&old_no) {
+                    for &(f_idx, f) in fs {
+                        emitted_findings[f_idx] = true;
+                        rows.push(make_finding_banner(f_idx, f, Some(hunk_idx), true));
+                    }
+                }
                 patch_lines.push(PatchLine {
                     kind: PatchLineKind::Removed,
                     text: ol.text.to_string(),
@@ -778,10 +816,10 @@ pub fn build_file_diff(
             while cur_new < e_new_e {
                 let nl = &new_lines[cur_new];
                 let new_no = cur_new + 1;
-                if let Some(fs) = line_findings.get(&new_no) {
+                if let Some(fs) = new_line_findings.get(&new_no) {
                     for &(f_idx, f) in fs {
                         emitted_findings[f_idx] = true;
-                        rows.push(make_finding_banner(f_idx, f, Some(hunk_idx)));
+                        rows.push(make_finding_banner(f_idx, f, Some(hunk_idx), false));
                     }
                 }
                 patch_lines.push(PatchLine {
@@ -807,10 +845,10 @@ pub fn build_file_diff(
         while cur_old < win_old_end && cur_new < win_new_end {
             let nl = &new_lines[cur_new];
             let new_no = cur_new + 1;
-            if let Some(fs) = line_findings.get(&new_no) {
+            if let Some(fs) = new_line_findings.get(&new_no) {
                 for &(f_idx, f) in fs {
                     emitted_findings[f_idx] = true;
-                    rows.push(make_finding_banner(f_idx, f, Some(hunk_idx)));
+                    rows.push(make_finding_banner(f_idx, f, Some(hunk_idx), false));
                 }
             }
             patch_lines.push(PatchLine {
@@ -845,8 +883,13 @@ pub fn build_file_diff(
     // Any findings on lines outside changed hunks still surface at the top of the file view.
     let mut extra_banners = Vec::new();
     for (idx, f) in findings.iter().enumerate() {
-        if f.line.is_some() && !emitted_findings[idx] {
-            extra_banners.push(make_finding_banner(idx, f, None));
+        if !emitted_findings[idx] {
+            extra_banners.push(make_finding_banner(
+                idx,
+                f,
+                None,
+                is_old_side_finding(change, f),
+            ));
         }
     }
     if !extra_banners.is_empty() {
@@ -867,21 +910,31 @@ pub fn build_file_diff(
     }
 }
 
-fn make_finding_banner(finding_idx: usize, f: &Finding, hunk_index: Option<usize>) -> DiffRow {
+fn make_finding_banner(
+    finding_idx: usize,
+    f: &Finding,
+    hunk_index: Option<usize>,
+    is_old: bool,
+) -> DiffRow {
     let badge = match f.severity {
         Severity::High => "HIGH",
         Severity::Medium => "MED",
         Severity::Info => "INFO",
     };
-    let loc = f.line.map(|l| format!("L{l} ")).unwrap_or_default();
+    let display_line = if is_old {
+        f.context.as_ref().and_then(|c| c.old_line).or(f.line)
+    } else {
+        f.line
+    };
+    let loc = display_line.map(|l| format!("L{l} ")).unwrap_or_default();
     DiffRow {
         kind: DiffRowKind::FindingBanner(f.severity, f.kind),
-        old_line: None,
-        new_line: f.line,
+        old_line: if is_old { display_line } else { None },
+        new_line: if is_old { None } else { display_line },
         text: format!("[{badge}] {loc}{}: {}", f.rule_id, f.message),
         hunk_index,
         byte_range: None,
-        is_old_side: false,
+        is_old_side: is_old,
         finding_index: Some(finding_idx),
     }
 }

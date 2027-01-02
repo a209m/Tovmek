@@ -3,8 +3,8 @@ use std::collections::{HashMap, HashSet};
 use tree_sitter::{Node, Tree};
 
 use crate::ir::{
-    ArithOpInfo, ConditionInfo, Export, FileSemantics, Import, PrimitiveKind, SelectionInfo,
-    Symbol, SymbolKind, Visibility, fnv1a_64_str, fnv1a_64_tokens,
+    ApiParam, ApiSurface, ArithOpInfo, ConditionInfo, Export, FileSemantics, Import, ParamPassMode,
+    PrimitiveKind, SelectionInfo, Symbol, SymbolKind, Visibility, fnv1a_64_str, fnv1a_64_tokens,
 };
 use crate::lang::{
     LocalVarKind, all_non_comment_named_children, collect_normalized_tokens,
@@ -17,6 +17,7 @@ use crate::lang::{
 #[derive(Default)]
 struct BodyStats {
     assertion_count: u32,
+    weak_assertion_count: u32,
     guard_count: u32,
     error_handler_count: u32,
     conditions: Vec<ConditionInfo>,
@@ -49,7 +50,7 @@ pub fn extract(bytes: &[u8], tree: &Tree, file_is_test: bool, sem: &mut FileSema
             "const_declaration" => extract_const_decl(child, bytes, file_is_test, sem),
             "var_declaration" => {
                 let mut dummy = BodyStats::default();
-                scan_node_for_stats(child, bytes, file_is_test, &mut dummy, &mut ctx, sem);
+                scan_node_for_stats(child, bytes, file_is_test, &mut dummy, &mut ctx, sem, 0);
             }
             _ => {}
         }
@@ -57,7 +58,9 @@ pub fn extract(bytes: &[u8], tree: &Tree, file_is_test: bool, sem: &mut FileSema
 }
 
 fn collect_comments(root: Node<'_>, bytes: &[u8], file_is_test: bool, sem: &mut FileSemantics) {
-    if std::str::from_utf8(bytes).is_ok_and(|s| !s.contains("nolint")) {
+    if std::str::from_utf8(bytes)
+        .is_ok_and(|s| !s.contains("nolint") && !s.contains("lint:ignore") && !s.contains("nosec"))
+    {
         return;
     }
     let mut cursor = root.walk();
@@ -66,7 +69,10 @@ fn collect_comments(root: Node<'_>, bytes: &[u8], file_is_test: bool, sem: &mut 
         if is_comment_kind(cur.kind()) {
             let text = node_text(cur, bytes);
             let body = super::comment_directive_body(text);
-            if body.starts_with("nolint") {
+            if body.starts_with("nolint")
+                || body.starts_with("lint:ignore")
+                || body.starts_with("nosec")
+            {
                 sem.primitives.push(make_primitive(
                     PrimitiveKind::LintSuppression,
                     node_span(cur),
@@ -193,6 +199,8 @@ fn extract_function(
         (Vec::new(), fnv1a_64_str(""))
     };
     let span = node_span(node);
+    let api_surface =
+        (vis == Visibility::Public && !is_test).then(|| extract_callable_api_surface(node, bytes));
     if vis == Visibility::Public && owner.is_none() {
         sem.exports.push(Export {
             name: name.clone(),
@@ -211,15 +219,118 @@ fn extract_function(
         body_hash,
         normalized_tokens: tokens,
         assertion_count: stats.assertion_count,
-        weak_assertion_count: 0,
+        weak_assertion_count: stats.weak_assertion_count,
         guard_count: stats.guard_count,
         auth_guard_count: 0,
         error_handler_count: stats.error_handler_count,
         conditions: stats.conditions,
         arith_ops: stats.arith_ops,
         selections: stats.selections,
-        api_surface: None,
+        api_surface,
     });
+}
+
+fn extract_callable_api_surface(fn_node: Node<'_>, bytes: &[u8]) -> ApiSurface {
+    let mut params = Vec::new();
+    if let Some(recv) = fn_node.child_by_field_name("receiver") {
+        let mut cursor = recv.walk();
+        for param in recv.named_children(&mut cursor) {
+            if param.kind() == "parameter_declaration"
+                && let Some(ty) = param.child_by_field_name("type")
+            {
+                let recv_ty = expr::comment_free_text(ty, bytes);
+                if !recv_ty.is_empty() {
+                    params.push(ApiParam {
+                        name: "$receiver".to_string(),
+                        optional: false,
+                        type_text: recv_ty,
+                        object_props: Vec::new(),
+                        object_rest_hash: None,
+                        pass_mode: ParamPassMode::Positional,
+                    });
+                    break;
+                }
+            }
+        }
+    }
+    if let Some(fp) = fn_node.child_by_field_name("parameters") {
+        let mut cursor = fp.walk();
+        for child in fp.named_children(&mut cursor) {
+            match child.kind() {
+                "parameter_declaration" => {
+                    let type_text = child
+                        .child_by_field_name("type")
+                        .map(|n| expr::comment_free_text(n, bytes))
+                        .unwrap_or_default();
+                    let mut nc = child.walk();
+                    let names: Vec<_> = child
+                        .children_by_field_name("name", &mut nc)
+                        .map(|n| expr::comment_free_text(n, bytes))
+                        .collect();
+                    if names.is_empty() {
+                        params.push(ApiParam {
+                            name: String::new(),
+                            optional: false,
+                            type_text,
+                            object_props: Vec::new(),
+                            object_rest_hash: None,
+                            pass_mode: ParamPassMode::Positional,
+                        });
+                    } else {
+                        for name in names {
+                            params.push(ApiParam {
+                                name,
+                                optional: false,
+                                type_text: type_text.clone(),
+                                object_props: Vec::new(),
+                                object_rest_hash: None,
+                                pass_mode: ParamPassMode::Positional,
+                            });
+                        }
+                    }
+                }
+                "variadic_parameter_declaration" => {
+                    let name = child
+                        .child_by_field_name("name")
+                        .map(|n| expr::comment_free_text(n, bytes))
+                        .unwrap_or_default();
+                    let raw_ty = child
+                        .child_by_field_name("type")
+                        .map(|n| expr::comment_free_text(n, bytes))
+                        .unwrap_or_default();
+                    let type_text = if raw_ty.starts_with("...") {
+                        raw_ty
+                    } else {
+                        format!("...{raw_ty}")
+                    };
+                    params.push(ApiParam {
+                        name,
+                        optional: true,
+                        type_text,
+                        object_props: Vec::new(),
+                        object_rest_hash: None,
+                        pass_mode: ParamPassMode::Positional,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    let return_type = fn_node
+        .child_by_field_name("result")
+        .map(|n| expr::comment_free_text(n, bytes))
+        .filter(|s| !s.is_empty());
+    let type_params = fn_node
+        .child_by_field_name("type_parameters")
+        .map(|n| expr::comment_free_text(n, bytes))
+        .filter(|s| !s.is_empty());
+    ApiSurface::Callable {
+        params,
+        return_type,
+        return_object: None,
+        type_params,
+        is_async: false,
+    }
 }
 
 fn extract_type_decl(node: Node<'_>, bytes: &[u8], file_is_test: bool, sem: &mut FileSemantics) {
@@ -328,7 +439,7 @@ fn scan_body_stats(
 ) {
     let mut cursor = body.walk();
     for child in body.named_children(&mut cursor) {
-        scan_node_for_stats(child, bytes, in_test, stats, ctx, sem);
+        scan_node_for_stats(child, bytes, in_test, stats, ctx, sem, 0);
     }
 }
 
@@ -339,7 +450,11 @@ fn scan_node_for_stats(
     stats: &mut BodyStats,
     ctx: &mut GoCtx,
     sem: &mut FileSemantics,
+    depth: usize,
 ) {
+    if depth >= super::MAX_AST_DEPTH {
+        return;
+    }
     if !in_test {
         expr::scan_arith_node(node, bytes, &mut stats.arith_ops);
         expr::scan_selection_node(
@@ -352,6 +467,14 @@ fn scan_node_for_stats(
     match node.kind() {
         "short_var_declaration" => {
             record_go_assign(node, bytes, &mut ctx.vars);
+            if !in_test && is_discard_call_assignment(node, bytes) {
+                sem.primitives.push(make_primitive(
+                    PrimitiveKind::EmptyErrorSwallow,
+                    node_span(node),
+                    false,
+                    normalize_ws(node_text(node, bytes)),
+                ));
+            }
         }
         "var_spec" => {
             record_go_var_spec(node, bytes, &mut ctx.vars);
@@ -397,24 +520,53 @@ fn scan_node_for_stats(
             let saved = stats.conditions.len();
             let saved_arith = stats.arith_ops.len();
             let saved_sel = stats.selections.len();
+            let saved_guards = stats.guard_count;
+            let saved_err = stats.error_handler_count;
+            let saved_assert = stats.assertion_count;
+            let saved_weak_assert = stats.weak_assertion_count;
+            let mut inner_ctx = ctx.clone();
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
                 if !is_comment_kind(child.kind()) {
-                    scan_node_for_stats(child, bytes, in_test, stats, ctx, sem);
+                    scan_node_for_stats(
+                        child,
+                        bytes,
+                        in_test,
+                        stats,
+                        &mut inner_ctx,
+                        sem,
+                        depth + 1,
+                    );
                 }
             }
             stats.conditions.truncate(saved);
             stats.arith_ops.truncate(saved_arith);
             stats.selections.truncate(saved_sel);
+            stats.guard_count = saved_guards;
+            stats.error_handler_count = saved_err;
+            stats.assertion_count = saved_assert;
+            stats.weak_assertion_count = saved_weak_assert;
             return;
         }
         "for_statement" => {
-            if let Some(cond) = node.child_by_field_name("condition")
-                && let Some(body) = node.child_by_field_name("body")
-            {
-                stats
-                    .conditions
-                    .push(extract_condition_info(node, cond, body, None, false, bytes));
+            if let Some(body) = node.child_by_field_name("body") {
+                let non_body: Vec<_> = all_non_comment_named_children(node)
+                    .into_iter()
+                    .filter(|c| c.id() != body.id())
+                    .collect();
+                let cond = if let Some(clause) = non_body.iter().find(|c| c.kind() == "for_clause")
+                {
+                    clause.child_by_field_name("condition")
+                } else if non_body.len() == 1 && non_body[0].kind() != "range_clause" {
+                    Some(non_body[0])
+                } else {
+                    None
+                };
+                if let Some(cond) = cond {
+                    stats
+                        .conditions
+                        .push(extract_condition_info(node, cond, body, None, false, bytes));
+                }
             }
         }
         "if_statement" => {
@@ -470,7 +622,37 @@ fn scan_node_for_stats(
         }
         "assignment_statement" => {
             record_go_assign(node, bytes, &mut ctx.vars);
-            if is_discard_err_assignment(node, bytes) {
+            if let (Some(left), Some(right)) = (
+                node.child_by_field_name("left"),
+                node.child_by_field_name("right"),
+            ) {
+                let lhs = if left.kind() == "expression_list" {
+                    left.named_child(0).unwrap_or(left)
+                } else {
+                    left
+                };
+                let rhs = if right.kind() == "expression_list" {
+                    right.named_child(0).unwrap_or(right)
+                } else {
+                    right
+                };
+                if lhs.kind() == "selector_expression"
+                    && lhs
+                        .child_by_field_name("field")
+                        .is_some_and(|f| node_text(f, bytes).trim() == "InsecureSkipVerify")
+                    && unwrap_go_parens(rhs).kind() == "true"
+                {
+                    sem.primitives.push(make_primitive(
+                        PrimitiveKind::TlsVerificationDisabled,
+                        node_span(node),
+                        in_test,
+                        normalize_ws(node_text(node, bytes)),
+                    ));
+                }
+            }
+            if is_discard_err_assignment(node, bytes)
+                || (!in_test && is_discard_call_assignment(node, bytes))
+            {
                 sem.primitives.push(make_primitive(
                     PrimitiveKind::EmptyErrorSwallow,
                     node_span(node),
@@ -490,6 +672,9 @@ fn scan_node_for_stats(
                     || callee.starts_with("require.")
                 {
                     stats.assertion_count += 1;
+                    if is_weak_go_assertion(&callee, node, bytes) {
+                        stats.weak_assertion_count += 1;
+                    }
                 }
                 if matches!(callee.as_str(), "t.Skip" | "t.Skipf" | "t.SkipNow") {
                     sem.primitives.push(make_primitive(
@@ -517,8 +702,52 @@ fn scan_node_for_stats(
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         if !is_comment_kind(child.kind()) {
-            scan_node_for_stats(child, bytes, in_test, stats, ctx, sem);
+            scan_node_for_stats(child, bytes, in_test, stats, ctx, sem, depth + 1);
         }
+    }
+}
+
+fn is_weak_go_assertion(callee: &str, call: Node<'_>, bytes: &[u8]) -> bool {
+    let Some(args_node) = call.child_by_field_name("arguments") else {
+        return false;
+    };
+    let args = all_non_comment_named_children(args_node);
+    match callee {
+        "assert.NotNil" | "require.NotNil" => true,
+        "assert.True" | "require.True" => {
+            let val = if args.len() >= 2 {
+                Some(args[1])
+            } else {
+                args.first().copied()
+            };
+            val.is_some_and(|v| unwrap_go_parens(v).kind() == "true")
+        }
+        "assert.Equal" | "require.Equal" => {
+            if args.len() < 3 {
+                return false;
+            }
+            let a = unwrap_go_parens(args[1]);
+            let b = unwrap_go_parens(args[2]);
+            let is_comparable = matches!(
+                a.kind(),
+                "identifier"
+                    | "selector_expression"
+                    | "int_literal"
+                    | "float_literal"
+                    | "interpreted_string_literal"
+                    | "raw_string_literal"
+                    | "rune_literal"
+                    | "true"
+                    | "false"
+                    | "nil"
+            );
+            if !is_comparable || a.kind() != b.kind() {
+                return false;
+            }
+            let at = expr::comment_free_text(a, bytes);
+            !at.is_empty() && at == expr::comment_free_text(b, bytes)
+        }
+        _ => false,
     }
 }
 
@@ -579,6 +808,46 @@ fn is_discard_err_assignment(node: Node<'_>, bytes: &[u8]) -> bool {
     let lt = normalize_ws(node_text(left, bytes));
     let rt = normalize_ws(node_text(right, bytes));
     lt == "_" && (rt == "err" || rt.ends_with("Err"))
+}
+
+fn is_discard_call_assignment(node: Node<'_>, bytes: &[u8]) -> bool {
+    let (Some(left), Some(right)) = (
+        node.child_by_field_name("left"),
+        node.child_by_field_name("right"),
+    ) else {
+        return false;
+    };
+    let mut lc = left.walk();
+    let lhs: Vec<Node<'_>> = if left.kind() == "expression_list" {
+        left.named_children(&mut lc).collect()
+    } else {
+        vec![left]
+    };
+    let mut rc = right.walk();
+    let rhs: Vec<Node<'_>> = if right.kind() == "expression_list" {
+        right.named_children(&mut rc).collect()
+    } else {
+        vec![right]
+    };
+    if lhs.is_empty() || rhs.len() != 1 || rhs[0].kind() != "call_expression" {
+        return false;
+    }
+    let discards_last = lhs
+        .last()
+        .is_some_and(|n| n.kind() == "identifier" && node_text(*n, bytes).trim() == "_");
+    if !discards_last {
+        return false;
+    }
+    if let Some(func) = rhs[0].child_by_field_name("function") {
+        let callee = normalize_ws(node_text(func, bytes));
+        if callee.starts_with("fmt.Print")
+            || callee.starts_with("fmt.Fprint")
+            || callee.starts_with("log.Print")
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn unquote(s: &str) -> &str {

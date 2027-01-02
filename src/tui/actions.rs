@@ -1,11 +1,13 @@
+use std::collections::HashSet;
 use std::env;
 use std::io::{self, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
 use crate::ingest::DiffTarget;
+use crate::report::{format_prompt_finding_item, sanitize_prompt_field};
 use crate::rules::{Finding, FindingKind, Severity};
-use crate::tui::diff_view::UnifiedHunk;
+use crate::tui::diff_view::{UnifiedHunk, is_old_side_finding};
 
 /// Resolve editor binary + arguments from `$VISUAL` or `$EDITOR`.
 pub fn build_editor_command(file_path: &Path, line: usize) -> Result<Command, String> {
@@ -78,8 +80,37 @@ fn split_editor_spec(spec: &str) -> Vec<String> {
     out
 }
 
+/// Return repo-relative paths that currently have staged changes in the git index.
+pub fn query_staged_paths(repo_root: &Path) -> HashSet<String> {
+    let Ok(out) = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args([
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--cached",
+            "--name-only",
+            "-z",
+        ])
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("LC_ALL", "C")
+        .output()
+    else {
+        return HashSet::new();
+    };
+    if !out.status.success() {
+        return HashSet::new();
+    }
+    out.stdout
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect()
+}
+
 /// Stage a single hunk into the git index using `git apply --cached --unidiff-zero`.
-/// For newly added/untracked files, stages the whole file with `git add -- <path>`.
+/// For newly added/untracked files, stages the whole file with `git add -A -- <path>`.
 pub fn stage_hunk(
     repo_root: &Path,
     path: &str,
@@ -88,7 +119,7 @@ pub fn stage_hunk(
     is_deleted_file: bool,
 ) -> Result<String, String> {
     if is_new_file {
-        return stage_file(repo_root, path);
+        return stage_file(repo_root, path, None);
     }
     let patch = hunk.to_patch(path, is_new_file, is_deleted_file);
     run_git_apply_with_crlf_fallback(
@@ -99,12 +130,15 @@ pub fn stage_hunk(
     Ok(format!("Staged hunk in {path}"))
 }
 
-/// Stage an entire file (modified, added, untracked, or deleted) into the git index.
-pub fn stage_file(repo_root: &Path, path: &str) -> Result<String, String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
-        .args(["add", "-A", "--", path])
+/// Stage an entire file (modified, added, untracked, deleted, or renamed) into the git index.
+pub fn stage_file(repo_root: &Path, path: &str, old_path: Option<&str>) -> Result<String, String> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(repo_root).args(["add", "-A", "--"]);
+    if let Some(op) = old_path.filter(|op| !op.is_empty() && *op != path) {
+        cmd.arg(op);
+    }
+    cmd.arg(path);
+    let out = cmd
         .output()
         .map_err(|e| format!("failed to run git add: {e}"))?;
     if !out.status.success() {
@@ -221,38 +255,74 @@ pub fn format_agent_prompt(
     source_bytes: Option<&[u8]>,
     focus_line: Option<usize>,
 ) -> String {
+    format_agent_prompt_with_sources(path, findings, None, source_bytes, focus_line, "M")
+}
+
+/// Format an agent re-prompt selecting per-finding old vs new source bytes for ±5-line context.
+pub(crate) fn format_agent_prompt_with_sources(
+    path: &str,
+    findings: &[&Finding],
+    old_bytes: Option<&[u8]>,
+    new_bytes: Option<&[u8]>,
+    focus_line: Option<usize>,
+    change: &str,
+) -> String {
     let mut out = String::new();
-    let lines: Vec<String> = source_bytes
-        .map(|b| {
-            String::from_utf8_lossy(b)
-                .lines()
-                .map(|l| l.to_string())
-                .collect()
-        })
-        .unwrap_or_default();
+    let safe_path = sanitize_prompt_field(path);
+    let old_lines = split_source_lines(old_bytes);
+    let new_lines = split_source_lines(new_bytes);
 
     if findings.is_empty() {
         let loc = match focus_line {
-            Some(l) => format!("{path}:{l}"),
-            None => path.to_string(),
+            Some(l) => format!("{safe_path}:{l}"),
+            None => safe_path.into_owned(),
         };
         out.push_str(&format!("Review `{loc}`:\n"));
+        let lines = if change == "D" || new_lines.is_empty() {
+            old_lines.as_slice()
+        } else {
+            new_lines.as_slice()
+        };
         if let Some(line) = focus_line {
-            push_context(&mut out, &lines, line, 5);
+            push_context(&mut out, lines, line, 5);
         }
         return out;
     }
 
     out.push_str(&format!(
-        "Review these tovmek findings in `{path}` and verify intent against task requirements before modifying code. Do not blindly revert intentional changes; fix only unintended regressions or confirmed defects.\n"
+        "Review these tovmek findings in `{safe_path}` and verify intent against task requirements before modifying code. Do not blindly revert intentional changes; fix only unintended regressions or confirmed defects.\n"
     ));
+    let syntax_errors: Vec<&&Finding> = findings
+        .iter()
+        .filter(|f| f.rule_id == "syntax-error")
+        .collect();
+    if !syntax_errors.is_empty() {
+        out.push_str(
+            "Warning: syntax errors prevented full parsing (results may be incomplete):\n",
+        );
+        for se in &syntax_errors {
+            let loc = match se.line {
+                Some(l) => format!("{}:{l}", sanitize_prompt_field(&se.path)),
+                None => sanitize_prompt_field(&se.path).into_owned(),
+            };
+            out.push_str(&format!("- {loc}\n"));
+        }
+    }
+
     let alerts: Vec<&&Finding> = findings
         .iter()
         .filter(|f| f.severity == Severity::High && f.kind == FindingKind::Alert)
         .collect();
-    let signals: Vec<&&Finding> = findings
+    let deltas: Vec<&&Finding> = findings
         .iter()
-        .filter(|f| !(f.severity == Severity::High && f.kind == FindingKind::Alert))
+        .filter(|f| {
+            !(f.severity == Severity::High && f.kind == FindingKind::Alert)
+                && f.severity != Severity::Info
+        })
+        .collect();
+    let infos: Vec<&&Finding> = findings
+        .iter()
+        .filter(|f| f.severity == Severity::Info)
         .collect();
 
     let mut idx = 0usize;
@@ -262,59 +332,78 @@ pub fn format_agent_prompt(
         );
         for f in alerts {
             idx += 1;
-            write_tui_prompt_finding(&mut out, idx, f, &lines, focus_line);
+            write_tui_prompt_finding(&mut out, idx, f, &old_lines, &new_lines, focus_line, change);
         }
     }
-    if !signals.is_empty() {
+    if !deltas.is_empty() {
         out.push_str(
             "\nReview Signals (behavioral/surface changes — verify intent, not confirmed bugs):\n",
         );
-        for f in signals {
+        for f in deltas {
             idx += 1;
-            write_tui_prompt_finding(&mut out, idx, f, &lines, focus_line);
+            write_tui_prompt_finding(&mut out, idx, f, &old_lines, &new_lines, focus_line, change);
+        }
+    }
+    if !infos.is_empty() {
+        out.push_str("\nInformational Notes (context only — not behavioral regressions):\n");
+        for f in infos {
+            idx += 1;
+            write_tui_prompt_finding(&mut out, idx, f, &old_lines, &new_lines, focus_line, change);
         }
     }
     out
+}
+
+fn split_source_lines(source_bytes: Option<&[u8]>) -> Vec<String> {
+    source_bytes
+        .map(|b| {
+            String::from_utf8_lossy(b)
+                .lines()
+                .map(|l| l.to_string())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn write_tui_prompt_finding(
     out: &mut String,
     idx: usize,
     f: &Finding,
-    lines: &[String],
+    old_lines: &[String],
+    new_lines: &[String],
     focus_line: Option<usize>,
+    change: &str,
 ) {
-    let line_suffix = f.line.map(|l| format!(":{l}")).unwrap_or_default();
-    out.push_str(&format!(
-        "\n{idx}. [{} | {} | confidence: {}] {}{line_suffix} — {}\n",
-        f.rule_id,
-        f.severity.as_str(),
-        f.confidence.as_str(),
-        f.path,
-        f.message
-    ));
-    if let Some(ev) = &f.evidence {
-        let compact = crate::report::truncate_evidence(ev, crate::report::MAX_TEXT_EVIDENCE_CHARS);
-        out.push_str(&format!("   evidence: {compact}\n"));
-    }
-    if let Some(ctx) = &f.context {
-        if let Some(b) = &ctx.before_snippet {
-            match ctx.old_line {
-                Some(ol) => out.push_str(&format!("   before (L{ol}): {b}\n")),
-                None => out.push_str(&format!("   before: {b}\n")),
-            }
-        }
-        if let Some(a) = &ctx.after_snippet {
-            match ctx.new_line {
-                Some(nl) => out.push_str(&format!("   after (L{nl}): {a}\n")),
-                None => out.push_str(&format!("   after: {a}\n")),
-            }
-        }
-        out.push_str(&format!("   why: {}\n", ctx.rationale));
-        out.push_str(&format!("   verify: {}\n", ctx.suggested_check));
-    }
-    if let Some(target_line) = f.line.or(focus_line) {
-        push_context(out, lines, target_line, 5);
+    out.push('\n');
+    out.push_str(&format_prompt_finding_item(idx, f, true));
+    let use_old = is_old_side_finding(change, f);
+    let (lines, target_line) = if use_old && !old_lines.is_empty() {
+        let line = f
+            .context
+            .as_ref()
+            .and_then(|c| c.old_line)
+            .or(f.line)
+            .or(focus_line);
+        (old_lines, line)
+    } else if !new_lines.is_empty() {
+        let line = f
+            .context
+            .as_ref()
+            .and_then(|c| c.new_line)
+            .or(f.line)
+            .or(focus_line);
+        (new_lines, line)
+    } else {
+        let line = f
+            .context
+            .as_ref()
+            .and_then(|c| c.old_line)
+            .or(f.line)
+            .or(focus_line);
+        (old_lines, line)
+    };
+    if let Some(line) = target_line {
+        push_context(out, lines, line, 5);
     }
 }
 
@@ -356,17 +445,31 @@ fn push_context(out: &mut String, lines: &[String], center_line: usize, radius: 
     out.push_str(&format!("{fence}\n"));
 }
 
+const MAX_OSC52_BYTES: usize = 100_000;
+
 /// Copy `text` using OS native clipboard pipe, falling back to OSC 52 only when unavailable.
 pub fn copy_to_clipboard(text: &str) -> Result<String, String> {
     let char_count = text.chars().count();
-    let native_ok = try_native_clipboard(text);
-    let ok = native_ok || emit_osc52(text).is_ok();
-
-    if ok {
-        Ok(format!("Copied agent prompt ({char_count} chars)"))
-    } else {
-        Err("Clipboard copy unavailable (no native tool or OSC 52 output)".to_string())
+    if try_native_clipboard(text) {
+        return Ok(format!("Copied agent prompt ({char_count} chars)"));
     }
+    match emit_osc52(text) {
+        Ok(()) => Ok("Copied agent prompt (OSC 52)".to_string()),
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => Err(format!(
+            "Clipboard copy unavailable: prompt exceeds {MAX_OSC52_BYTES}-byte OSC 52 limit"
+        )),
+        Err(_) => Err("Clipboard copy unavailable (no native tool or OSC 52 output)".to_string()),
+    }
+}
+
+#[cfg(windows)]
+fn encode_clip_bytes(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + text.len() * 2);
+    out.extend_from_slice(&[0xFF, 0xFE]);
+    for unit in text.encode_utf16() {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    out
 }
 
 fn try_native_clipboard(text: &str) -> bool {
@@ -392,6 +495,9 @@ fn try_native_clipboard(text: &str) -> bool {
             continue;
         };
         if let Some(mut stdin) = child.stdin.take() {
+            #[cfg(windows)]
+            let write_res = stdin.write_all(&encode_clip_bytes(text));
+            #[cfg(not(windows))]
             let write_res = stdin.write_all(text.as_bytes());
             drop(stdin);
             if write_res.is_err() {
@@ -407,7 +513,14 @@ fn try_native_clipboard(text: &str) -> bool {
 }
 
 fn emit_osc52(text: &str) -> io::Result<()> {
-    let encoded = base64_encode(text.as_bytes());
+    let raw = text.as_bytes();
+    if raw.len().div_ceil(3).saturating_mul(4) > MAX_OSC52_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "OSC 52 payload exceeds 100_000 bytes",
+        ));
+    }
+    let encoded = base64_encode(raw);
     let mut stdout = io::stdout().lock();
     write!(stdout, "\x1b]52;c;{encoded}\x07")?;
     stdout.flush()

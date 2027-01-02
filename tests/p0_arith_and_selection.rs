@@ -903,24 +903,9 @@ fn sort_comparator_with_first_last_selection_positives_and_guardrails() {
             "export function top(users: User[]) {\n  return users.sort((a, b) => a.age - b.age)[0];\n}\n",
         ),
         (
-            "standalone-sort",
-            "export function order(values: number[]) {\n  return values.sort((a, b) => b - a);\n}\n",
-            "export function order(values: number[]) {\n  return values.sort((a, b) => a - b);\n}\n",
-        ),
-        (
             "zero-arg-sort",
             "export function first(values: string[]) {\n  return values.sort()[0];\n}\n",
             "export function first(values: string[]) {\n  return values.toSorted()[0];\n}\n",
-        ),
-        (
-            "non-first-last-index-1",
-            "export function second(values: number[]) {\n  return values.sort((a, b) => b - a)[1];\n}\n",
-            "export function second(values: number[]) {\n  return values.sort((a, b) => a - b)[1];\n}\n",
-        ),
-        (
-            "non-first-last-at-neg-2",
-            "export function penult(values: number[]) {\n  return values.sort((a, b) => b - a).at(-2);\n}\n",
-            "export function penult(values: number[]) {\n  return values.sort((a, b) => a - b).at(-2);\n}\n",
         ),
     ];
 

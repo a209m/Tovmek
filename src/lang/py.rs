@@ -3,8 +3,9 @@ use std::collections::{HashMap, HashSet};
 use tree_sitter::{Node, Tree};
 
 use crate::ir::{
-    ArithOpInfo, ConditionInfo, Export, FileSemantics, Import, PrimitiveKind, SelectionInfo, Span,
-    Symbol, SymbolKind, Visibility, fnv1a_64_str, fnv1a_64_tokens,
+    ApiParam, ApiSurface, ArithOpInfo, ConditionInfo, Export, FileSemantics, Import, ParamPassMode,
+    PrimitiveKind, SelectionInfo, Span, Symbol, SymbolKind, Visibility, fnv1a_64_str,
+    fnv1a_64_tokens,
 };
 use crate::lang::{
     LocalVarKind, all_non_comment_named_children, collect_normalized_tokens,
@@ -65,7 +66,10 @@ fn collect_comments(root: Node<'_>, bytes: &[u8], file_is_test: bool, sem: &mut 
     if !bytes.contains(&b'#')
         || (!super::contains_ascii_ci(bytes, b"noqa")
             && !super::contains_ascii_ci(bytes, b"ignore")
-            && !super::contains_ascii_ci(bytes, b"disable"))
+            && !super::contains_ascii_ci(bytes, b"disable")
+            && !super::contains_ascii_ci(bytes, b"nosec")
+            && !super::contains_ascii_ci(bytes, b"nosemgrep")
+            && !super::contains_ascii_ci(bytes, b"pragma"))
     {
         return;
     }
@@ -78,10 +82,20 @@ fn collect_comments(root: Node<'_>, bytes: &[u8], file_is_test: bool, sem: &mut 
             if body.starts_with("noqa")
                 || body.starts_with("ruff: noqa")
                 || body.starts_with("ruff:noqa")
+                || body.starts_with("flake8: noqa")
+                || body.starts_with("flake8:noqa")
                 || body.starts_with("type: ignore")
                 || body.starts_with("type:ignore")
+                || body.starts_with("mypy: ignore-errors")
+                || body.starts_with("mypy:ignore-errors")
+                || body.starts_with("pyright: ignore")
+                || body.starts_with("pyright:ignore")
                 || body.starts_with("pylint: disable")
                 || body.starts_with("pylint:disable")
+                || body.starts_with("nosec")
+                || body.starts_with("nosemgrep")
+                || body.starts_with("pragma: no cover")
+                || body.starts_with("pragma:no cover")
             {
                 sem.primitives.push(make_primitive(
                     PrimitiveKind::LintSuppression,
@@ -190,7 +204,7 @@ fn walk_body(
             }
             _ => {
                 let mut dummy = BodyStats::default();
-                scan_node_for_stats(child, bytes, in_test, &mut dummy, ctx, sem);
+                scan_node_for_stats(child, bytes, in_test, &mut dummy, ctx, sem, 0);
             }
         }
     }
@@ -331,7 +345,7 @@ fn extract_function(
                 true,
                 dec_text.clone(),
             ));
-        } else if !is_test && is_py_auth_decorator(dec_text) {
+        } else if !is_test && is_py_auth_decorator(*dec_node, dec_text, bytes) {
             auth_guards = auth_guards.saturating_add(1);
         }
     }
@@ -344,11 +358,13 @@ fn extract_function(
 
     let body = node.child_by_field_name("body");
     let signature = extract_signature(node, body, bytes);
+    let api_surface =
+        (vis == Visibility::Public && !is_test).then(|| extract_callable_api_surface(node, bytes));
     let mut stats = BodyStats::default();
     let (tokens, body_hash) = if let Some(b) = body {
         let mut fn_ctx = ctx.clone();
         fn_ctx.in_async = has_py_async_modifier(node);
-        scan_body_stats(b, bytes, is_test, &mut stats, &mut fn_ctx, sem);
+        scan_body_stats(b, bytes, is_test, &mut stats, &mut fn_ctx, sem, 0);
         let t = collect_normalized_tokens(b, bytes);
         let h = fnv1a_64_tokens(&t);
         (t, h)
@@ -381,7 +397,7 @@ fn extract_function(
         conditions: stats.conditions,
         arith_ops: stats.arith_ops,
         selections: stats.selections,
-        api_surface: None,
+        api_surface,
     });
 }
 
@@ -410,7 +426,7 @@ fn extract_class(
                 true,
                 dec_text.clone(),
             ));
-        } else if !is_test && is_py_auth_decorator(dec_text) {
+        } else if !is_test && is_py_auth_decorator(*dec_node, dec_text, bytes) {
             auth_guards = auth_guards.saturating_add(1);
         }
     }
@@ -470,10 +486,14 @@ fn scan_body_stats(
     stats: &mut BodyStats,
     ctx: &mut PyCtx,
     sem: &mut FileSemantics,
+    depth: usize,
 ) {
+    if depth >= super::MAX_AST_DEPTH {
+        return;
+    }
     let mut cursor = body.walk();
     for child in body.named_children(&mut cursor) {
-        scan_node_for_stats(child, bytes, in_test, stats, ctx, sem);
+        scan_node_for_stats(child, bytes, in_test, stats, ctx, sem, depth);
     }
 }
 
@@ -484,7 +504,11 @@ fn scan_node_for_stats(
     stats: &mut BodyStats,
     ctx: &mut PyCtx,
     sem: &mut FileSemantics,
+    depth: usize,
 ) {
+    if depth >= super::MAX_AST_DEPTH {
+        return;
+    }
     if !in_test {
         expr::scan_arith_node(node, bytes, &mut stats.arith_ops);
         expr::scan_selection_node(
@@ -495,6 +519,9 @@ fn scan_node_for_stats(
         );
     }
     match node.kind() {
+        "import_statement" | "import_from_statement" => {
+            record_py_import_aliases(node, bytes, &mut ctx.import_aliases);
+        }
         "assignment" => {
             record_py_var(node, bytes, ctx);
         }
@@ -548,23 +575,28 @@ fn scan_node_for_stats(
             if let (Some(name), Some(val)) = (
                 node.child_by_field_name("name"),
                 node.child_by_field_name("value"),
-            ) && node_text(name, bytes) == "verify"
-                && unwrap_py_parens(val).kind() == "false"
+            ) && unwrap_py_parens(val).kind() == "false"
             {
-                // Only emit for HTTP client/session/request calls (skips jwt.decode and arbitrary funcs).
-                let is_http_call = node
+                let kw = node_text(name, bytes);
+                let parent_callee = node
                     .parent()
                     .and_then(|p| p.parent())
                     .filter(|p| p.kind() == "call")
                     .and_then(|c| c.child_by_field_name("function"))
-                    .is_some_and(|f| {
-                        let callee = resolve_py_alias(
-                            &normalize_ws(node_text(f, bytes)),
-                            &ctx.import_aliases,
-                        );
-                        is_py_http_verify_callee(&callee, &ctx.http_client_vars)
+                    .map(|f| {
+                        resolve_py_alias(&normalize_ws(node_text(f, bytes)), &ctx.import_aliases)
                     });
-                if is_http_call {
+                // Only emit for HTTP client/session/request calls (skips jwt.decode and arbitrary funcs).
+                let is_tls_disable = match kw {
+                    "verify" => parent_callee
+                        .as_deref()
+                        .is_some_and(|c| is_py_http_verify_callee(c, &ctx.http_client_vars)),
+                    "ssl" => parent_callee
+                        .as_deref()
+                        .is_some_and(|c| c == "TCPConnector" || c.ends_with(".TCPConnector")),
+                    _ => false,
+                };
+                if is_tls_disable {
                     sem.primitives.push(make_primitive(
                         PrimitiveKind::TlsVerificationDisabled,
                         node_span(node),
@@ -627,13 +659,22 @@ fn scan_node_for_stats(
                                         stats,
                                         &mut sync_ctx,
                                         sem,
+                                        depth + 1,
                                     );
                                 } else {
-                                    scan_node_for_stats(arg, bytes, in_test, stats, ctx, sem);
+                                    scan_node_for_stats(
+                                        arg,
+                                        bytes,
+                                        in_test,
+                                        stats,
+                                        ctx,
+                                        sem,
+                                        depth + 1,
+                                    );
                                 }
                             }
                         } else {
-                            scan_node_for_stats(child, bytes, in_test, stats, ctx, sem);
+                            scan_node_for_stats(child, bytes, in_test, stats, ctx, sem, depth + 1);
                         }
                     }
                     return;
@@ -647,11 +688,51 @@ fn scan_node_for_stats(
                 let saved = stats.conditions.len();
                 let saved_arith = stats.arith_ops.len();
                 let saved_sel = stats.selections.len();
-                scan_body_stats(b, bytes, in_test, stats, &mut fn_ctx, sem);
+                let saved_guards = stats.guard_count;
+                let saved_err = stats.error_handler_count;
+                let saved_assert = stats.assertion_count;
+                let saved_weak = stats.weak_assertion_count;
+                scan_body_stats(b, bytes, in_test, stats, &mut fn_ctx, sem, depth + 1);
                 stats.conditions.truncate(saved);
                 stats.arith_ops.truncate(saved_arith);
                 stats.selections.truncate(saved_sel);
+                stats.guard_count = saved_guards;
+                stats.error_handler_count = saved_err;
+                stats.assertion_count = saved_assert;
+                stats.weak_assertion_count = saved_weak;
             }
+            return;
+        }
+        "lambda" => {
+            let mut inner_ctx = ctx.clone();
+            let saved = stats.conditions.len();
+            let saved_arith = stats.arith_ops.len();
+            let saved_sel = stats.selections.len();
+            let saved_guards = stats.guard_count;
+            let saved_err = stats.error_handler_count;
+            let saved_assert = stats.assertion_count;
+            let saved_weak = stats.weak_assertion_count;
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                if !is_comment_kind(child.kind()) {
+                    scan_node_for_stats(
+                        child,
+                        bytes,
+                        in_test,
+                        stats,
+                        &mut inner_ctx,
+                        sem,
+                        depth + 1,
+                    );
+                }
+            }
+            stats.conditions.truncate(saved);
+            stats.arith_ops.truncate(saved_arith);
+            stats.selections.truncate(saved_sel);
+            stats.guard_count = saved_guards;
+            stats.error_handler_count = saved_err;
+            stats.assertion_count = saved_assert;
+            stats.weak_assertion_count = saved_weak;
             return;
         }
         "while_statement" => {
@@ -720,7 +801,7 @@ fn scan_node_for_stats(
                 } else if !only_noop {
                     stats.error_handler_count += 1;
                 }
-                scan_body_stats(block, bytes, in_test, stats, ctx, sem);
+                scan_body_stats(block, bytes, in_test, stats, ctx, sem, depth + 1);
                 return;
             }
         }
@@ -752,7 +833,7 @@ fn scan_node_for_stats(
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         if !is_comment_kind(child.kind()) {
-            scan_node_for_stats(child, bytes, in_test, stats, ctx, sem);
+            scan_node_for_stats(child, bytes, in_test, stats, ctx, sem, depth + 1);
         }
     }
 }
@@ -825,52 +906,59 @@ fn unwrap_py_parens<'a>(mut node: Node<'a>) -> Node<'a> {
     node
 }
 
+fn record_py_import_aliases(node: Node<'_>, bytes: &[u8], aliases: &mut HashMap<String, String>) {
+    match node.kind() {
+        "import_statement" => {
+            let mut ic = node.walk();
+            for item in node.named_children(&mut ic) {
+                if item.kind() == "aliased_import"
+                    && let (Some(name), Some(alias)) = (
+                        item.child_by_field_name("name"),
+                        item.child_by_field_name("alias"),
+                    )
+                {
+                    aliases.insert(
+                        node_text(alias, bytes).to_string(),
+                        node_text(name, bytes).to_string(),
+                    );
+                }
+            }
+        }
+        "import_from_statement" => {
+            if let Some(mod_node) = node.child_by_field_name("module_name") {
+                let module = node_text(mod_node, bytes);
+                let mut ic = node.walk();
+                for item in node.children_by_field_name("name", &mut ic) {
+                    match item.kind() {
+                        "dotted_name" | "identifier" => {
+                            let name = node_text(item, bytes);
+                            aliases.insert(name.to_string(), format!("{module}.{name}"));
+                        }
+                        "aliased_import" => {
+                            if let Some(orig) = item.child_by_field_name("name") {
+                                let orig_s = node_text(orig, bytes);
+                                let local = item
+                                    .child_by_field_name("alias")
+                                    .map(|a| node_text(a, bytes))
+                                    .unwrap_or(orig_s);
+                                aliases.insert(local.to_string(), format!("{module}.{orig_s}"));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn seed_py_top_vars(root: Node<'_>, bytes: &[u8], ctx: &mut PyCtx) {
     let mut cursor = root.walk();
     for child in root.named_children(&mut cursor) {
         match child.kind() {
-            "import_statement" => {
-                let mut ic = child.walk();
-                for item in child.named_children(&mut ic) {
-                    if item.kind() == "aliased_import"
-                        && let (Some(name), Some(alias)) = (
-                            item.child_by_field_name("name"),
-                            item.child_by_field_name("alias"),
-                        )
-                    {
-                        ctx.import_aliases.insert(
-                            node_text(alias, bytes).to_string(),
-                            node_text(name, bytes).to_string(),
-                        );
-                    }
-                }
-            }
-            "import_from_statement" => {
-                if let Some(mod_node) = child.child_by_field_name("module_name") {
-                    let module = node_text(mod_node, bytes);
-                    let mut ic = child.walk();
-                    for item in child.children_by_field_name("name", &mut ic) {
-                        match item.kind() {
-                            "dotted_name" | "identifier" => {
-                                let name = node_text(item, bytes);
-                                ctx.import_aliases
-                                    .insert(name.to_string(), format!("{module}.{name}"));
-                            }
-                            "aliased_import" => {
-                                if let Some(orig) = item.child_by_field_name("name") {
-                                    let orig_s = node_text(orig, bytes);
-                                    let local = item
-                                        .child_by_field_name("alias")
-                                        .map(|a| node_text(a, bytes))
-                                        .unwrap_or(orig_s);
-                                    ctx.import_aliases
-                                        .insert(local.to_string(), format!("{module}.{orig_s}"));
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
+            "import_statement" | "import_from_statement" => {
+                record_py_import_aliases(child, bytes, &mut ctx.import_aliases);
             }
             "expression_statement" => {
                 if let Some(assign) = child.named_child(0)
@@ -1003,6 +1091,38 @@ fn flatten_py_plus<'a>(node: Node<'a>, bytes: &'a [u8], out: &mut Vec<Node<'a>>)
     false
 }
 
+fn py_static_sql_string(node: Node<'_>, bytes: &[u8]) -> Option<String> {
+    match node.kind() {
+        "string" => {
+            let (_, interps) = split_py_fstring(node, bytes);
+            if interps.is_empty() {
+                Some(unquote(node_text(node, bytes)).to_string())
+            } else {
+                None
+            }
+        }
+        "concatenated_string" => {
+            let mut out = String::new();
+            let mut cc = node.walk();
+            for part in node.named_children(&mut cc) {
+                if is_comment_kind(part.kind()) {
+                    continue;
+                }
+                if part.kind() != "string" {
+                    return None;
+                }
+                let (_, interps) = split_py_fstring(part, bytes);
+                if !interps.is_empty() {
+                    return None;
+                }
+                out.push_str(unquote(node_text(part, bytes)));
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
 fn classify_py_expr(
     node: Node<'_>,
     bytes: &[u8],
@@ -1094,7 +1214,7 @@ fn classify_py_expr(
                 };
                 let left = unwrap_py_parens(left);
                 let right = unwrap_py_parens(right);
-                let left_text = unquote(node_text(left, bytes));
+                let left_text = py_static_sql_string(left, bytes);
                 let rhs_static_or_ph = if right.kind() == "tuple" || right.kind() == "list" {
                     let mut rc = right.walk();
                     right
@@ -1103,9 +1223,12 @@ fn classify_py_expr(
                 } else {
                     is_py_static_or_placeholder(right, bytes, vars)
                 };
-                if left.kind() == "string" && looks_like_sql_text(left_text) && !rhs_static_or_ph {
+                if let Some(ref lt) = left_text
+                    && looks_like_sql_text(lt)
+                    && !rhs_static_or_ph
+                {
                     LocalVarKind::DynamicSql
-                } else if rhs_static_or_ph && left.kind() == "string" {
+                } else if rhs_static_or_ph && left_text.is_some() {
                     LocalVarKind::StaticLiteral
                 } else {
                     LocalVarKind::DynamicString
@@ -1176,7 +1299,8 @@ fn classify_py_expr(
                     && let Some(obj) = func.child_by_field_name("object")
                 {
                     let obj = unwrap_py_parens(obj);
-                    if obj.kind() == "string" && looks_like_sql_text(unquote(node_text(obj, bytes)))
+                    if let Some(fmt_text) = py_static_sql_string(obj, bytes)
+                        && looks_like_sql_text(&fmt_text)
                     {
                         let any_dynamic = n.child_by_field_name("arguments").is_some_and(|args| {
                             let mut ac = args.walk();
@@ -1342,7 +1466,157 @@ fn is_py_offload_callee(callee: &str) -> bool {
         || callee.ends_with(".ThreadPoolExecutor")
 }
 
-fn is_py_auth_decorator(dec_text: &str) -> bool {
+fn normal_pass_mode(idx: usize, slash_idx: Option<usize>, seen_star: bool) -> ParamPassMode {
+    if slash_idx.is_some_and(|s| idx < s) {
+        ParamPassMode::Positional
+    } else if seen_star {
+        ParamPassMode::KeywordOnly
+    } else {
+        ParamPassMode::PositionalOrKeyword
+    }
+}
+
+fn extract_callable_api_surface(fn_node: Node<'_>, bytes: &[u8]) -> ApiSurface {
+    let mut params = Vec::new();
+    if let Some(fp) = fn_node.child_by_field_name("parameters") {
+        let mut cursor = fp.walk();
+        let children: Vec<_> = fp
+            .named_children(&mut cursor)
+            .filter(|c| !is_comment_kind(c.kind()))
+            .collect();
+        let slash_idx = children
+            .iter()
+            .position(|c| c.kind() == "positional_separator");
+        let mut seen_star = false;
+        for (idx, child) in children.into_iter().enumerate() {
+            match child.kind() {
+                "positional_separator" => continue,
+                "keyword_separator" => {
+                    seen_star = true;
+                    continue;
+                }
+                "identifier" => params.push(ApiParam {
+                    name: expr::comment_free_text(child, bytes),
+                    optional: false,
+                    type_text: String::new(),
+                    object_props: Vec::new(),
+                    object_rest_hash: None,
+                    pass_mode: normal_pass_mode(idx, slash_idx, seen_star),
+                }),
+                "list_splat_pattern" => {
+                    seen_star = true;
+                    params.push(ApiParam {
+                        name: expr::comment_free_text(child, bytes),
+                        optional: true,
+                        type_text: String::new(),
+                        object_props: Vec::new(),
+                        object_rest_hash: None,
+                        pass_mode: ParamPassMode::VarPositional,
+                    });
+                }
+                "dictionary_splat_pattern" => params.push(ApiParam {
+                    name: expr::comment_free_text(child, bytes),
+                    optional: true,
+                    type_text: String::new(),
+                    object_props: Vec::new(),
+                    object_rest_hash: None,
+                    pass_mode: ParamPassMode::VarKeyword,
+                }),
+                "default_parameter" => {
+                    let name = child
+                        .child_by_field_name("name")
+                        .map(|n| expr::comment_free_text(n, bytes))
+                        .unwrap_or_default();
+                    params.push(ApiParam {
+                        name,
+                        optional: true,
+                        type_text: String::new(),
+                        object_props: Vec::new(),
+                        object_rest_hash: None,
+                        pass_mode: normal_pass_mode(idx, slash_idx, seen_star),
+                    });
+                }
+                "typed_parameter" => {
+                    let type_node = child.child_by_field_name("type");
+                    let mut tc = child.walk();
+                    let name_node = child.named_children(&mut tc).find(|n| {
+                        !is_comment_kind(n.kind()) && type_node.is_none_or(|t| n.id() != t.id())
+                    });
+                    let (optional, pass_mode) = match name_node.map(|n| n.kind()) {
+                        Some("list_splat_pattern") => {
+                            seen_star = true;
+                            (true, ParamPassMode::VarPositional)
+                        }
+                        Some("dictionary_splat_pattern") => (true, ParamPassMode::VarKeyword),
+                        _ => (false, normal_pass_mode(idx, slash_idx, seen_star)),
+                    };
+                    let name = name_node
+                        .map(|n| expr::comment_free_text(n, bytes))
+                        .unwrap_or_default();
+                    let type_text = type_node
+                        .map(|n| expr::comment_free_text(n, bytes))
+                        .unwrap_or_default();
+                    params.push(ApiParam {
+                        name,
+                        optional,
+                        type_text,
+                        object_props: Vec::new(),
+                        object_rest_hash: None,
+                        pass_mode,
+                    });
+                }
+                "typed_default_parameter" => {
+                    let name = child
+                        .child_by_field_name("name")
+                        .map(|n| expr::comment_free_text(n, bytes))
+                        .unwrap_or_default();
+                    let type_text = child
+                        .child_by_field_name("type")
+                        .map(|n| expr::comment_free_text(n, bytes))
+                        .unwrap_or_default();
+                    params.push(ApiParam {
+                        name,
+                        optional: true,
+                        type_text,
+                        object_props: Vec::new(),
+                        object_rest_hash: None,
+                        pass_mode: normal_pass_mode(idx, slash_idx, seen_star),
+                    });
+                }
+                _ => {
+                    let text = expr::comment_free_text(child, bytes);
+                    if !text.is_empty() {
+                        params.push(ApiParam {
+                            name: text,
+                            optional: false,
+                            type_text: String::new(),
+                            object_props: Vec::new(),
+                            object_rest_hash: None,
+                            pass_mode: normal_pass_mode(idx, slash_idx, seen_star),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    let return_type = fn_node
+        .child_by_field_name("return_type")
+        .map(|n| expr::comment_free_text(n, bytes))
+        .filter(|s| !s.is_empty());
+    let type_params = fn_node
+        .child_by_field_name("type_parameters")
+        .map(|n| expr::comment_free_text(n, bytes))
+        .filter(|s| !s.is_empty());
+    ApiSurface::Callable {
+        params,
+        return_type,
+        return_object: None,
+        type_params,
+        is_async: has_py_async_modifier(fn_node),
+    }
+}
+
+fn is_py_auth_decorator(dec_node: Node<'_>, dec_text: &str, bytes: &[u8]) -> bool {
     let head = dec_text
         .trim()
         .trim_start_matches('@')
@@ -1350,7 +1624,29 @@ fn is_py_auth_decorator(dec_text: &str) -> bool {
         .next()
         .unwrap_or("")
         .trim();
-    crate::lang::is_auth_guard_name(head)
+    if crate::lang::is_auth_guard_name(head) {
+        return true;
+    }
+    let mut dc = dec_node.walk();
+    let Some(call) = dec_node
+        .named_children(&mut dc)
+        .find(|c| c.kind() == "call")
+    else {
+        return false;
+    };
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return false;
+    };
+    let mut ac = args.walk();
+    args.named_children(&mut ac).any(|arg| {
+        arg.kind() == "keyword_argument"
+            && arg
+                .child_by_field_name("name")
+                .is_some_and(|k| node_text(k, bytes) == "dependencies")
+            && arg
+                .child_by_field_name("value")
+                .is_some_and(|v| count_py_depends_auth_in_node(v, bytes) > 0)
+    })
 }
 
 fn count_py_param_auth_guards(fn_node: Node<'_>, bytes: &[u8]) -> u16 {
@@ -1389,6 +1685,24 @@ fn count_py_depends_auth_in_node(root: Node<'_>, bytes: &[u8]) -> u16 {
         }
     }
     count
+}
+
+fn is_py_safe_yaml_loader(node: Node<'_>, bytes: &[u8], aliases: &HashMap<String, String>) -> bool {
+    let raw = normalize_ws(node_text(unwrap_py_parens(node), bytes));
+    let resolved = resolve_py_alias(&raw, aliases);
+    let short = match resolved.rsplit_once('.') {
+        Some((prefix, name))
+            if prefix == "yaml" || prefix.ends_with(".yaml") || prefix.starts_with("yaml.") =>
+        {
+            name
+        }
+        None => resolved.as_str(),
+        _ => return false,
+    };
+    matches!(
+        short,
+        "SafeLoader" | "CSafeLoader" | "BaseLoader" | "CBaseLoader"
+    )
 }
 
 fn check_py_security_call(
@@ -1436,6 +1750,58 @@ fn check_py_security_call(
         }
     }
 
+    // UnsafeEval: bare eval/exec or builtins.eval/builtins.exec with non-literal 1st positional arg
+    if matches!(
+        callee.as_str(),
+        "eval" | "exec" | "builtins.eval" | "builtins.exec"
+    ) && let Some(&arg) = positional.first()
+        && !matches!(
+            classify_py_expr(arg, bytes, &ctx.vars),
+            LocalVarKind::StaticLiteral
+        )
+    {
+        sem.primitives.push(make_primitive(
+            PrimitiveKind::UnsafeEval,
+            node_span(call),
+            in_test,
+            normalize_ws(node_text(call, bytes)),
+        ));
+    }
+
+    // UnsafeDeserialization: pickle/_pickle/cPickle/dill/marshal/shelve and unsafe yaml loaders
+    let is_unsafe_deser = matches!(
+        callee.as_str(),
+        "pickle.loads"
+            | "pickle.load"
+            | "_pickle.loads"
+            | "_pickle.load"
+            | "cPickle.loads"
+            | "cPickle.load"
+            | "dill.loads"
+            | "dill.load"
+            | "marshal.loads"
+            | "marshal.load"
+            | "shelve.open"
+            | "yaml.unsafe_load"
+            | "yaml.unsafe_load_all"
+            | "yaml.full_load"
+            | "yaml.full_load_all"
+    ) || (matches!(callee.as_str(), "yaml.load" | "yaml.load_all")
+        && !kwargs
+            .iter()
+            .find(|(k, _)| *k == "Loader")
+            .map(|(_, v)| *v)
+            .or_else(|| positional.get(1).copied())
+            .is_some_and(|loader| is_py_safe_yaml_loader(loader, bytes, &ctx.import_aliases)));
+    if is_unsafe_deser {
+        sem.primitives.push(make_primitive(
+            PrimitiveKind::UnsafeDeserialization,
+            node_span(call),
+            in_test,
+            normalize_ws(node_text(call, bytes)),
+        ));
+    }
+
     // APIRouter(dependencies=[Depends(...auth...)]) -> file-level auth guard
     if !in_test
         && (callee == "APIRouter" || callee.ends_with(".APIRouter"))
@@ -1465,12 +1831,13 @@ fn check_py_security_call(
         ));
     }
 
-    // BlockingInAsync: time.sleep / requests.{get,post,put,patch,delete,head,request}
+    // BlockingInAsync: time.sleep / open / requests.* / httpx.* / subprocess.*
     if ctx.in_async
         && !in_test
         && matches!(
             callee.as_str(),
             "time.sleep"
+                | "open"
                 | "requests.get"
                 | "requests.post"
                 | "requests.put"
@@ -1478,6 +1845,14 @@ fn check_py_security_call(
                 | "requests.delete"
                 | "requests.head"
                 | "requests.request"
+                | "httpx.get"
+                | "httpx.post"
+                | "httpx.put"
+                | "httpx.delete"
+                | "httpx.request"
+                | "subprocess.run"
+                | "subprocess.call"
+                | "subprocess.check_output"
         )
     {
         sem.primitives.push(make_primitive(
@@ -1489,7 +1864,12 @@ fn check_py_security_call(
     }
 
     // CommandInjection
-    if matches!(callee.as_str(), "os.system" | "os.popen") {
+    let resolved_callee = resolve_py_alias(&callee, &ctx.import_aliases);
+    if matches!(
+        callee.as_str(),
+        "os.system" | "os.popen" | "asyncio.create_subprocess_shell"
+    ) || matches!(resolved_callee.as_str(), "asyncio.create_subprocess_shell")
+    {
         if let Some(&cmd) = positional.first()
             && !matches!(
                 classify_py_expr(cmd, bytes, &ctx.vars),
@@ -1518,13 +1898,46 @@ fn check_py_security_call(
             .first()
             .copied()
             .or_else(|| kwargs.iter().find(|(k, _)| *k == "args").map(|(_, v)| *v));
-        if shell_true
-            && let Some(cmd) = cmd_arg
-            && !matches!(
-                classify_py_expr(cmd, bytes, &ctx.vars),
-                LocalVarKind::StaticLiteral
-            )
-        {
+        let shell_argv_dynamic = cmd_arg.is_some_and(|cmd| {
+            let seq = unwrap_py_parens(cmd);
+            if !matches!(seq.kind(), "list" | "tuple") {
+                return false;
+            }
+            let elems = all_non_comment_named_children(seq);
+            if elems.len() < 3 {
+                return false;
+            }
+            let shell_n = unwrap_py_parens(elems[0]);
+            let flag_n = unwrap_py_parens(elems[1]);
+            shell_n.kind() == "string"
+                && flag_n.kind() == "string"
+                && matches!(
+                    unquote(node_text(shell_n, bytes)),
+                    "sh" | "bash"
+                        | "zsh"
+                        | "/bin/sh"
+                        | "/bin/bash"
+                        | "/bin/zsh"
+                        | "cmd"
+                        | "cmd.exe"
+                )
+                && matches!(
+                    unquote(node_text(flag_n, bytes)),
+                    "-c" | "-lc" | "/c" | "/C"
+                )
+                && !matches!(
+                    classify_py_expr(elems[2], bytes, &ctx.vars),
+                    LocalVarKind::StaticLiteral
+                )
+        });
+        let shell_true_dynamic = shell_true
+            && cmd_arg.is_some_and(|cmd| {
+                !matches!(
+                    classify_py_expr(cmd, bytes, &ctx.vars),
+                    LocalVarKind::StaticLiteral
+                )
+            });
+        if shell_true_dynamic || shell_argv_dynamic {
             sem.primitives.push(make_primitive(
                 PrimitiveKind::CommandInjection,
                 node_span(call),
@@ -1535,7 +1948,6 @@ fn check_py_security_call(
     }
 
     // SqlInterpolation
-    let resolved_callee = resolve_py_alias(&callee, &ctx.import_aliases);
     let is_sql_sink = if func.kind() == "attribute" {
         func.child_by_field_name("attribute")
             .is_some_and(|a| is_sql_sink_method(node_text(a, bytes)))

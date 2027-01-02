@@ -10,7 +10,7 @@ inputs:
     required: false
     default: "latest"
   range:
-    description: "Git revision range to diff (e.g. origin/main..HEAD). Defaults to PR base..HEAD or HEAD~1..HEAD."
+    description: "Git revision range to diff (e.g. origin/main...HEAD). Defaults to PR base...HEAD or HEAD~1..HEAD."
     required: false
     default: ""
   fail-on:
@@ -30,10 +30,22 @@ inputs:
     required: false
     default: ""
 
+outputs:
+  sarif-file:
+    description: "Path to the generated SARIF 2.1.0 file when sarif-file input was set and analysis succeeded"
+    value: ${{ steps.run_unix.outputs.sarif-file || steps.run_windows.outputs.sarif-file }}
+  version:
+    description: "Resolved tovmek release tag (e.g. v0.3.2)"
+    value: ${{ steps.run_unix.outputs.version || steps.run_windows.outputs.version }}
+  exit-code:
+    description: "Exit code returned by tovmek (0, 1, or 2)"
+    value: ${{ steps.run_unix.outputs.exit-code || steps.run_windows.outputs.exit-code }}
+
 runs:
   using: "composite"
   steps:
     - name: Run tovmek (Linux/macOS)
+      id: run_unix
       if: runner.os != 'Windows'
       shell: bash
       env:
@@ -84,6 +96,8 @@ runs:
           fi
         fi
 
+        echo "version=${TAG}" >> "$GITHUB_OUTPUT"
+
         ARCHIVE="tovmek-${TAG}-${TARGET}.tar.gz"
         BASE_URL="https://github.com/a209m/Tovmek/releases/download/${TAG}"
         TMP_DIR="$(mktemp -d)"
@@ -92,7 +106,7 @@ runs:
         curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
         curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
 
-        EXPECTED_SHA="$(awk -v file="$ARCHIVE" '$2 == file { print $1 }' "${TMP_DIR}/SHA256SUMS.txt")"
+        EXPECTED_SHA="$(awk -v file="$ARCHIVE" '{ sub(/\r$/, ""); f = $2; sub(/^\*/, "", f); if (f == file) { print tolower($1); exit } }' "${TMP_DIR}/SHA256SUMS.txt")"
         if [[ -z "$EXPECTED_SHA" ]]; then
           echo "::error::Checksum entry for ${ARCHIVE} not found in SHA256SUMS.txt" >&2
           exit 2
@@ -115,7 +129,14 @@ runs:
         RANGE="$TOVMEK_RANGE"
         if [[ -z "$RANGE" ]]; then
           if [[ "${GITHUB_EVENT_NAME:-}" == "pull_request" && -n "${GITHUB_BASE_REF:-}" ]] && git rev-parse --verify "origin/${GITHUB_BASE_REF}" >/dev/null 2>&1; then
-            RANGE="origin/${GITHUB_BASE_REF}..HEAD"
+            if git merge-base "origin/${GITHUB_BASE_REF}" HEAD >/dev/null 2>&1; then
+              RANGE="origin/${GITHUB_BASE_REF}...HEAD"
+            elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+              echo "::warning::Shallow clone: no merge-base between origin/${GITHUB_BASE_REF} and HEAD; falling back to HEAD~1..HEAD. Set fetch-depth: 0 for full PR diffs."
+              RANGE="HEAD~1..HEAD"
+            else
+              echo "::warning::Shallow clone: no merge-base between origin/${GITHUB_BASE_REF} and HEAD and no HEAD~1; diffing working tree. Set fetch-depth: 0 for full PR diffs."
+            fi
           elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
             RANGE="HEAD~1..HEAD"
           fi
@@ -128,26 +149,33 @@ runs:
         if [[ -n "$TOVMEK_CONFIG" ]]; then
           COMMON_ARGS+=(--config "$TOVMEK_CONFIG")
         fi
+        HAD_SARIF=0
+        if [[ -n "$TOVMEK_SARIF_FILE" ]]; then
+          [[ -e "$TOVMEK_SARIF_FILE" ]] && HAD_SARIF=1
+          COMMON_ARGS+=(--sarif-out "$TOVMEK_SARIF_FILE")
+        fi
         RANGE_ARGS=()
         if [[ -n "$RANGE" ]]; then
           RANGE_ARGS+=("$RANGE")
         fi
 
+        set +e
+        "$BIN" check --format "$TOVMEK_FORMAT" --fail-on "$TOVMEK_FAIL_ON" ${COMMON_ARGS[@]+"${COMMON_ARGS[@]}"} ${RANGE_ARGS[@]+"${RANGE_ARGS[@]}"}
+        EXIT_CODE=$?
+        set -e
+
+        echo "exit-code=${EXIT_CODE}" >> "$GITHUB_OUTPUT"
         if [[ -n "$TOVMEK_SARIF_FILE" ]]; then
-          mkdir -p "$(dirname "$TOVMEK_SARIF_FILE")"
-          set +e
-          "$BIN" check --format sarif --fail-on "$TOVMEK_FAIL_ON" ${COMMON_ARGS[@]+"${COMMON_ARGS[@]}"} ${RANGE_ARGS[@]+"${RANGE_ARGS[@]}"} > "$TOVMEK_SARIF_FILE"
-          EXIT_CODE=$?
-          set -e
-          if [[ "$TOVMEK_FORMAT" != "sarif" ]]; then
-            "$BIN" --format "$TOVMEK_FORMAT" --fail-on none ${COMMON_ARGS[@]+"${COMMON_ARGS[@]}"} ${RANGE_ARGS[@]+"${RANGE_ARGS[@]}"} || true
+          if [[ "$EXIT_CODE" -eq 0 || "$EXIT_CODE" -eq 1 ]] && [[ -f "$TOVMEK_SARIF_FILE" ]]; then
+            echo "sarif-file=${TOVMEK_SARIF_FILE}" >> "$GITHUB_OUTPUT"
+          elif [[ "$EXIT_CODE" -ne 0 && "$EXIT_CODE" -ne 1 && "$HAD_SARIF" -eq 0 ]]; then
+            rm -f "$TOVMEK_SARIF_FILE"
           fi
-          exit "$EXIT_CODE"
-        else
-          "$BIN" check --format "$TOVMEK_FORMAT" --fail-on "$TOVMEK_FAIL_ON" ${COMMON_ARGS[@]+"${COMMON_ARGS[@]}"} ${RANGE_ARGS[@]+"${RANGE_ARGS[@]}"}
         fi
+        exit "$EXIT_CODE"
 
     - name: Run tovmek (Windows)
+      id: run_windows
       if: runner.os == 'Windows'
       shell: pwsh
       env:
@@ -178,8 +206,8 @@ runs:
           Write-Error "Invalid version '$env:TOVMEK_VERSION' (expected 'latest' or a v* release tag)"
           exit 2
         }
-        if ($env:RUNNER_ARCH_NAME -ne 'X64') {
-          Write-Error "Unsupported Windows arch '$env:RUNNER_ARCH_NAME' (expected X64)"
+        if ($env:RUNNER_ARCH_NAME -notin @('X64', 'ARM64')) {
+          Write-Error "Unsupported Windows arch '$env:RUNNER_ARCH_NAME' (expected X64 or ARM64)"
           exit 2
         }
 
@@ -211,6 +239,9 @@ runs:
           }
         }
 
+        "version=$tag" >> $env:GITHUB_OUTPUT
+
+        # ARM64 runs x86_64-pc-windows-msvc via Windows emulation.
         $target = "x86_64-pc-windows-msvc"
         $archive = "tovmek-$tag-$target.zip"
         $baseUrl = "https://github.com/a209m/Tovmek/releases/download/$tag"
@@ -223,12 +254,12 @@ runs:
           Invoke-WebRequest -Uri "$baseUrl/$archive" -OutFile $archivePath
           Invoke-WebRequest -Uri "$baseUrl/SHA256SUMS.txt" -OutFile $sumsPath
 
-          $sumLine = Get-Content $sumsPath | Where-Object { $_ -match "\s$([regex]::Escape($archive))$" } | Select-Object -First 1
+          $sumLine = Get-Content $sumsPath | Where-Object { $_ -match "^\s*[0-9a-fA-F]{64}\s+\*?$([regex]::Escape($archive))\s*$" } | Select-Object -First 1
           if (-not $sumLine) {
             Write-Error "Checksum entry for $archive not found in SHA256SUMS.txt"
             exit 2
           }
-          $expectedSha = ($sumLine -split '\s+')[0].ToLowerInvariant()
+          $expectedSha = ($sumLine.Trim() -split '\s+')[0].ToLowerInvariant()
           $actualSha = (Get-FileHash -Algorithm SHA256 -Path $archivePath).Hash.ToLowerInvariant()
           if ($actualSha -ne $expectedSha) {
             Write-Error "SHA-256 mismatch for $archive"
@@ -240,11 +271,26 @@ runs:
 
           $range = $env:TOVMEK_RANGE
           if (-not $range) {
+            $baseMissing = $true
             if ($env:GITHUB_EVENT_NAME -eq 'pull_request' -and $env:GITHUB_BASE_REF) {
               git rev-parse --verify "origin/$env:GITHUB_BASE_REF" *> $null
-              if ($LASTEXITCODE -eq 0) { $range = "origin/$env:GITHUB_BASE_REF..HEAD" }
+              if ($LASTEXITCODE -eq 0) {
+                $baseMissing = $false
+                git merge-base "origin/$env:GITHUB_BASE_REF" HEAD *> $null
+                if ($LASTEXITCODE -eq 0) {
+                  $range = "origin/$env:GITHUB_BASE_REF...HEAD"
+                } else {
+                  git rev-parse --verify "HEAD~1" *> $null
+                  if ($LASTEXITCODE -eq 0) {
+                    Write-Host "::warning::Shallow clone: no merge-base between origin/$env:GITHUB_BASE_REF and HEAD; falling back to HEAD~1..HEAD. Set fetch-depth: 0 for full PR diffs."
+                    $range = "HEAD~1..HEAD"
+                  } else {
+                    Write-Host "::warning::Shallow clone: no merge-base between origin/$env:GITHUB_BASE_REF and HEAD and no HEAD~1; diffing working tree. Set fetch-depth: 0 for full PR diffs."
+                  }
+                }
+              }
             }
-            if (-not $range) {
+            if (-not $range -and $baseMissing) {
               git rev-parse --verify "HEAD~1" *> $null
               if ($LASTEXITCODE -eq 0) { $range = "HEAD~1..HEAD" }
             }
@@ -256,24 +302,28 @@ runs:
 
           $commonArgs = @()
           if ($env:TOVMEK_CONFIG) { $commonArgs += @('--config', $env:TOVMEK_CONFIG) }
+          $sarifPath = $null
+          $hadSarif = $false
+          if ($env:TOVMEK_SARIF_FILE) {
+            $sarifPath = [System.IO.Path]::GetFullPath($env:TOVMEK_SARIF_FILE, $PWD.ProviderPath)
+            $hadSarif = Test-Path -LiteralPath $sarifPath
+            $commonArgs += @('--sarif-out', $sarifPath)
+          }
           $rangeArgs = @()
           if ($range) { $rangeArgs += $range }
 
-          if ($env:TOVMEK_SARIF_FILE) {
-            $sarifPath = [System.IO.Path]::GetFullPath($env:TOVMEK_SARIF_FILE, $PWD.ProviderPath)
-            $parent = Split-Path -Parent $sarifPath
-            if ($parent) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
-            $sarifOut = & $bin check --format sarif --fail-on $env:TOVMEK_FAIL_ON @commonArgs @rangeArgs
-            $exitCode = $LASTEXITCODE
-            [System.IO.File]::WriteAllText($sarifPath, (($sarifOut -join "`n") + "`n"), [System.Text.UTF8Encoding]::new($false))
-            if ($env:TOVMEK_FORMAT -ne 'sarif') {
-              & $bin --format $env:TOVMEK_FORMAT --fail-on none @commonArgs @rangeArgs
+          & $bin check --format $env:TOVMEK_FORMAT --fail-on $env:TOVMEK_FAIL_ON @commonArgs @rangeArgs
+          $exitCode = $LASTEXITCODE
+
+          "exit-code=$exitCode" >> $env:GITHUB_OUTPUT
+          if ($sarifPath) {
+            if (($exitCode -eq 0 -or $exitCode -eq 1) -and (Test-Path -LiteralPath $sarifPath -PathType Leaf)) {
+              "sarif-file=$env:TOVMEK_SARIF_FILE" >> $env:GITHUB_OUTPUT
+            } elseif ($exitCode -ne 0 -and $exitCode -ne 1 -and -not $hadSarif -and (Test-Path -LiteralPath $sarifPath -PathType Leaf)) {
+              Remove-Item -LiteralPath $sarifPath -Force
             }
-            exit $exitCode
-          } else {
-            & $bin check --format $env:TOVMEK_FORMAT --fail-on $env:TOVMEK_FAIL_ON @commonArgs @rangeArgs
-            exit $LASTEXITCODE
           }
+          exit $exitCode
         } finally {
           if (Test-Path $tmpDir) { Remove-Item -Recurse -Force $tmpDir }
         }

@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 
 use serde::Serialize;
@@ -20,6 +21,10 @@ pub struct Timings {
     pub total_ms: f64,
 }
 
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ReportSummary {
     pub files_total: usize,
@@ -32,6 +37,67 @@ pub struct ReportSummary {
     pub alerts_high: usize,
     pub signals_medium: usize,
     pub signals_info: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub baseline_suppressed: usize,
+    #[serde(skip)]
+    pub raw_diff_bytes: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CompressionStats {
+    pub raw_diff_bytes: usize,
+    pub raw_diff_est_tokens: usize,
+    pub prompt_bytes: usize,
+    pub prompt_chars: usize,
+    pub prompt_est_tokens: usize,
+    pub savings_pct: f64,
+    pub ratio: f64,
+}
+
+pub fn compute_compression_stats(
+    report: &ReviewReport,
+    rendered_prompt: Option<&str>,
+) -> CompressionStats {
+    let prompt: std::borrow::Cow<'_, str> = match rendered_prompt {
+        Some(p) => std::borrow::Cow::Borrowed(p),
+        None => std::borrow::Cow::Owned(render_prompt(report)),
+    };
+    let raw_diff_bytes = report.summary.raw_diff_bytes;
+    let raw_diff_est_tokens = raw_diff_bytes.div_ceil(4);
+    let prompt_bytes = prompt.len();
+    let prompt_chars = prompt.chars().count();
+    let prompt_est_tokens = prompt_chars.div_ceil(4);
+    let savings_pct = if raw_diff_bytes == 0 {
+        0.0
+    } else {
+        ((1.0 - (prompt_bytes as f64 / raw_diff_bytes as f64)) * 100.0).clamp(-999.9, 100.0)
+    };
+    let ratio = if raw_diff_bytes == 0 || prompt_bytes == 0 {
+        1.0
+    } else {
+        raw_diff_bytes as f64 / prompt_bytes as f64
+    };
+    CompressionStats {
+        raw_diff_bytes,
+        raw_diff_est_tokens,
+        prompt_bytes,
+        prompt_chars,
+        prompt_est_tokens,
+        savings_pct,
+        ratio,
+    }
+}
+
+pub fn format_compression_stats(stats: &CompressionStats) -> String {
+    format!(
+        "stats: raw_diff={}B (~{} tok) prompt={}B (~{} tok) saved={:.1}% ({:.1}x)",
+        stats.raw_diff_bytes,
+        stats.raw_diff_est_tokens,
+        stats.prompt_bytes,
+        stats.prompt_est_tokens,
+        stats.savings_pct,
+        stats.ratio
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -93,20 +159,102 @@ fn paint(text: &str, code: &str, use_color: bool) -> String {
 fn write_text_finding_details(out: &mut String, f: &Finding, use_color: bool) {
     if let Some(ev) = &f.evidence {
         let compact = truncate_evidence(ev, MAX_TEXT_EVIDENCE_CHARS);
-        let _ = writeln!(out, "       {}", paint(&compact, "2", use_color));
+        let safe = sanitize_terminal_text(&compact);
+        let _ = writeln!(out, "       {}", paint(&safe, "2", use_color));
     }
     if let Some(ctx) = &f.context {
         let _ = writeln!(
             out,
             "       {}",
-            paint(&format!("why: {}", ctx.rationale), "2", use_color)
+            paint(
+                &format!("why: {}", sanitize_terminal_text(&ctx.rationale)),
+                "2",
+                use_color
+            )
         );
         let _ = writeln!(
             out,
             "       {}",
-            paint(&format!("check: {}", ctx.suggested_check), "2", use_color)
+            paint(
+                &format!("check: {}", sanitize_terminal_text(&ctx.suggested_check)),
+                "2",
+                use_color
+            )
         );
     }
+}
+
+fn is_ctrl_placeholder(c: char) -> bool {
+    matches!(
+        c,
+        '\x00'..='\x08' | '\x0b' | '\x0c' | '\x0e'..='\x1f' | '\x7f' | '\u{0080}'..='\u{009f}'
+    )
+}
+
+/// Strip `\r` and replace C0/ESC/DEL/C1 control characters (except `\t` and `\n`)
+/// with U+FFFD. Returns `Cow::Borrowed` without allocating on clean text.
+pub fn sanitize_terminal_text(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.chars().any(|c| c == '\r' || is_ctrl_placeholder(c)) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if ch == '\r' {
+            continue;
+        } else if is_ctrl_placeholder(ch) {
+            out.push('\u{FFFD}');
+        } else {
+            out.push(ch);
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// Flatten `\r`/`\n` runs into single spaces and strip C0/ESC/DEL/C1 controls
+/// (preserving `\t`) for single-line prompt/markdown fields. Zero-alloc when clean.
+pub(crate) fn sanitize_prompt_field(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s
+        .chars()
+        .any(|c| matches!(c, '\r' | '\n') || is_ctrl_placeholder(c))
+    {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut in_break = false;
+    for ch in s.chars() {
+        if matches!(ch, '\r' | '\n') {
+            if !in_break {
+                out.push(' ');
+                in_break = true;
+            }
+        } else if is_ctrl_placeholder(ch) {
+            continue;
+        } else {
+            in_break = false;
+            out.push(ch);
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+fn flatten_newlines(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.contains(['\r', '\n']) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut in_break = false;
+    for ch in s.chars() {
+        if matches!(ch, '\r' | '\n') {
+            if !in_break {
+                out.push(' ');
+                in_break = true;
+            }
+        } else {
+            in_break = false;
+            out.push(ch);
+        }
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 fn behavioral_unmapped(cov: &CoverageSummary) -> Vec<&UnmappedFile> {
@@ -121,9 +269,9 @@ pub fn render_text(report: &ReviewReport, use_color: bool, show_timings: bool) -
     let s = &report.summary;
     let cov = &report.coverage;
 
-    let header = format!(
+    let mut header = format!(
         "tovmek [{}] {} file{} (+{} -{}, meaningful {} / mechanical {}) | {} alert{}, {} medium, {} info",
-        report.target,
+        sanitize_terminal_text(&report.target),
         s.files_total,
         if s.files_total == 1 { "" } else { "s" },
         s.lines_added,
@@ -135,6 +283,9 @@ pub fn render_text(report: &ReviewReport, use_color: bool, show_timings: bool) -
         s.signals_medium,
         s.signals_info,
     );
+    if s.baseline_suppressed > 0 {
+        header.push_str(&format!(" ({} baselined)", s.baseline_suppressed));
+    }
     let _ = writeln!(out, "{}", paint(&header, "1", use_color));
 
     let beh_unmapped = behavioral_unmapped(cov);
@@ -149,7 +300,13 @@ pub fn render_text(report: &ReviewReport, use_color: bool, show_timings: bool) -
         let preview: Vec<String> = beh_unmapped
             .iter()
             .take(5)
-            .map(|u| format!("{} ({})", u.path, u.reason))
+            .map(|u| {
+                format!(
+                    "{} ({})",
+                    sanitize_terminal_text(&u.path),
+                    sanitize_terminal_text(&u.reason)
+                )
+            })
             .collect();
         let rem = beh_unmapped.len().saturating_sub(5);
         let more = if rem > 0 {
@@ -174,13 +331,13 @@ pub fn render_text(report: &ReviewReport, use_color: bool, show_timings: bool) -
     if !alerts.is_empty() {
         let _ = writeln!(out, "\n{}", paint("High-Risk Alerts", "1;31", use_color));
         for f in alerts {
-            let loc = format_loc(&f.path, f.line);
+            let loc = format_loc(&sanitize_terminal_text(&f.path), f.line);
             let _ = writeln!(
                 out,
                 "  {} [{}] {loc} — {}",
                 paint("HIGH", "31", use_color),
                 f.rule_id,
-                f.message
+                sanitize_terminal_text(&f.message)
             );
             write_text_finding_details(&mut out, f, use_color);
         }
@@ -194,13 +351,18 @@ pub fn render_text(report: &ReviewReport, use_color: bool, show_timings: bool) -
     if !signals.is_empty() {
         let _ = writeln!(out, "\n{}", paint("Review Signals", "1;33", use_color));
         for f in signals {
-            let loc = format_loc(&f.path, f.line);
+            let loc = format_loc(&sanitize_terminal_text(&f.path), f.line);
             let badge = match f.severity {
                 Severity::Medium => paint("MED ", "33", use_color),
                 Severity::Info => paint("INFO", "36", use_color),
                 Severity::High => paint("HIGH", "31", use_color),
             };
-            let _ = writeln!(out, "  {badge} [{}] {loc} — {}", f.rule_id, f.message);
+            let _ = writeln!(
+                out,
+                "  {badge} [{}] {loc} — {}",
+                f.rule_id,
+                sanitize_terminal_text(&f.message)
+            );
             write_text_finding_details(&mut out, f, use_color);
         }
     }
@@ -208,23 +370,29 @@ pub fn render_text(report: &ReviewReport, use_color: bool, show_timings: bool) -
     if !report.groups.is_empty() {
         let _ = writeln!(out, "\n{}", paint("Review Queue", "1", use_color));
         for g in &report.groups {
+            let safe_title = sanitize_terminal_text(&g.title);
             if g.collapsed_by_default {
                 let tags = if g.reason_tags.is_empty() {
                     String::new()
                 } else {
-                    format!(" [{}]", g.reason_tags.join(", "))
+                    let safe_tags: Vec<std::borrow::Cow<'_, str>> = g
+                        .reason_tags
+                        .iter()
+                        .map(|t| sanitize_terminal_text(t))
+                        .collect();
+                    format!(" [{}]", safe_tags.join(", "))
                 };
                 let _ = writeln!(
                     out,
                     "  {} {}{}",
                     paint("·", "2", use_color),
-                    paint(&g.title, "2", use_color),
+                    paint(&safe_title, "2", use_color),
                     paint(&tags, "2", use_color)
                 );
             } else {
-                let _ = writeln!(out, "  {} {}", paint("•", "34", use_color), g.title);
+                let _ = writeln!(out, "  {} {}", paint("•", "34", use_color), safe_title);
                 for p in &g.file_paths {
-                    let _ = writeln!(out, "      {p}");
+                    let _ = writeln!(out, "      {}", sanitize_terminal_text(p));
                 }
             }
         }
@@ -264,10 +432,17 @@ struct SarifRunProperties<'a> {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct SarifRun<'a> {
     tool: SarifTool,
+    original_uri_base_ids: BTreeMap<&'static str, SarifUriBase>,
     results: Vec<SarifResult<'a>>,
     properties: SarifRunProperties<'a>,
+}
+
+#[derive(Serialize)]
+struct SarifUriBase {
+    uri: &'static str,
 }
 
 #[derive(Serialize)]
@@ -289,6 +464,7 @@ struct SarifDriver {
 struct SarifRuleDescriptor {
     id: &'static str,
     short_description: SarifMessage,
+    help: SarifMessage,
     default_configuration: SarifDefaultConfiguration,
 }
 
@@ -310,6 +486,8 @@ struct SarifResultProperties<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     full_evidence: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    evidence_truncated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     before_snippet: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     after_snippet: Option<&'a str>,
@@ -325,9 +503,11 @@ struct SarifResultProperties<'a> {
 #[serde(rename_all = "camelCase")]
 struct SarifResult<'a> {
     rule_id: &'static str,
+    rule_index: usize,
     level: &'static str,
     message: SarifMessage,
     locations: Vec<SarifLocation>,
+    partial_fingerprints: BTreeMap<&'static str, String>,
     properties: SarifResultProperties<'a>,
 }
 
@@ -351,8 +531,10 @@ struct SarifPhysicalLocation {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct SarifArtifactLocation {
     uri: String,
+    uri_base_id: &'static str,
 }
 
 #[derive(Serialize)]
@@ -379,6 +561,9 @@ fn sarif_rule_catalog() -> Vec<SarifRuleDescriptor> {
             short_description: SarifMessage {
                 text: meta.summary.to_string(),
             },
+            help: SarifMessage {
+                text: meta.summary.to_string(),
+            },
             default_configuration: SarifDefaultConfiguration {
                 level: sarif_level(meta.default_severity),
             },
@@ -388,7 +573,16 @@ fn sarif_rule_catalog() -> Vec<SarifRuleDescriptor> {
 
 fn encode_sarif_uri_path(path: &str) -> String {
     let normalized = path.replace('\\', "/");
-    let stripped = normalized.trim_start_matches("./");
+    let mut stripped: &str = &normalized;
+    loop {
+        if let Some(rest) = stripped.strip_prefix('/') {
+            stripped = rest;
+        } else if let Some(rest) = stripped.strip_prefix("./") {
+            stripped = rest;
+        } else {
+            break;
+        }
+    }
     let mut out = String::with_capacity(stripped.len());
     for b in stripped.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/') {
@@ -401,18 +595,26 @@ fn encode_sarif_uri_path(path: &str) -> String {
 }
 
 pub fn render_sarif(report: &ReviewReport) -> String {
+    const SRCROOT_BASE_ID: &str = "%SRCROOT%";
     let mut rules = sarif_rule_catalog();
+    let mut rule_indices: HashMap<&'static str, usize> =
+        rules.iter().enumerate().map(|(i, r)| (r.id, i)).collect();
     for f in &report.findings {
-        if !rules.iter().any(|r| r.id == f.rule_id) {
+        if !rule_indices.contains_key(f.rule_id) {
+            let idx = rules.len();
             rules.push(SarifRuleDescriptor {
                 id: f.rule_id,
                 short_description: SarifMessage {
+                    text: f.message.clone(),
+                },
+                help: SarifMessage {
                     text: f.message.clone(),
                 },
                 default_configuration: SarifDefaultConfiguration {
                     level: sarif_level(f.severity),
                 },
             });
+            rule_indices.insert(f.rule_id, idx);
         }
     }
 
@@ -437,29 +639,50 @@ pub fn render_sarif(report: &ReviewReport) -> String {
                     end_line,
                 }
             });
-            let full_evidence = f.evidence.as_deref().and_then(|ev| {
-                if ev.chars().count() > MAX_TEXT_EVIDENCE_CHARS {
-                    Some(truncate_evidence(ev, 1024).into_owned())
-                } else {
-                    None
+            let (full_evidence, evidence_truncated) = match f.evidence.as_deref() {
+                Some(ev) if ev.chars().count() > MAX_TEXT_EVIDENCE_CHARS => {
+                    let flat = flatten_newlines(ev);
+                    let truncated = flat.chars().count() > 1024;
+                    (
+                        Some(truncate_evidence(&flat, 1024).into_owned()),
+                        if truncated { Some(true) } else { None },
+                    )
                 }
-            });
+                _ => (None, None),
+            };
+            let rule_index = rule_indices.get(f.rule_id).copied().unwrap_or(0);
+            let fp_input = format!(
+                "{}\0{}\0{}\0{}",
+                f.rule_id,
+                uri,
+                f.symbol.as_deref().unwrap_or(""),
+                f.evidence.as_deref().unwrap_or("")
+            );
+            let fp_hash = crate::ir::fnv1a_64_str(&fp_input);
+            let mut partial_fingerprints = BTreeMap::new();
+            partial_fingerprints.insert("primaryLocationLineHash", format!("{fp_hash:016x}"));
             SarifResult {
                 rule_id: f.rule_id,
+                rule_index,
                 level: sarif_level(f.severity),
                 message: SarifMessage { text },
                 locations: vec![SarifLocation {
                     physical_location: SarifPhysicalLocation {
-                        artifact_location: SarifArtifactLocation { uri },
+                        artifact_location: SarifArtifactLocation {
+                            uri,
+                            uri_base_id: SRCROOT_BASE_ID,
+                        },
                         region,
                     },
                 }],
+                partial_fingerprints,
                 properties: SarifResultProperties {
                     confidence: f.confidence.as_str(),
                     symbol: f.symbol.as_deref(),
                     old_line: f.context.as_ref().and_then(|c| c.old_line),
                     new_line: f.context.as_ref().and_then(|c| c.new_line),
                     full_evidence,
+                    evidence_truncated,
                     before_snippet: f.context.as_ref().and_then(|c| c.before_snippet.as_deref()),
                     after_snippet: f.context.as_ref().and_then(|c| c.after_snippet.as_deref()),
                     guard_context: f.context.as_ref().and_then(|c| c.guard_context.as_deref()),
@@ -469,6 +692,9 @@ pub fn render_sarif(report: &ReviewReport) -> String {
             }
         })
         .collect();
+
+    let mut original_uri_base_ids = BTreeMap::new();
+    original_uri_base_ids.insert(SRCROOT_BASE_ID, SarifUriBase { uri: "./" });
 
     let log = SarifLog {
         schema: SARIF_SCHEMA_URI,
@@ -482,6 +708,7 @@ pub fn render_sarif(report: &ReviewReport) -> String {
                     rules,
                 },
             },
+            original_uri_base_ids,
             results,
             properties: SarifRunProperties {
                 coverage: &report.coverage,
@@ -496,7 +723,11 @@ pub fn render_markdown(report: &ReviewReport) -> String {
     let mut out = String::new();
     let s = &report.summary;
 
-    let _ = writeln!(out, "## tovmek Review (`{}`)\n", report.target);
+    let _ = writeln!(
+        out,
+        "## tovmek Review ({})\n",
+        md_inline_code(&sanitize_prompt_field(&report.target))
+    );
     let _ = writeln!(out, "| Metric | Value |");
     let _ = writeln!(out, "| --- | ---: |");
     let _ = writeln!(
@@ -529,7 +760,12 @@ pub fn render_markdown(report: &ReviewReport) -> String {
     if !beh_unmapped.is_empty() {
         let _ = writeln!(out, "\n### Extraction Coverage Gaps\n");
         for u in beh_unmapped {
-            let _ = writeln!(out, "- `{}` ({})", u.path, u.reason);
+            let _ = writeln!(
+                out,
+                "- {} ({})",
+                md_inline_code(&sanitize_prompt_field(&u.path)),
+                sanitize_prompt_field(&u.reason)
+            );
         }
     }
 
@@ -557,13 +793,17 @@ pub fn render_markdown(report: &ReviewReport) -> String {
             let _ = writeln!(out, "\n#### Finding Details\n");
             for f in detailed {
                 let ctx = f.context.as_ref().expect("filtered Some");
-                let loc = format_loc(&f.path, f.line);
+                let loc = format_loc(&sanitize_prompt_field(&f.path), f.line);
                 let snippet = match (ctx.before_snippet.as_deref(), ctx.after_snippet.as_deref()) {
                     (Some(b), Some(a)) => {
-                        format!("{} -> {} — ", md_inline_code(b), md_inline_code(a))
+                        format!(
+                            "{} -> {} — ",
+                            md_inline_code(&sanitize_prompt_field(b)),
+                            md_inline_code(&sanitize_prompt_field(a))
+                        )
                     }
-                    (Some(b), None) => format!("{} — ", md_inline_code(b)),
-                    (None, Some(a)) => format!("{} — ", md_inline_code(a)),
+                    (Some(b), None) => format!("{} — ", md_inline_code(&sanitize_prompt_field(b))),
+                    (None, Some(a)) => format!("{} — ", md_inline_code(&sanitize_prompt_field(a))),
                     (None, None) => String::new(),
                 };
                 let _ = writeln!(
@@ -571,8 +811,8 @@ pub fn render_markdown(report: &ReviewReport) -> String {
                     "- `{}` at {}: {snippet}{} *Check:* {}",
                     f.rule_id,
                     md_inline_code(&loc),
-                    ctx.rationale,
-                    ctx.suggested_check
+                    sanitize_prompt_field(&ctx.rationale),
+                    sanitize_prompt_field(&ctx.suggested_check)
                 );
             }
         }
@@ -581,12 +821,13 @@ pub fn render_markdown(report: &ReviewReport) -> String {
     if !report.groups.is_empty() {
         let _ = writeln!(out, "\n### Review Queue\n");
         for g in &report.groups {
+            let safe_title = sanitize_prompt_field(&g.title);
             if g.collapsed_by_default {
-                let _ = writeln!(out, "- **{}**", g.title);
+                let _ = writeln!(out, "- **{safe_title}**");
             } else {
-                let _ = writeln!(out, "- **{}**", g.title);
+                let _ = writeln!(out, "- **{safe_title}**");
                 for p in &g.file_paths {
-                    let _ = writeln!(out, "  - `{p}`");
+                    let _ = writeln!(out, "  - {}", md_inline_code(&sanitize_prompt_field(p)));
                 }
             }
         }
@@ -595,47 +836,74 @@ pub fn render_markdown(report: &ReviewReport) -> String {
     out
 }
 
-fn write_prompt_line(out: &mut String, idx: usize, f: &Finding) {
-    let loc = format_loc(&f.path, f.line);
+/// Format a single finding item for CLI and TUI agent prompts, flattening newlines
+/// and stripping C0/ESC control chars from untrusted single-line fields.
+pub fn format_prompt_finding_item(idx: usize, f: &Finding, include_severity: bool) -> String {
+    let mut out = String::new();
+    let loc = format_loc(&sanitize_prompt_field(&f.path), f.line);
     let ev = f
         .evidence
         .as_deref()
-        .map(|e| format!(" ({})", truncate_evidence(e, MAX_TEXT_EVIDENCE_CHARS)))
+        .map(|e| {
+            let safe_ev = sanitize_prompt_field(e);
+            format!(
+                " ({})",
+                truncate_evidence(&safe_ev, MAX_TEXT_EVIDENCE_CHARS)
+            )
+        })
         .unwrap_or_default();
-    let _ = writeln!(
-        out,
-        "{idx}. [{} | confidence: {}] {loc} — {}{ev}",
-        f.rule_id,
-        f.confidence.as_str(),
-        f.message
-    );
+    if include_severity {
+        let _ = writeln!(
+            out,
+            "{idx}. [{} | {} | confidence: {}] {loc} — {}{ev}",
+            f.rule_id,
+            f.severity.as_str(),
+            f.confidence.as_str(),
+            sanitize_prompt_field(&f.message)
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "{idx}. [{} | confidence: {}] {loc} — {}{ev}",
+            f.rule_id,
+            f.confidence.as_str(),
+            sanitize_prompt_field(&f.message)
+        );
+    }
     if let Some(ctx) = &f.context {
         if let Some(b) = &ctx.before_snippet {
+            let safe_b = sanitize_prompt_field(b);
             match ctx.old_line {
                 Some(ol) => {
-                    let _ = writeln!(out, "   before (L{ol}): {b}");
+                    let _ = writeln!(out, "   before (L{ol}): {safe_b}");
                 }
                 None => {
-                    let _ = writeln!(out, "   before: {b}");
+                    let _ = writeln!(out, "   before: {safe_b}");
                 }
             }
         }
         if let Some(a) = &ctx.after_snippet {
+            let safe_a = sanitize_prompt_field(a);
             match ctx.new_line {
                 Some(nl) => {
-                    let _ = writeln!(out, "   after (L{nl}): {a}");
+                    let _ = writeln!(out, "   after (L{nl}): {safe_a}");
                 }
                 None => {
-                    let _ = writeln!(out, "   after: {a}");
+                    let _ = writeln!(out, "   after: {safe_a}");
                 }
             }
         }
         if let Some(gc) = &ctx.guard_context {
-            let _ = writeln!(out, "   path: {gc}");
+            let _ = writeln!(out, "   path: {}", sanitize_prompt_field(gc));
         }
-        let _ = writeln!(out, "   why: {}", ctx.rationale);
-        let _ = writeln!(out, "   verify: {}", ctx.suggested_check);
+        let _ = writeln!(out, "   why: {}", sanitize_prompt_field(&ctx.rationale));
+        let _ = writeln!(
+            out,
+            "   verify: {}",
+            sanitize_prompt_field(&ctx.suggested_check)
+        );
     }
+    out
 }
 
 pub fn render_prompt(report: &ReviewReport) -> String {
@@ -686,7 +954,11 @@ pub fn render_prompt(report: &ReviewReport) -> String {
                 "Warning: syntax errors prevented full parsing (results may be incomplete):"
             );
             for se in &syntax_errors {
-                let _ = writeln!(out, "- {}", format_loc(&se.path, se.line));
+                let _ = writeln!(
+                    out,
+                    "- {}",
+                    format_loc(&sanitize_prompt_field(&se.path), se.line)
+                );
             }
         }
         if !beh_unmapped.is_empty() {
@@ -695,7 +967,12 @@ pub fn render_prompt(report: &ReviewReport) -> String {
                 "Warning: 0 findings does not guarantee safety — behavioral files with 0 extracted function changes:"
             );
             for u in beh_unmapped {
-                let _ = writeln!(out, "- {} ({})", u.path, u.reason);
+                let _ = writeln!(
+                    out,
+                    "- {} ({})",
+                    sanitize_prompt_field(&u.path),
+                    sanitize_prompt_field(&u.reason)
+                );
             }
         } else {
             let _ = writeln!(
@@ -721,7 +998,11 @@ pub fn render_prompt(report: &ReviewReport) -> String {
             "Warning: syntax errors prevented full parsing (results may be incomplete):"
         );
         for se in &syntax_errors {
-            let _ = writeln!(out, "- {}", format_loc(&se.path, se.line));
+            let _ = writeln!(
+                out,
+                "- {}",
+                format_loc(&sanitize_prompt_field(&se.path), se.line)
+            );
         }
     }
     if !beh_unmapped.is_empty() {
@@ -730,7 +1011,12 @@ pub fn render_prompt(report: &ReviewReport) -> String {
             "Warning: behavioral files with 0 extracted function changes:"
         );
         for u in beh_unmapped {
-            let _ = writeln!(out, "- {} ({})", u.path, u.reason);
+            let _ = writeln!(
+                out,
+                "- {} ({})",
+                sanitize_prompt_field(&u.path),
+                sanitize_prompt_field(&u.reason)
+            );
         }
     }
     let mut idx = 0usize;
@@ -741,7 +1027,7 @@ pub fn render_prompt(report: &ReviewReport) -> String {
         );
         for f in alerts {
             idx += 1;
-            write_prompt_line(&mut out, idx, f);
+            out.push_str(&format_prompt_finding_item(idx, f, false));
         }
     }
     if !deltas.is_empty() {
@@ -751,7 +1037,7 @@ pub fn render_prompt(report: &ReviewReport) -> String {
         );
         for f in deltas {
             idx += 1;
-            write_prompt_line(&mut out, idx, f);
+            out.push_str(&format_prompt_finding_item(idx, f, false));
         }
     }
 
@@ -779,16 +1065,17 @@ const DECL_PREFIXES: &[&str] = &[
 ];
 
 pub fn truncate_evidence(ev: &str, max_chars: usize) -> std::borrow::Cow<'_, str> {
-    if ev.chars().count() <= max_chars {
-        return std::borrow::Cow::Borrowed(ev);
+    let flat = flatten_newlines(ev);
+    if flat.chars().count() <= max_chars {
+        return flat;
     }
     if max_chars < 20 {
-        return std::borrow::Cow::Owned(truncate_chars(ev, max_chars));
+        return std::borrow::Cow::Owned(truncate_chars(&flat, max_chars));
     }
-    if let Some((lhs, rhs)) = split_arrow_evidence(ev) {
+    if let Some((lhs, rhs)) = split_arrow_evidence(&flat) {
         return std::borrow::Cow::Owned(truncate_diff_pair(lhs, rhs, max_chars));
     }
-    std::borrow::Cow::Owned(truncate_chars(ev, max_chars))
+    std::borrow::Cow::Owned(truncate_chars(&flat, max_chars))
 }
 
 fn starts_with_decl_kw(s: &str) -> bool {
@@ -820,7 +1107,25 @@ fn md_inline_code(s: &str) -> String {
 }
 
 fn escape_md_cell(s: &str) -> String {
-    s.replace(['\r', '\n'], " ").replace('|', "\\|")
+    let flat = sanitize_prompt_field(s);
+    let mut out = String::with_capacity(flat.len());
+    let mut bs_run = 0usize;
+    for ch in flat.chars() {
+        if ch == '\\' {
+            bs_run += 1;
+            out.push('\\');
+        } else if ch == '|' {
+            for _ in 0..bs_run {
+                out.push('\\');
+            }
+            bs_run = 0;
+            out.push_str("\\|");
+        } else {
+            bs_run = 0;
+            out.push(ch);
+        }
+    }
+    out
 }
 
 fn split_arrow_evidence(ev: &str) -> Option<(&str, &str)> {
@@ -1045,5 +1350,98 @@ mod tests {
             );
             assert_eq!(level, expected_level, "level mismatch for {}", meta.id);
         }
+    }
+
+    fn empty_report_with_summary(summary: ReportSummary) -> ReviewReport {
+        ReviewReport {
+            schema_version: SCHEMA_VERSION,
+            target: "worktree".to_string(),
+            summary,
+            coverage: CoverageSummary::default(),
+            groups: Vec::new(),
+            findings: Vec::new(),
+            files: Vec::new(),
+            timings: Timings::default(),
+        }
+    }
+
+    #[test]
+    fn compute_compression_stats_zero_diff_is_safe() {
+        let report = empty_report_with_summary(ReportSummary::default());
+        let stats = compute_compression_stats(&report, Some("hello"));
+        assert_eq!(stats.raw_diff_bytes, 0);
+        assert_eq!(stats.raw_diff_est_tokens, 0);
+        assert_eq!(stats.prompt_bytes, 5);
+        assert_eq!(stats.prompt_chars, 5);
+        assert_eq!(stats.prompt_est_tokens, 2);
+        assert!(stats.savings_pct.is_finite());
+        assert!(stats.ratio.is_finite());
+        assert_eq!(stats.savings_pct, 0.0);
+        assert_eq!(stats.ratio, 1.0);
+    }
+
+    #[test]
+    fn compute_and_format_compression_stats_exact_output() {
+        let report = empty_report_with_summary(ReportSummary {
+            raw_diff_bytes: 1000,
+            ..ReportSummary::default()
+        });
+        // 250 ASCII bytes -> 75.0% saved, 4.0x ratio.
+        let prompt = "a".repeat(250);
+        let stats = compute_compression_stats(&report, Some(&prompt));
+        assert_eq!(stats.raw_diff_bytes, 1000);
+        assert_eq!(stats.raw_diff_est_tokens, 250);
+        assert_eq!(stats.prompt_bytes, 250);
+        assert_eq!(stats.prompt_chars, 250);
+        assert_eq!(stats.prompt_est_tokens, 63);
+        assert!((stats.savings_pct - 75.0).abs() < 1e-9);
+        assert!((stats.ratio - 4.0).abs() < 1e-9);
+        assert_eq!(
+            format_compression_stats(&stats),
+            "stats: raw_diff=1000B (~250 tok) prompt=250B (~63 tok) saved=75.0% (4.0x)"
+        );
+
+        // Fallback renders prompt when None is passed.
+        let fallback = compute_compression_stats(&report, None);
+        let expected_prompt = render_prompt(&report);
+        assert_eq!(fallback.prompt_bytes, expected_prompt.len());
+        assert_eq!(fallback.prompt_chars, expected_prompt.chars().count());
+
+        // Multi-byte UTF-8 distinguishes prompt_bytes from prompt_chars.
+        let utf8_stats = compute_compression_stats(&report, Some("éééé"));
+        assert_eq!(utf8_stats.prompt_bytes, 8);
+        assert_eq!(utf8_stats.prompt_chars, 4);
+        assert_eq!(utf8_stats.prompt_est_tokens, 1);
+
+        // Empty prompt yields ratio 1.0 and 100.0% saved.
+        let empty_prompt = compute_compression_stats(&report, Some(""));
+        assert_eq!(empty_prompt.savings_pct, 100.0);
+        assert_eq!(empty_prompt.ratio, 1.0);
+    }
+
+    #[test]
+    fn baseline_suppressed_visibility_in_json_and_text() {
+        let zero_report = empty_report_with_summary(ReportSummary {
+            baseline_suppressed: 0,
+            raw_diff_bytes: 512,
+            ..ReportSummary::default()
+        });
+        let zero_json: serde_json::Value =
+            serde_json::from_str(&render_json(&zero_report)).expect("valid JSON");
+        assert!(zero_json["summary"].get("baseline_suppressed").is_none());
+        assert!(zero_json["summary"].get("raw_diff_bytes").is_none());
+        let zero_text = render_text(&zero_report, false, false);
+        assert!(!zero_text.contains("baselined"));
+
+        let nonzero_report = empty_report_with_summary(ReportSummary {
+            baseline_suppressed: 4,
+            ..ReportSummary::default()
+        });
+        let nonzero_json: serde_json::Value =
+            serde_json::from_str(&render_json(&nonzero_report)).expect("valid JSON");
+        assert_eq!(nonzero_json["summary"]["baseline_suppressed"], 4);
+        let nonzero_text = render_text(&nonzero_report, false, false);
+        let header_line = nonzero_text.lines().next().expect("header line");
+        assert!(header_line.ends_with(" (4 baselined)"));
     }
 }

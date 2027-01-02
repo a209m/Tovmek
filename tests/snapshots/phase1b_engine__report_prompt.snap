@@ -13,11 +13,17 @@ Structural Deltas (behavioral/surface changes — verify intent, not confirmed b
 3. [sensitive-surface-touched | confidence: low] src/auth/audit.ts — Sensitive surface touched (auth)
 4. [sensitive-surface-touched | confidence: low] src/auth/handler.ts — Sensitive surface touched (auth)
 5. [sensitive-surface-touched | confidence: low] src/auth/policy.ts — Sensitive surface touched (auth)
-6. [sensitive-surface-touched | confidence: low] src/auth/service.ts — Sensitive surface touched (auth)
-7. [error-handling-weakened | confidence: medium] src/auth/service.ts:1 — Error handling weakened in `authenticate` (1 -> 0) (1 -> 0 error handlers)
-8. [guard-clause-removed | confidence: high] src/auth/service.ts:1 — Guard clause removed in `authenticate` (1 -> 0) (1 -> 0 guards; removed: if (!token) -> return false; (was line 2))
+6. [condition-replaced | confidence: medium] src/auth/policy.ts:1 — Return condition replaced ('admin' -> 'owner') in `checkRole` (role === 'admin' -> role === 'owner')
+   before (L1): return role === 'admin'
+   after (L1): return role === 'owner'
+   path: return predicate in `checkRole`
+   why: Condition expression changed referenced identifiers ('admin' -> 'owner') on the same code path.
+   verify: Test `checkRole` with inputs where `role === 'admin'` and `role === 'owner'` evaluate differently.
+7. [sensitive-surface-touched | confidence: low] src/auth/service.ts — Sensitive surface touched (auth)
+8. [error-handling-weakened | confidence: medium] src/auth/service.ts:1 — Error handling weakened in `authenticate` (1 -> 0) (1 -> 0 error handlers)
+9. [guard-clause-removed | confidence: high] src/auth/service.ts:1 — Guard clause removed in `authenticate` (1 -> 0) (1 -> 0 guards; removed: if (!token) -> return false; (was line 2))
    before (L2): if (!token) -> return false;
    path: early-exit guard (`return false;`) in `authenticate`
    why: Removed early-exit guard may allow previously rejected inputs to continue down the main execution path.
    verify: Add or run a test for `authenticate` with input satisfying `!token` to confirm guard removal is intended.
-9. [public-api-changed | confidence: high] src/auth/service.ts:1 — Public signature changed for `authenticate` (function authenticate(token: string): boolean -> function authenticate(token: string, strict: boolean): boolean)
+10. [public-api-changed | confidence: high] src/auth/service.ts:1 — Public signature changed for `authenticate` (function authenticate(token: string): boolean -> function authenticate(token: string, strict: boolean): boolean)

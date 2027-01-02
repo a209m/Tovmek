@@ -145,13 +145,72 @@ jobs:
           sarif_file: tovmek.sarif
 ```
 
+### CLI SARIF output (`--sarif-out <PATH>`)
+
+Write SARIF 2.1.0 to a file in addition to any stdout format (`text`, `json`, `md`, `prompt`, or `sarif`):
+
+```sh
+tovmek check --format md --fail-on high --sarif-out tovmek.sarif origin/main..HEAD
+```
+
+`--sarif-out` cannot be combined with `tovmek tui` or `--interactive`.
+
+### Baseline ratchet
+
+Adopt `tovmek` incrementally in repositories with pre-existing findings by recording a baseline and failing only on new regressions:
+
+```sh
+# 1. Record current findings
+tovmek --write-baseline tovmek-baseline.json origin/main..HEAD
+
+# 2. Gate CI/PR diffs against the baseline (only net-new findings fail)
+tovmek check --baseline tovmek-baseline.json --fail-on high origin/main..HEAD
+```
+
+`verified-secret` and `merge-conflict-marker` are never suppressed by a baseline. Modifying the baseline file itself emits `sensitive-surface-touched` so changes to suppressed findings remain visible during review.
+
 ### Action inputs
 
 | Input | Default | Description |
 | --- | --- | --- |
-| `version` | `latest` | Release tag (`v0.1.0`, etc.) or `latest` |
+| `version` | `latest` | Release tag (`v0.3.2`, etc.) or `latest` |
 | `range` | *(auto)* | Git range (e.g. `origin/main..HEAD`); defaults to PR base or `HEAD~1..HEAD` |
 | `fail-on` | `high` | Exit `1` threshold: `none`, `high`, or `medium` |
 | `format` | `text` | Stdout format: `text`, `json`, `md`, `prompt`, or `sarif` |
 | `config` | `""` | Optional path to `.tovmek.toml` |
-| `sarif-file` | `""` | Optional path to write SARIF 2.1.0 output |
+| `sarif-file` | `""` | Optional path to write SARIF 2.1.0 output (passed to `--sarif-out`) |
+
+### Action outputs
+
+| Output | Description |
+| --- | --- |
+| `sarif-file` | Path to the generated SARIF 2.1.0 file when `sarif-file` input was set and analysis succeeded (exit `0` or `1`) |
+| `version` | Resolved `tovmek` release tag (e.g. `v0.3.2`) |
+| `exit-code` | Exit code returned by `tovmek` (`0`, `1`, or `2`) |
+
+## MCP server
+
+Build or install `tovmek` with the optional `mcp` feature flag (zero extra crate dependencies):
+
+```sh
+cargo install --path . --features mcp --locked
+```
+
+Configure a stdio MCP client (Claude Code, Cursor, or any MCP-compatible host) to invoke `tovmek mcp`:
+
+```json
+{
+  "mcpServers": {
+    "tovmek": {
+      "command": "tovmek",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+The server exposes 3 strictly read-only tools:
+
+- `analyze_diff` — analyze working-tree (`staged: false`, no `range`), staged (`staged: true`), or revision-range (`range: "origin/main...HEAD"`) diffs with optional `repo`, `config`, `baseline`, `format` (`prompt`, `json`, `md`, `text`, `sarif`), and `include_stats` (defaults to `true`). For `json` and `sarif`, compression stats are returned in a second content block so the first block remains valid JSON/SARIF.
+- `explain_finding` — return default severity, kind, summary, `suppression_hint`, and `allows_wildcard_ignore` for a given `rule_id`.
+- `list_rules` — list the rule catalog, optionally filtered by `severity` (`High`, `Medium`, or `Info`).

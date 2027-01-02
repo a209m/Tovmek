@@ -19,11 +19,88 @@ jobs:
         with:
           components: rustfmt, clippy
       - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
-      - run: cargo build --release
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --locked --release
+      - name: Check JS packaging scripts
+        if: runner.os == 'Linux'
+        # Invoke node --check per file: Node ignores extra positional arguments after the first.
+        run: |
+          node --check packaging/npm/stage.mjs
+          node --check packaging/render_taps.mjs
+          node --check packaging/npm/tovmek/bin/tovmek.js
+      - name: Smoke test tap manifest rendering
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          TMP_TAPS="$(mktemp -d)"
+          trap 'rm -rf "$TMP_TAPS"' EXIT
+          DUMMY_SHA="$(printf '%064d' 0)"
+          cat > "$TMP_TAPS/SHA256SUMS.txt" <<EOF
+          ${DUMMY_SHA}  tovmek-v0.0.0-aarch64-apple-darwin.tar.gz
+          ${DUMMY_SHA}  tovmek-v0.0.0-x86_64-apple-darwin.tar.gz
+          ${DUMMY_SHA}  tovmek-v0.0.0-aarch64-unknown-linux-gnu.tar.gz
+          ${DUMMY_SHA}  tovmek-v0.0.0-x86_64-unknown-linux-musl.tar.gz
+          ${DUMMY_SHA}  tovmek-v0.0.0-x86_64-pc-windows-msvc.zip
+          EOF
+          node packaging/render_taps.mjs \
+            --version 0.0.0 \
+            --checksums "$TMP_TAPS/SHA256SUMS.txt" \
+            --homebrew "$TMP_TAPS/tovmek.rb" \
+            --scoop "$TMP_TAPS/tovmek.json"
+          if command -v ruby >/dev/null 2>&1; then
+            ruby -c "$TMP_TAPS/tovmek.rb"
+          else
+            echo "::warning::ruby not installed; skipped ruby -c syntax check on rendered Homebrew formula"
+          fi
       - name: Check perf & size budgets
-        run: cargo run --release --example bench_spike -- --check-budgets
+        run: cargo run --locked --release --example bench_spike -- --check-budgets
+      - name: Smoke test HEAD binary (--sarif-out + exit 1 on High alert)
+        shell: bash
+        run: |
+          BIN="target/release/tovmek"
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            BIN="target/release/tovmek.exe"
+          fi
+          TMP_REPO="$(mktemp -d)"
+          trap 'rm -rf "$TMP_REPO"' EXIT
+          REPO_PATH="$TMP_REPO"
+          if command -v cygpath >/dev/null 2>&1; then
+            REPO_PATH="$(cygpath -m "$TMP_REPO")"
+          fi
+          git -C "$REPO_PATH" init -q
+          git -C "$REPO_PATH" config user.name "CI"
+          git -C "$REPO_PATH" config user.email "ci@example.com"
+          git -C "$REPO_PATH" config commit.gpgsign false
+          git -C "$REPO_PATH" config core.autocrlf false
+          mkdir -p "$TMP_REPO/src"
+          printf 'pub fn validate_tok(t: &str) -> bool {\n    !t.is_empty() && t.len() > 8\n}\n' > "$TMP_REPO/src/auth.rs"
+          git -C "$REPO_PATH" add src/auth.rs
+          git -C "$REPO_PATH" commit -q -m "base"
+          printf '// removed public API\n' > "$TMP_REPO/src/auth.rs"
+          git -C "$REPO_PATH" add src/auth.rs
+          git -C "$REPO_PATH" commit -q -m "remove public fn"
+
+          SARIF="$REPO_PATH/out.sarif"
+          STATUS=0
+          "$BIN" check --repo "$REPO_PATH" --format md --fail-on high --sarif-out "$SARIF" HEAD~1..HEAD > "$TMP_REPO/out.md" || STATUS=$?
+          if [[ "$STATUS" -ne 1 ]]; then
+            echo "::error::Expected exit code 1 for High alert, got $STATUS"
+            cat "$TMP_REPO/out.md"
+            exit 1
+          fi
+          node -e '
+            const fs = require("fs");
+            const s = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            const run = s.runs && s.runs[0];
+            if (s.version !== "2.1.0" || !run || run.tool?.driver?.name !== "tovmek") {
+              throw new Error("Invalid SARIF output");
+            }
+            if (!Array.isArray(run.results) || run.results.length < 1) {
+              throw new Error(`Expected >= 1 SARIF result, got ${run.results?.length}`);
+            }
+            console.log(`HEAD SARIF OK: rules=${run.tool.driver.rules.length}, results=${run.results.length}`);
+          ' "$SARIF"
       - name: Print binary size (Unix)
         if: runner.os != 'Windows'
         run: ls -lh target/release/tovmek
@@ -31,6 +108,14 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: Get-Item target/release/tovmek.exe | Select-Object Name, @{N='SizeMB';E={[math]::Round($_.Length/1MB,2)}}
+
+  msrv:
+    name: MSRV (1.90)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.90
+      - run: cargo check --locked --all-targets
 
   action-smoke:
     name: Smoke test action (${{ matrix.os }})
@@ -45,24 +130,14 @@ jobs:
         with:
           fetch-depth: 2
 
-      - name: Run action (latest + SARIF + markdown)
-        uses: ./
-        with:
-          fail-on: none
-          format: md
-          sarif-file: tovmek-smoke.sarif
-
-      - name: Verify SARIF output
-        shell: bash
-        run: |
-          node -e '
-            const fs = require("fs");
-            const s = JSON.parse(fs.readFileSync("tovmek-smoke.sarif", "utf8"));
-            if (s.version !== "2.1.0" || !Array.isArray(s.runs) || s.runs[0]?.tool?.driver?.name !== "tovmek") {
-              throw new Error("Invalid SARIF output");
-            }
-            console.log(`SARIF OK: rules=${s.runs[0].tool.driver.rules.length}, results=${s.runs[0].results.length}`);
-          '
+      # Re-enable after a release with --sarif-out is published; PR HEAD code and
+      # --sarif-out are validated by the HEAD binary smoke step in the check job.
+      # - name: Run action (latest + SARIF + markdown)
+      #   uses: ./
+      #   with:
+      #     fail-on: none
+      #     format: md
+      #     sarif-file: tovmek-smoke.sarif
 
       - name: Run action (pinned v0.1.0 + text)
         uses: ./

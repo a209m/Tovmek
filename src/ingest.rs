@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -6,8 +6,8 @@ use std::process::{Command, Stdio};
 use std::thread;
 
 const ZERO_OID_HEX: &str = "0000000000000000000000000000000000000000";
-const BINARY_SNIFF_LEN: usize = 8 * 1024;
 const MAX_READ_BYTES: usize = 8 * 1024 * 1024;
+const MAX_STDERR_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiffTarget {
@@ -77,9 +77,13 @@ fn git_err(label: &str, out: &std::process::Output) -> IngestError {
 
 /// Resolve the git repository root for `start` without spawning git when `.git` is visible.
 pub fn resolve_repo_root(start: &Path) -> Result<PathBuf, IngestError> {
-    for dir in start.ancestors() {
-        if dir.join(".git").exists() {
-            return Ok(dir.to_path_buf());
+    let has_git_env =
+        std::env::var_os("GIT_DIR").is_some() || std::env::var_os("GIT_WORK_TREE").is_some();
+    if !has_git_env {
+        for dir in start.ancestors() {
+            if dir.join(".git").exists() {
+                return Ok(dir.to_path_buf());
+            }
         }
     }
     let out = git_cmd(start)
@@ -230,20 +234,28 @@ pub fn ingest(repo_root: &Path, target: &DiffTarget) -> Result<Vec<ChangedFile>,
     // bare `<oid>` with "missing path", and for `<oid> <path>` reports the unfiltered
     // byte length in the header while emitting filtered CRLF bytes. Fetching raw
     // blobs by OID and normalizing CRLF->LF avoids both bugs and skips filter overhead.
-    let mut oid_set = HashSet::new();
+    let mut oid_demand: HashMap<String, usize> = HashMap::new();
     let mut oids = Vec::new();
     let mut queue_oid = |oid: &str| {
-        if !is_zero_oid(oid) && oid_set.insert(oid.to_string()) {
+        if is_zero_oid(oid) {
+            return;
+        }
+        if let Some(count) = oid_demand.get_mut(oid) {
+            *count += 1;
+        } else {
+            oid_demand.insert(oid.to_string(), 1);
             oids.push(oid.to_string());
         }
     };
 
     for entry in &raw_entries {
+        let old_is_blob = is_blob_mode(&entry.old_mode);
+        let new_is_blob = is_blob_mode(&entry.new_mode);
         if entry.status == 'T' {
-            if is_blob_mode(&entry.old_mode) {
+            if old_is_blob {
                 queue_oid(&entry.old_oid);
             }
-            if is_blob_mode(&entry.new_mode) && !matches!(target, DiffTarget::WorkingTree) {
+            if new_is_blob && !matches!(target, DiffTarget::WorkingTree) {
                 queue_oid(&entry.new_oid);
             }
         } else if entry.status == 'U'
@@ -257,16 +269,27 @@ pub fn ingest(repo_root: &Path, target: &DiffTarget) -> Result<Vec<ChangedFile>,
             EntryKind::Blob | EntryKind::Unmerged
         ) {
             queue_oid(&entry.old_oid);
-            if !matches!(target, DiffTarget::WorkingTree) {
+            if entry.status != 'D' && !matches!(target, DiffTarget::WorkingTree) {
                 queue_oid(&entry.new_oid);
             }
         }
     }
 
-    let blobs = if oids.is_empty() {
+    let mut blobs = if oids.is_empty() {
         HashMap::new()
     } else {
         batch_read_blobs(repo_root, &oids)?
+    };
+
+    let mut take_blob = |oid: &str| -> Option<Vec<u8>> {
+        let count = oid_demand.get_mut(oid)?;
+        if *count <= 1 {
+            oid_demand.remove(oid);
+            blobs.remove(oid).map(normalize_text_eol_owned)
+        } else {
+            *count -= 1;
+            blobs.get(oid).map(|b| normalize_text_eol(b))
+        }
     };
 
     let mut files = Vec::with_capacity(raw_entries.len() + untracked.len());
@@ -305,11 +328,9 @@ pub fn ingest(repo_root: &Path, target: &DiffTarget) -> Result<Vec<ChangedFile>,
             let old = if entry.status == 'T' && !old_is_blob {
                 None
             } else if !is_zero_oid(&entry.old_oid) {
-                blobs.get(&entry.old_oid).map(|b| normalize_text_eol(b))
+                take_blob(&entry.old_oid)
             } else if entry.status == 'U' && matches!(target, DiffTarget::WorkingTree) {
-                blobs
-                    .get(&format!("HEAD:{}", entry.new_path))
-                    .map(|b| normalize_text_eol(b))
+                take_blob(&format!("HEAD:{}", entry.new_path))
             } else {
                 None
             };
@@ -318,17 +339,7 @@ pub fn ingest(repo_root: &Path, target: &DiffTarget) -> Result<Vec<ChangedFile>,
             } else if matches!(target, DiffTarget::WorkingTree) {
                 read_worktree_file(repo_root, &entry.new_path).map(normalize_text_eol_owned)
             } else if !is_zero_oid(&entry.new_oid) {
-                blobs
-                    .get(&entry.new_oid)
-                    .map(|b| normalize_text_eol(b))
-                    .or_else(|| {
-                        if !matches!(target, DiffTarget::Staged) {
-                            read_worktree_file(repo_root, &entry.new_path)
-                                .map(normalize_text_eol_owned)
-                        } else {
-                            None
-                        }
-                    })
+                take_blob(&entry.new_oid)
             } else if !matches!(target, DiffTarget::Staged) {
                 read_worktree_file(repo_root, &entry.new_path).map(normalize_text_eol_owned)
             } else {
@@ -355,10 +366,8 @@ pub fn ingest(repo_root: &Path, target: &DiffTarget) -> Result<Vec<ChangedFile>,
         let (entry_kind, new_bytes) = if meta.file_type().is_symlink() {
             (EntryKind::Symlink, None)
         } else if meta.is_file() {
-            (
-                EntryKind::Blob,
-                read_worktree_file(repo_root, &path).map(normalize_text_eol_owned),
-            )
+            let bytes = read_worktree_file(repo_root, &path).map(normalize_text_eol_owned);
+            (EntryKind::Blob, bytes)
         } else {
             continue;
         };
@@ -381,7 +390,8 @@ fn git_cmd(repo_root: &Path) -> Command {
     cmd.arg("-C")
         .arg(repo_root)
         .args(["-c", "core.quotepath=false"])
-        .env("LC_ALL", "C");
+        .env("LC_ALL", "C")
+        .env("GIT_OPTIONAL_LOCKS", "0");
     #[cfg(windows)]
     cmd.args(["-c", "core.longpaths=true"]);
     cmd
@@ -490,86 +500,120 @@ fn batch_read_blobs(
         .stdout
         .take()
         .ok_or_else(|| IngestError("failed to open cat-file stdout".to_string()))?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| IngestError("failed to open cat-file stderr".to_string()))?;
 
-    // Dedicated writer thread prevents pipe deadlock on >64KB query batches.
-    let queries = oids.to_vec();
-    let writer = thread::spawn(move || -> std::io::Result<()> {
-        for oid in &queries {
-            stdin.write_all(oid.as_bytes())?;
-            stdin.write_all(&[0])?;
+    let (out, read_err, write_res, stderr_buf, completed_all) = thread::scope(|s| {
+        // Dedicated writer thread prevents pipe deadlock on >64KB query batches.
+        let writer = s.spawn(move || -> std::io::Result<()> {
+            for oid in oids {
+                stdin.write_all(oid.as_bytes())?;
+                stdin.write_all(&[0])?;
+            }
+            stdin.flush()?;
+            drop(stdin);
+            Ok(())
+        });
+
+        // Drain stderr concurrently (cap retained bytes) so child never blocks on a full stderr pipe.
+        let err_reader = s.spawn(move || -> Vec<u8> {
+            let mut buf = Vec::new();
+            if let Err(e) =
+                std::io::copy(&mut (&mut stderr).take(MAX_STDERR_BYTES as u64), &mut buf)
+            {
+                buf.extend_from_slice(format!("\n[stderr read error: {e}]").as_bytes());
+            } else if let Err(e) = std::io::copy(&mut stderr, &mut std::io::sink()) {
+                buf.extend_from_slice(format!("\n[stderr drain error: {e}]").as_bytes());
+            }
+            buf
+        });
+
+        let mut reader = BufReader::with_capacity(64 * 1024, stdout);
+        let mut out = HashMap::with_capacity(oids.len());
+        let mut header = Vec::new();
+        let mut read_err = None;
+        let mut completed_all = true;
+
+        for req_oid in oids {
+            header.clear();
+            let n = match reader.read_until(0, &mut header) {
+                Ok(n) => n,
+                Err(e) => {
+                    read_err = Some(IngestError(format!("cat-file header read failed: {e}")));
+                    completed_all = false;
+                    break;
+                }
+            };
+            if n == 0 {
+                completed_all = false;
+                break;
+            }
+            if header.last() == Some(&0) {
+                header.pop();
+            }
+            let line = String::from_utf8_lossy(&header);
+            if line.ends_with(" missing") {
+                continue;
+            }
+            let mut parts = line.split(' ');
+            let oid = parts.next().unwrap_or("");
+            let obj_type = parts.next().unwrap_or("");
+            let Some(size_str) = parts.next() else {
+                read_err = Some(IngestError(format!("malformed cat-file header: {line}")));
+                completed_all = false;
+                break;
+            };
+            let Ok(size) = size_str.parse::<usize>() else {
+                read_err = Some(IngestError(format!("invalid cat-file size: {size_str}")));
+                completed_all = false;
+                break;
+            };
+
+            let read_len = size.min(MAX_READ_BYTES);
+            let mut data = vec![0u8; read_len];
+            if let Err(e) = reader.read_exact(&mut data) {
+                read_err = Some(IngestError(format!("cat-file body read failed: {e}")));
+                completed_all = false;
+                break;
+            }
+            if size > read_len {
+                let rem = (size - read_len) as u64;
+                if let Err(e) = std::io::copy(&mut (&mut reader).take(rem), &mut std::io::sink()) {
+                    read_err = Some(IngestError(format!("cat-file drain failed: {e}")));
+                    completed_all = false;
+                    break;
+                }
+            }
+            let mut term = [0u8; 1];
+            if let Err(e) = reader.read_exact(&mut term) {
+                read_err = Some(IngestError(format!("cat-file terminator read failed: {e}")));
+                completed_all = false;
+                break;
+            }
+            if obj_type == "blob" {
+                let key = if req_oid.starts_with("HEAD:") {
+                    req_oid.clone()
+                } else {
+                    oid.to_string()
+                };
+                out.insert(key, data);
+            }
         }
-        stdin.flush()?;
-        drop(stdin);
-        Ok(())
+
+        if read_err.is_some() || !completed_all {
+            // tovmek-ignore: empty-error-swallow
+            let _ = child.kill(); // best-effort abort after primary read_err or early EOF; child.wait() reaps status
+        }
+
+        let write_res = writer
+            .join()
+            .map_err(|_| IngestError("cat-file writer thread panicked".to_string()));
+        let stderr_buf = err_reader.join().unwrap_or_default();
+        (out, read_err, write_res, stderr_buf, completed_all)
     });
 
-    let mut reader = BufReader::with_capacity(64 * 1024, stdout);
-    let mut out = HashMap::with_capacity(oids.len());
-    let mut header = Vec::new();
-    let mut read_err = None;
-
-    for req_oid in oids {
-        header.clear();
-        let n = match reader.read_until(0, &mut header) {
-            Ok(n) => n,
-            Err(e) => {
-                read_err = Some(IngestError(format!("cat-file header read failed: {e}")));
-                break;
-            }
-        };
-        if n == 0 {
-            break;
-        }
-        if header.last() == Some(&0) {
-            header.pop();
-        }
-        let line = String::from_utf8_lossy(&header);
-        let mut parts = line.split(' ');
-        let oid = parts.next().unwrap_or("");
-        let obj_type = parts.next().unwrap_or("");
-        if obj_type == "missing" {
-            continue;
-        }
-        let Some(size_str) = parts.next() else {
-            read_err = Some(IngestError(format!("malformed cat-file header: {line}")));
-            break;
-        };
-        let Ok(size) = size_str.parse::<usize>() else {
-            read_err = Some(IngestError(format!("invalid cat-file size: {size_str}")));
-            break;
-        };
-
-        let read_len = size.min(MAX_READ_BYTES);
-        let mut data = vec![0u8; read_len];
-        if let Err(e) = reader.read_exact(&mut data) {
-            read_err = Some(IngestError(format!("cat-file body read failed: {e}")));
-            break;
-        }
-        if size > read_len {
-            let rem = (size - read_len) as u64;
-            if let Err(e) = std::io::copy(&mut (&mut reader).take(rem), &mut std::io::sink()) {
-                read_err = Some(IngestError(format!("cat-file drain failed: {e}")));
-                break;
-            }
-        }
-        let mut term = [0u8; 1];
-        if let Err(e) = reader.read_exact(&mut term) {
-            read_err = Some(IngestError(format!("cat-file terminator read failed: {e}")));
-            break;
-        }
-        if obj_type == "blob" {
-            let key = if req_oid.starts_with("HEAD:") {
-                req_oid.clone()
-            } else {
-                oid.to_string()
-            };
-            out.insert(key, data);
-        }
-    }
-
-    let write_res = writer
-        .join()
-        .map_err(|_| IngestError("cat-file writer thread panicked".to_string()))?;
     let status = child
         .wait()
         .map_err(|e| IngestError(format!("failed waiting for git cat-file: {e}")))?;
@@ -577,18 +621,21 @@ fn batch_read_blobs(
     if let Some(err) = read_err {
         return Err(err);
     }
+    let write_res = write_res?;
+    if !status.success() {
+        let stderr_msg = String::from_utf8_lossy(&stderr_buf);
+        return Err(IngestError(format!(
+            "git cat-file exited {status}: {}",
+            stderr_msg.trim()
+        )));
+    }
     if let Err(e) = write_res {
         return Err(IngestError(format!("cat-file stdin write failed: {e}")));
     }
-    if !status.success() {
-        let mut stderr_buf = String::new();
-        if let Some(mut se) = child.stderr.take() {
-            let _ = se.read_to_string(&mut stderr_buf);
-        }
-        return Err(IngestError(format!(
-            "git cat-file exited {status}: {}",
-            stderr_buf.trim()
-        )));
+    if !completed_all {
+        return Err(IngestError(
+            "git cat-file stdout ended prematurely".to_string(),
+        ));
     }
 
     Ok(out)
@@ -602,22 +649,20 @@ fn read_worktree_file(repo_root: &Path, rel_path: &str) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-fn needs_crlf_normalize(bytes: &[u8]) -> bool {
-    if bytes.len() > crate::classify::MAX_AST_BYTES {
-        return false;
+/// Normalize CRLF to LF for text blobs (leaves binary and oversized blobs untouched).
+fn normalize_text_eol(bytes: &[u8]) -> Vec<u8> {
+    if bytes.len() > MAX_READ_BYTES || crate::classify::is_binary(bytes) {
+        return bytes.to_vec();
     }
-    let sniff_end = bytes.len().min(BINARY_SNIFF_LEN);
-    if bytes[..sniff_end].contains(&0) {
-        return false;
-    }
-    bytes.contains(&b'\r') && bytes.windows(2).any(|w| w == b"\r\n")
-}
-
-fn strip_crlf(bytes: &[u8]) -> Vec<u8> {
+    let Some(first) = bytes.windows(2).position(|w| w == b"\r\n") else {
+        return bytes.to_vec();
+    };
     let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
+    out.extend_from_slice(&bytes[..first]);
+    out.push(b'\n');
+    let mut i = first + 2;
     while i < bytes.len() {
-        if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+        if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
             out.push(b'\n');
             i += 2;
         } else {
@@ -628,17 +673,27 @@ fn strip_crlf(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Normalize CRLF to LF for text blobs (leaves binary and oversized blobs untouched).
-fn normalize_text_eol(bytes: &[u8]) -> Vec<u8> {
-    if !needs_crlf_normalize(bytes) {
-        return bytes.to_vec();
-    }
-    strip_crlf(bytes)
-}
-
-fn normalize_text_eol_owned(bytes: Vec<u8>) -> Vec<u8> {
-    if !needs_crlf_normalize(&bytes) {
+fn normalize_text_eol_owned(mut bytes: Vec<u8>) -> Vec<u8> {
+    if bytes.len() > MAX_READ_BYTES || crate::classify::is_binary(&bytes) {
         return bytes;
     }
-    strip_crlf(&bytes)
+    let Some(first) = bytes.windows(2).position(|w| w == b"\r\n") else {
+        return bytes;
+    };
+    let len = bytes.len();
+    bytes[first] = b'\n';
+    let mut write = first + 1;
+    let mut read = first + 2;
+    while read < len {
+        if bytes[read] == b'\r' && read + 1 < len && bytes[read + 1] == b'\n' {
+            bytes[write] = b'\n';
+            read += 2;
+        } else {
+            bytes[write] = bytes[read];
+            read += 1;
+        }
+        write += 1;
+    }
+    bytes.truncate(write);
+    bytes
 }

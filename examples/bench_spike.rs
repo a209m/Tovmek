@@ -99,7 +99,47 @@ unsafe extern "system" {
     ) -> i32;
 }
 
+#[cfg(unix)]
+#[repr(C)]
+struct Timeval {
+    _tv_sec: core::ffi::c_long,
+    #[cfg(target_os = "macos")]
+    _tv_usec: core::ffi::c_int,
+    #[cfg(not(target_os = "macos"))]
+    _tv_usec: core::ffi::c_long,
+}
+
+#[cfg(unix)]
+#[repr(C)]
+struct Rusage {
+    _ru_utime: Timeval,
+    _ru_stime: Timeval,
+    ru_maxrss: core::ffi::c_long,
+    _ru_ixrss: core::ffi::c_long,
+    _ru_idrss: core::ffi::c_long,
+    _ru_isrss: core::ffi::c_long,
+    _ru_minflt: core::ffi::c_long,
+    _ru_majflt: core::ffi::c_long,
+    _ru_nswap: core::ffi::c_long,
+    _ru_inblock: core::ffi::c_long,
+    _ru_oublock: core::ffi::c_long,
+    _ru_msgsnd: core::ffi::c_long,
+    _ru_msgrcv: core::ffi::c_long,
+    _ru_nsignals: core::ffi::c_long,
+    _ru_nvcsw: core::ffi::c_long,
+    _ru_nivcsw: core::ffi::c_long,
+}
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn getrusage(who: core::ffi::c_int, usage: *mut Rusage) -> core::ffi::c_int;
+}
+
+#[cfg(unix)]
+const RUSAGE_CHILDREN: core::ffi::c_int = -1;
+
 fn run_timed(exe: &Path, cwd: &Path, args: &[&str]) -> (f64, String, f64) {
+    use std::io::Read;
     use std::process::Stdio;
     let start = Instant::now();
     let mut child = Command::new(exe)
@@ -116,9 +156,30 @@ fn run_timed(exe: &Path, cwd: &Path, args: &[&str]) -> (f64, String, f64) {
         child.as_raw_handle()
     };
 
-    let status = child.wait().expect("wait child");
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let (status, stdout, stderr) = std::thread::scope(|s| {
+        let out_handle = s.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut out) = stdout_pipe {
+                out.read_to_end(&mut buf).expect("read child stdout");
+            }
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+        let err_handle = s.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut err) = stderr_pipe {
+                err.read_to_end(&mut buf).expect("read child stderr");
+            }
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+        let status = child.wait().expect("wait child");
+        let stdout = out_handle.join().expect("join stdout reader");
+        let stderr = err_handle.join().expect("join stderr reader");
+        (status, stdout, stderr)
+    });
+
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-    assert!(status.success(), "binary failed: {status}");
 
     #[cfg(windows)]
     let peak_mb = {
@@ -141,16 +202,174 @@ fn run_timed(exe: &Path, cwd: &Path, args: &[&str]) -> (f64, String, f64) {
             0.0
         }
     };
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    let peak_mb = {
+        // RUSAGE_CHILDREN tracks the cumulative high-water mark across waited-for children.
+        let mut usage: Rusage = unsafe { std::mem::zeroed() };
+        let rc = unsafe { getrusage(RUSAGE_CHILDREN, &mut usage) };
+        if rc == 0 {
+            if cfg!(target_os = "macos") {
+                usage.ru_maxrss as f64 / (1024.0 * 1024.0)
+            } else {
+                usage.ru_maxrss as f64 / 1024.0
+            }
+        } else {
+            0.0
+        }
+    };
+    #[cfg(not(any(windows, unix)))]
     let peak_mb = 0.0;
 
-    let mut stdout = String::new();
-    if let Some(mut out) = child.stdout.take() {
-        use std::io::Read;
-        let _ = out.read_to_string(&mut stdout);
-    }
+    assert!(status.success(), "binary failed: {status}\n{stderr}");
 
     (elapsed_ms, stdout, peak_mb)
+}
+
+fn init_repo(dir: &Path) {
+    git(dir, &["init", "-q", "-b", "main"]);
+    git(dir, &["config", "user.email", "bench@example.com"]);
+    git(dir, &["config", "user.name", "Bench"]);
+    git(dir, &["config", "core.autocrlf", "false"]);
+}
+
+fn movable_fn(lang_idx: usize, idx: usize) -> String {
+    match lang_idx {
+        0 => format!(
+            "export function moved_ts_{idx}(v: number): number {{ \
+             if (v < 0) {{ return 0; }} return v + 42; }}\n"
+        ),
+        1 => format!(
+            "export const MovedC_{idx} = (p: {{ n: number }}) => <span>{{p.n + 42}}</span>;\n"
+        ),
+        2 => format!(
+            "def moved_py_{idx}(v: int) -> int:\n    if v < 0:\n        return 0\n    return v + 42\n"
+        ),
+        3 => {
+            format!("func MovedGo_{idx}(v int) int {{ if v < 0 {{ return 0 }}; return v + 42 }}\n")
+        }
+        _ => {
+            format!("pub fn moved_rs_{idx}(v: i64) -> i64 {{ if v < 0 {{ return 0; }} v + 42 }}\n")
+        }
+    }
+}
+
+fn gen_minified_json(min_bytes: usize, modified: bool) -> String {
+    let mut s = String::with_capacity(min_bytes + 128);
+    s.push_str("{\"items\":[");
+    let mut i = 0usize;
+    let tag = if modified { "b" } else { "a" };
+    while s.len() < min_bytes {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str(&format!(
+            "{{\"id\":{i},\"tag\":\"{tag}\",\"val\":{}}}",
+            i * 7
+        ));
+        i += 1;
+    }
+    s.push_str("]}");
+    s
+}
+
+fn gen_nested_ast(depth: usize, modified: bool) -> String {
+    let mut s = String::with_capacity(depth * 24 + 128);
+    s.push_str("export function deep(x: number): number {\n");
+    for i in 0..depth {
+        let cmp = if modified && i == depth - 1 {
+            ">="
+        } else {
+            ">"
+        };
+        s.push_str(&format!("if (x {cmp} {i}) {{\n"));
+    }
+    s.push_str("return x;\n");
+    for _ in 0..depth {
+        s.push_str("}\n");
+    }
+    s.push_str("return 0;\n}\n");
+    s
+}
+
+fn run_scenario(exe: &Path, name: &str, dir: &Path) {
+    let (ms, out, rss) = run_timed(exe, dir, &["--timings"]);
+    let internal = out
+        .lines()
+        .find(|l| l.starts_with("timings:"))
+        .map(|l| parse_metric(l, "total_ms"))
+        .unwrap_or(0.0);
+    println!(
+        "scenario {name}: wall_ms={ms:.2} internal_total_ms={internal:.2} peak_rss_mb={rss:.2}"
+    );
+}
+
+fn run_extra_scenarios(exe: &Path) {
+    // 1. 200-file refactor with 20 cross-file moves.
+    let s1 = tempfile::tempdir().expect("tempdir refactor");
+    let r1 = s1.path();
+    init_repo(r1);
+    for i in 0..200 {
+        let (ext, mut content) = gen_file(i % 5, i, false);
+        if i < 20 {
+            content.push_str(&movable_fn(i % 5, i));
+        }
+        fs::write(r1.join(format!("mod_{i:03}.{ext}")), content).unwrap();
+    }
+    git(r1, &["add", "."]);
+    git(r1, &["commit", "-q", "-m", "base"]);
+    for i in 0..200 {
+        let (ext, mut content) = gen_file(i % 5, i, true);
+        if (100..120).contains(&i) {
+            content.push_str(&movable_fn(i % 5, i - 100));
+        }
+        fs::write(r1.join(format!("mod_{i:03}.{ext}")), content).unwrap();
+    }
+    run_scenario(exe, "refactor_200_files", r1);
+
+    // 2. 500 KB minified JSON.
+    let s2 = tempfile::tempdir().expect("tempdir json");
+    let r2 = s2.path();
+    init_repo(r2);
+    let target_bytes = 500 * 1024;
+    fs::write(r2.join("data.json"), gen_minified_json(target_bytes, false)).unwrap();
+    git(r2, &["add", "."]);
+    git(r2, &["commit", "-q", "-m", "base"]);
+    fs::write(r2.join("data.json"), gen_minified_json(target_bytes, true)).unwrap();
+    run_scenario(exe, "minified_json_500kb", r2);
+
+    // 3. 200-deep nested AST.
+    let s3 = tempfile::tempdir().expect("tempdir nested");
+    let r3 = s3.path();
+    init_repo(r3);
+    fs::write(r3.join("deep.ts"), gen_nested_ast(200, false)).unwrap();
+    git(r3, &["add", "."]);
+    git(r3, &["commit", "-q", "-m", "base"]);
+    fs::write(r3.join("deep.ts"), gen_nested_ast(200, true)).unwrap();
+    run_scenario(exe, "nested_ast_200_deep", r3);
+
+    // 4. CRLF repo.
+    let s4 = tempfile::tempdir().expect("tempdir crlf");
+    let r4 = s4.path();
+    init_repo(r4);
+    for i in 0..50 {
+        let (ext, content) = gen_file(i % 5, i, false);
+        fs::write(
+            r4.join(format!("mod_{i:02}.{ext}")),
+            content.replace('\n', "\r\n"),
+        )
+        .unwrap();
+    }
+    git(r4, &["add", "."]);
+    git(r4, &["commit", "-q", "-m", "base"]);
+    for i in 0..50 {
+        let (ext, content) = gen_file(i % 5, i, true);
+        fs::write(
+            r4.join(format!("mod_{i:02}.{ext}")),
+            content.replace('\n', "\r\n"),
+        )
+        .unwrap();
+    }
+    run_scenario(exe, "crlf_repo", r4);
 }
 
 fn median(vals: &mut [f64]) -> f64 {
@@ -171,6 +390,7 @@ fn parse_metric(line: &str, key: &str) -> f64 {
 
 fn main() {
     let check_budgets = std::env::args().any(|a| a == "--check-budgets");
+    let run_scenarios = std::env::args().any(|a| a == "--scenarios");
     let exe_name = if cfg!(windows) {
         "tovmek.exe"
     } else {
@@ -188,10 +408,7 @@ fn main() {
 
     let repo = tempfile::tempdir().expect("tempdir");
     let root = repo.path();
-    git(root, &["init", "-q", "-b", "main"]);
-    git(root, &["config", "user.email", "bench@example.com"]);
-    git(root, &["config", "user.name", "Bench"]);
-    git(root, &["config", "core.autocrlf", "false"]);
+    init_repo(root);
 
     for i in 0..50 {
         let (ext, content) = gen_file(i % 5, i, false);
@@ -299,5 +516,9 @@ fn main() {
             std::process::exit(1);
         }
         println!("budgets: PASS");
+    }
+
+    if run_scenarios {
+        run_extra_scenarios(&exe);
     }
 }

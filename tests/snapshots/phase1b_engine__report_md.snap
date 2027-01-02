@@ -9,7 +9,7 @@ expression: md
 | Files (meaningful / mechanical) | 9 (7 / 2) |
 | Lines (+ / -) | +11 / -14 |
 | High-Risk Alerts | 1 |
-| Review Signals (med / info) | 8 / 1 |
+| Review Signals (med / info) | 9 / 1 |
 | Extraction Coverage | 9 read / 5 behavioral / 6 with fn changes / 3 without fn changes |
 
 ### Findings
@@ -21,6 +21,7 @@ expression: md
 | `medium` | `sensitive-surface-touched` | `src/auth/audit.ts` | Sensitive surface touched (auth) |
 | `medium` | `sensitive-surface-touched` | `src/auth/handler.ts` | Sensitive surface touched (auth) |
 | `medium` | `sensitive-surface-touched` | `src/auth/policy.ts` | Sensitive surface touched (auth) |
+| `medium` | `condition-replaced` | `src/auth/policy.ts:1` | Return condition replaced ('admin' -> 'owner') in `checkRole` |
 | `medium` | `sensitive-surface-touched` | `src/auth/service.ts` | Sensitive surface touched (auth) |
 | `medium` | `error-handling-weakened` | `src/auth/service.ts:1` | Error handling weakened in `authenticate` (1 -> 0) |
 | `medium` | `guard-clause-removed` | `src/auth/service.ts:1` | Guard clause removed in `authenticate` (1 -> 0) |
@@ -29,6 +30,7 @@ expression: md
 
 #### Finding Details
 
+- `condition-replaced` at `src/auth/policy.ts:1`: `return role === 'admin'` -> `return role === 'owner'` — Condition expression changed referenced identifiers ('admin' -> 'owner') on the same code path. *Check:* Test `checkRole` with inputs where `role === 'admin'` and `role === 'owner'` evaluate differently.
 - `guard-clause-removed` at `src/auth/service.ts:1`: `if (!token) -> return false;` — Removed early-exit guard may allow previously rejected inputs to continue down the main execution path. *Check:* Add or run a test for `authenticate` with input satisfying `!token` to confirm guard removal is intended.
 
 ### Review Queue

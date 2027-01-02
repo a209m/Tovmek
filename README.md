@@ -21,7 +21,7 @@
 ## Why tovmek
 
 - **Diff-only AST analysis** — parses both sides of a `git` diff with `tree-sitter` across 9 language families (10 grammars), so untouched legacy code and cross-file function moves don't trigger noise.
-- **Catches logic, guard, and test regressions** — 31 deterministic rules (17 high alerts, 14 review signals) covering deleted/weakened tests, inverted or replaced `if` conditions, numeric threshold shifts, removed guards/auth checks, security sinks, CI gate weakening, and destructive SQL/ORM migrations.
+- **Catches logic, guard, and test regressions** — 33 deterministic rules (19 high alerts, 14 review signals) covering deleted/weakened tests, inverted or replaced `if` conditions, numeric threshold shifts, removed guards/auth checks, security sinks, CI gate weakening, and destructive SQL/ORM migrations.
 - **Safe for AI coding-agent loops** — `--format prompt` separates high-risk alerts from structural deltas, attaches per-finding confidence (`high|medium|low`) with before/after snippets and verification checks, and instructs agents to verify intent before editing.
 - **Transparent extraction coverage** — every run reports files read, behavioral files, files with extracted function changes, and unmapped files (with reasons), so `0 findings` is never confused with unverified safety.
 - **Sub-second and 100% offline** — ~16–30 ms of diff, parse, and delta analysis on 5,000 LOC; no LLM, no daemon, no network calls.
@@ -198,7 +198,7 @@ tovmek --timings                # print per-stage timings
 tovmek tui                      # optional interactive TUI reviewer (shorthand: tovmek -i)
 ```
 
-Other flags: `--repo <PATH>`, `--config <PATH>`, `--no-color` (also respects `NO_COLOR`), `--format text|json|md|prompt|sarif`, `--fail-on none|high|medium`, `-h`/`--help`, `-V`/`--version`.
+Other flags: `--repo <PATH>`, `--config <PATH>`, `--baseline <PATH>`, `--write-baseline <PATH>`, `--stats`, `--sarif-out <PATH>`, `--no-color` (also respects `NO_COLOR`), `--format text|json|md|prompt|sarif`, `--fail-on none|high|medium`, `-h`/`--help`, `-V`/`--version`. Build with `--features mcp` to enable the optional stdio MCP server (`tovmek mcp`).
 
 ### Integrations (Claude Code, Cursor, GitHub Actions)
 
@@ -244,9 +244,9 @@ Minimal GitHub Actions PR gate (using the root [action.yml](action.yml)):
 
 ## Rules
 
-`tovmek` has **31 rules**: **17 high-severity alerts** (exit `1` under `tovmek check --fail-on high`) and **14 review signals** (12 medium, 2 info). AST rules compare old and new parse trees, so untouched pre-existing code and cross-file function moves do not trigger alerts. Every finding carries a confidence level (`high`, `medium`, or `low`) in JSON (`findings[].confidence`) and SARIF 2.1.0 (`runs[].results[].properties.confidence`), and JSON keeps `schema_version: 1` with additive `context` and `coverage` fields (also surfaced in SARIF `properties` bags).
+`tovmek` has **33 rules**: **19 high-severity alerts** (exit `1` under `tovmek check --fail-on high`) and **14 review signals** (12 medium, 2 info). AST rules compare old and new parse trees, so untouched pre-existing code and cross-file function moves do not trigger alerts. Every finding carries a confidence level (`high`, `medium`, or `low`) in JSON (`findings[].confidence`) and SARIF 2.1.0 (`runs[].results[].properties.confidence`), and JSON keeps `schema_version: 1` with additive `context` and `coverage` fields (also surfaced in SARIF `properties` bags).
 
-### High alerts (17)
+### High alerts (19)
 
 | Rule ID | Tier | What it checks |
 | --- | --- | --- |
@@ -267,20 +267,22 @@ Minimal GitHub Actions PR gate (using the root [action.yml](action.yml)):
 | `cors-wildcard-credentials` | Tier 1 | Wildcard or reflected CORS origin (`"*"` / `origin: true` / `AllowAnyOrigin()`) paired with credentials enabled (`credentials: true` / `AllowCredentials()`) in the same config or builder |
 | `import-boundary-violated` | Tier 1 | Opt-in: newly added import violates a `[[boundaries]]` rule in `.tovmek.toml` (delta-only; resolves relative `../`, Python relative dots, and Rust `super::`/`crate::` paths before glob matching; inactive unless configured) |
 | `condition-inverted` | Tier 1 | Guard condition logically inverted or logical operator flipped (`!`, `<↔>=`, `>↔<=`, `===↔!==`, `==↔!=`, `<↔>`, `<=↔>=`, `&&↔||`, boolean literal flips) in modified production code; suppresses De Morgan rewrites, operand swaps, and true-complement `if/else` arm swaps; non-guard branch inversions promote to High on word-bounded sensitive identifiers or symbol names, otherwise emit as Medium |
+| `unsafe-eval-added` | Tier 1 | Dynamic eval/code execution added in production code (`eval`/`Function` in JS/TS, `eval`/`exec` in Python, `eval` in PHP, dynamic `eval`/`instance_eval`/`class_eval`/`module_eval` in Ruby; skips static string literals and block-only Ruby calls) |
+| `unsafe-deserialization-added` | Tier 1 | Unsafe deserialization added in production code (Python `pickle`/`marshal`/`dill`/`shelve`/`yaml.load` without safe Loader, PHP `unserialize` without `allowed_classes => false`, Ruby `Marshal.load`/`YAML.load`/`Psych.load`, C# `BinaryFormatter`; skips `safe_load` variants) |
 
 ### Review signals (14)
 
 | Rule ID | Severity | Tier | What it checks |
 | --- | --- | --- | --- |
 | `public-api-changed` | Info / Medium / High | Tier 1 | Exported/public symbol signature changed or removed (ignores pure whitespace, trailing-comma formatting, and canonical TS type/comment/reorder edits); TS optional property/param additions emit as Info, required additions and compatible/narrowing returns as Medium, and required removals or breaking return type changes as High |
-| `arithmetic-operator-changed` | Medium | Tier 1 | Binary arithmetic operator (`+`, `-`, `*`, `/`, `//`, `%`, `**`), compound assignment, `++`/`--`, or non-commutative operand swap (`a - b` -> `b - a`) changed in a modified production symbol; word-boundary domain confidence weighting; skips string concatenation, Path `/`, and algebraic sign rewrites |
+| `arithmetic-operator-changed` | Medium | Tier 1 | Binary arithmetic/bitwise/shift operator (`+`, `-`, `*`, `/`, `//`, `%`, `**`, `&`, `|`, `^`, `<<`, `>>`, `>>>`), precedence regrouping (`(a + b) * c` -> `a + b * c`), compound assignment, `++`/`--`, or non-commutative operand swap (`a - b` -> `b - a`) changed in a modified production symbol; word-boundary domain confidence weighting; skips string concatenation, Path `/`, Ruby `<<`, C++ streams, Python type/dict/set `|`, and algebraic sign rewrites |
 | `data-selection-changed` | Medium | Tier 1 | Collection data-selection or aggregation strategy changed on the same collection (e.g. `prices[prices.length - 1]` -> `Math.min(...prices)`); normalizes equivalent forms (`at(-1)`, `filter()[0]`/`find()`, `reduce/len`), strips Rust iterator adapters, ignores LHS writes/destructuring and scalar `.min`/`.max` |
 | `error-handling-weakened` | Medium | Tier 1 | Error handler count dropped inside a modified production symbol |
 | `guard-clause-removed` | Medium | Tier 1 | Early-return or throw guard count dropped inside a modified production symbol (including statically falsy guards like `if (false && …)`); attaches exact removed condition snippet, rationale, and verification check context when extracted |
 | `auth-guard-removed` | Medium | Tier 1 | Auth decorator/attribute or FastAPI `Depends` auth guard dropped from a modified production symbol (class-level guards apply to owned methods so hoisting to a class does not trigger; file/router-level middleware additions suppress method drops) |
 | `test-assertion-weakened` | Medium | Tier 1 | Test replaced a value assertion with a weaker or tautological check (`toBeDefined`, `toBeTruthy`, `not.toBeNull`, `not.toBeUndefined`, `assert True`, `assert!(true)`, etc.) |
 | `unsafe-html-sink-added` | Medium | Tier 1 | Dynamic input passed to `dangerouslySetInnerHTML`, `.innerHTML`/`.outerHTML`, `document.write`, `mark_safe`/`Markup`, `template.HTML`, or `.html_safe`/`raw` (skips static literals, `<script type="application/ld+json">` JSON-LD serializers, and direct or 1-hop `DOMPurify`/`sanitizeHtml`/`bleach`/`nh3`/`bluemonday` sanitizers) |
-| `blocking-call-in-async` | Medium | Tier 1 | Blocking sync I/O or sleep added inside an `async` function (`time.sleep`/`requests.*` in Python, `thread::sleep`/`std::fs::*` in Rust, `fs.*Sync` in JS/TS; stops at `spawn_blocking`/`asyncio.to_thread`/`run_in_executor`/`Worker` callback boundaries) |
+| `blocking-call-in-async` | Medium | Tier 1 | Blocking sync I/O or sleep added inside an `async` function (`time.sleep`/`requests.*` in Python, `thread::sleep`/`std::fs::*` in Rust, `fs.*Sync` in JS/TS, `Thread.Sleep`/`.Result`/`.Wait()`/`GetAwaiter().GetResult()`/sync `File.*` in C#; stops at `spawn_blocking`/`asyncio.to_thread`/`run_in_executor`/`Worker`/`Task.Run` callback boundaries) |
 | `condition-replaced` | Medium | Tier 1 | Guard or branch condition expression replaced with different identifiers/member paths (`!input.ready -> !input.valid`); suppresses consistent 1-to-1 parameter/local renames |
 | `threshold-changed` | Medium / Info | Tier 1 | Numeric literal or boundary operator changed in guard/limit/range condition (`count > 8 -> count > 80`, `< -> <=`) with direction and magnitude; suppresses integer `±1` strictness equivalences (`count > 0` ↔ `count >= 1`) and non-limit equality tweaks (`status === 200 -> 201`); small non-guard non-limit branch tweaks emit as Info |
 | `sensitive-surface-touched` | Medium | Tier 0 | Touched migration, CI workflow, dependency manifest, `.env*`, auth/security/permission/rbac/crypto path, or custom `[paths].sensitive` glob |
@@ -337,11 +339,11 @@ Tier 1 runs tree-sitter AST extraction on 9 language families (10 grammars):
 - Ruby (`.rb`)
 - C / C++ (`.c`, `.h`, `.cpp`, `.cc`, `.cxx`, `.hpp`, `.hh`; `.h` headers with C++ syntax route to the C++ parser)
 
-Shared AST condition and threshold rules (`condition-inverted`, `condition-replaced`, `threshold-changed`) run on TypeScript/JavaScript, Python (including `elif`), Rust, and Go. Oversized (>512 KB), minified, binary, generated, and lockfile inputs skip AST parsing and appear in the extraction coverage summary.
+AST condition, threshold, arithmetic, and collection-selection rules (`condition-inverted`, `condition-replaced`, `threshold-changed`, `arithmetic-operator-changed`, `data-selection-changed`) run across all 9 language families (10 grammars). Structured callable API diffing (`ApiSurface::Callable`) covers TypeScript/JavaScript, Python, Rust, and Go. Oversized (>512 KB), minified, binary, generated, and lockfile inputs skip AST parsing and appear in the extraction coverage summary.
 
 ## Benchmarks & Precision
 
-Measured on Windows 11 Home / Intel Core Ultra 9 285H using the stripped release binary (`opt-level = "z"`, fat LTO; baseline benchmarks captured before `v0.2.0`; current suite has 110 tests passing: 108 integration + 2 unit):
+Historical baseline numbers below were captured before `v0.2.0` on Windows 11 Home / Intel Core Ultra 9 285H (prior size-optimized release profile; current release builds use `opt-level = 2` + fat LTO since `v0.3.1`). Run `cargo run --release --example bench_spike -- --check-budgets` to measure the current release build:
 
 | Metric | Measured |
 | --- | --- |
@@ -377,13 +379,13 @@ On Windows, `ingest_ms` is mostly `git.exe` spawn time. The actual work (`diff_m
 
 `tovmek` parses syntax trees without a type checker or whole-repo indexer, which keeps startup fast and zero-config, with a few deliberate tradeoffs:
 
-- Condition/threshold AST rules (`condition-inverted`, `condition-replaced`, `threshold-changed`) currently run on TypeScript/JavaScript, Python, Rust, and Go; other Tier-1 languages still track guard counts (`guard-clause-removed`) and will gain condition-level extraction in future releases.
+- Condition, threshold, arithmetic, and collection-selection AST rules (`condition-inverted`, `condition-replaced`, `threshold-changed`, `arithmetic-operator-changed`, `data-selection-changed`) run across all 9 language families; structured callable API diffing (`ApiSurface::Callable`) covers TypeScript/JavaScript, Python, Rust, and Go, while other Tier-1 languages use signature-level diffs for `public-api-changed`.
 - Deliberate non-goals: no LLM integration, no whole-program type checker or cross-file dataflow/symbolic execution, no test impact analysis, and no background daemon.
 - A brand-new Go `_ = someCall()` without a prior `if err != nil` is not flagged. Without type info, it is impossible to tell error-returning calls from `fmt.Println` or `io.Copy` without drowning you in false positives.
 - Rust `pub struct` field and `pub enum` variant edits show up as behavioral changes rather than `public-api-changed`, to avoid noisy multi-hundred-line struct signatures. Visibility, header, `pub const`, `pub type`, and `pub trait` changes still fire `public-api-changed`.
 - Helper assertion resolution works within the same test file. Moving assertions into an imported helper in another file is not tracked across files.
 - Heavy C/C++ macro usage (like `class API_EXPORT Foo`) can produce localized tree-sitter `syntax-error` spans; structural checks back off locally around those spans instead of guessing.
-- Real-repo validation for the 12 earlier v0.2 security/migration rules has so far been run on a private production monorepo (TypeScript/Next.js, Laravel PHP, SQL migrations, GitHub Actions) and spot-checked on live OSS repos for Python, Go, Rust, and Java (`spf13/cobra`, `encode/httpx`, `BurntSushi/ripgrep`, `pallets/flask`, `google/gson`); the remaining 3 language families (C#, Ruby, and C/C++) are verified against the 108-integration / 2-unit-test recall and false-positive corpus and will be tuned further as real-world diffs turn up edge cases.
+- Real-repo validation for the 12 earlier v0.2 security/migration rules has so far been run on a private production monorepo (TypeScript/Next.js, Laravel PHP, SQL migrations, GitHub Actions) and spot-checked on live OSS repos for Python, Go, Rust, and Java (`spf13/cobra`, `encode/httpx`, `BurntSushi/ripgrep`, `pallets/flask`, `google/gson`); the remaining 3 language families (C#, Ruby, and C/C++) are verified against the automated recall and false-positive test suite and will be tuned further as real-world diffs turn up edge cases.
 - Local-variable tracking for SQL interpolation, command injection, and HTML sanitizers is intentionally 1-hop within the same function to stay fast without whole-program dataflow analysis.
 
 ## Contributing

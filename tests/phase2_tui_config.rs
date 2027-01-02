@@ -253,6 +253,7 @@ fn make_multi_group_bundle() -> AnalysisBundle {
                 alerts_high: 1,
                 signals_medium: 1,
                 signals_info: 0,
+                ..ReportSummary::default()
             },
             coverage: CoverageSummary::default(),
             groups,
@@ -935,6 +936,7 @@ fn tui_wraps_long_diff_lines_dedups_group_counts_and_keeps_filenames_visible() {
                 alerts_high: 0,
                 signals_medium: 1,
                 signals_info: 0,
+                ..ReportSummary::default()
             },
             coverage: CoverageSummary::default(),
             groups: vec![ReviewGroup {

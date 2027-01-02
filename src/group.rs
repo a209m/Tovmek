@@ -107,12 +107,14 @@ pub fn cluster_files(files: &[GroupFileInput<'_>]) -> GroupingOutput {
         .filter(|&i| file_buckets[i] != ReviewBucket::MechanicalNoise)
         .collect();
 
-    // Build deterministic connected components across all non-noise files.
+    // Build deterministic connected components across all non-noise files using inverted indices.
     let mut uf = UnionFind::new(n);
     let mut edge_tags: Vec<BTreeSet<&'static str>> = vec![BTreeSet::new(); n];
 
-    // Precompute normalized path stems and modified symbols (len >= 5).
+    // Precompute normalized paths, stems, and modified/referenced symbols (len >= 5).
     let norm_paths: Vec<String> = files.iter().map(|f| normalize_path(f.path)).collect();
+    let impl_stems: Vec<String> = norm_paths.iter().map(|p| canonical_impl_stem(p)).collect();
+    let is_test_file: Vec<bool> = norm_paths.iter().map(|p| looks_like_test_file(p)).collect();
     let modified_syms: Vec<HashSet<&str>> = files
         .iter()
         .map(|f| {
@@ -159,54 +161,255 @@ pub fn cluster_files(files: &[GroupFileInput<'_>]) -> GroupingOutput {
         })
         .collect();
 
-    for ai in 0..non_noise.len() {
-        let i = non_noise[ai];
-        for &j in &non_noise[ai + 1..] {
-            let mut connected = false;
+    let push_unique = |vec: &mut Vec<usize>, val: usize| {
+        if vec.last() != Some(&val) {
+            vec.push(val);
+        }
+    };
 
-            if has_import_edge(
-                files[i].new_sem,
-                files[i].old_sem,
-                &norm_paths[i],
-                &norm_paths[j],
-            ) || has_import_edge(
-                files[j].new_sem,
-                files[j].old_sem,
-                &norm_paths[j],
-                &norm_paths[i],
-            ) {
-                edge_tags[i].insert("import-edge");
-                edge_tags[j].insert("import-edge");
-                connected = true;
+    // 1. Import-edge inverted indices.
+    let mut by_js_target: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut by_crate_target: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut by_stem: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut by_py_suffix: HashMap<&str, Vec<usize>> = HashMap::new();
+    for &j in &non_noise {
+        let target_path = norm_paths[j].as_str();
+        let target_no_ext = strip_ext(target_path);
+        let target_stem = file_stem_key(target_path);
+        let target_mod_stem = target_no_ext.strip_suffix("/mod").unwrap_or(target_no_ext);
+        let target_index_stem = target_no_ext
+            .strip_suffix("/index")
+            .unwrap_or(target_no_ext);
+        let crate_target = target_no_ext.strip_prefix("src/").unwrap_or(target_no_ext);
+        let crate_mod = target_mod_stem
+            .strip_prefix("src/")
+            .unwrap_or(target_mod_stem);
+
+        push_unique(by_js_target.entry(target_no_ext).or_default(), j);
+        push_unique(by_js_target.entry(target_index_stem).or_default(), j);
+        push_unique(by_js_target.entry(target_path).or_default(), j);
+        if !crate_target.is_empty() {
+            push_unique(by_crate_target.entry(crate_target).or_default(), j);
+        }
+        if !crate_mod.is_empty() {
+            push_unique(by_crate_target.entry(crate_mod).or_default(), j);
+        }
+        if !target_stem.is_empty() {
+            push_unique(by_stem.entry(target_stem).or_default(), j);
+        }
+        let mut pos = 0usize;
+        while let Some(slash) = target_no_ext[pos..].find('/') {
+            let next = pos + slash + 1;
+            if next < target_no_ext.len() {
+                push_unique(by_py_suffix.entry(&target_no_ext[next..]).or_default(), j);
             }
+            pos = next;
+        }
+    }
 
-            if has_shared_symbol_edge(
-                &modified_syms[i],
-                &referenced_tokens[j],
-                &modified_syms[j],
-                &referenced_tokens[i],
-            ) {
-                edge_tags[i].insert("shared-symbol");
-                edge_tags[j].insert("shared-symbol");
-                connected = true;
-            }
-
-            if is_test_impl_pair(&norm_paths[i], &norm_paths[j]) {
-                edge_tags[i].insert("test-pair");
-                edge_tags[j].insert("test-pair");
-                connected = true;
-            } else {
-                let dir_i = parent_dir(&norm_paths[i]);
-                let dir_j = parent_dir(&norm_paths[j]);
-                if !dir_i.is_empty() && dir_i == dir_j {
-                    edge_tags[i].insert("same-dir");
-                    edge_tags[j].insert("same-dir");
-                    connected = true;
+    for &i in &non_noise {
+        let from_dir = parent_dir(&norm_paths[i]);
+        let mut link_targets = |targets: &[usize]| {
+            for &j in targets {
+                if j != i {
+                    edge_tags[i].insert("import-edge");
+                    edge_tags[j].insert("import-edge");
+                    uf.union(i, j);
                 }
             }
+        };
+        for sem in [files[i].new_sem, files[i].old_sem].into_iter().flatten() {
+            for imp in &sem.imports {
+                let src = imp.source.as_str();
+                if src.starts_with("./") || src.starts_with("../") {
+                    let resolved = resolve_relative(from_dir, src);
+                    if let Some(ts) = by_js_target.get(resolved.as_str()) {
+                        link_targets(ts);
+                    }
+                }
+                if let Some(rest) = src.strip_prefix("crate::") {
+                    let seg_path = rest.replace("::", "/");
+                    for (idx, b) in seg_path.bytes().enumerate() {
+                        if b == b'/'
+                            && let Some(ts) = by_crate_target.get(&seg_path[..idx])
+                        {
+                            link_targets(ts);
+                        }
+                    }
+                    if let Some(ts) = by_crate_target.get(seg_path.as_str()) {
+                        link_targets(ts);
+                    }
+                }
+                if let Some(rest) = src.strip_prefix("super::") {
+                    let seg = rest.split("::").next().unwrap_or("");
+                    if !seg.is_empty()
+                        && seg != "*"
+                        && let Some(ts) = by_stem.get(seg)
+                    {
+                        link_targets(ts);
+                    }
+                }
+                if src.starts_with('.') {
+                    let mod_name = src.trim_start_matches('.').replace('.', "/");
+                    if !mod_name.is_empty() {
+                        if let Some(ts) = by_stem.get(mod_name.as_str()) {
+                            link_targets(ts);
+                        }
+                        if let Some(ts) = by_py_suffix.get(mod_name.as_str()) {
+                            link_targets(ts);
+                        }
+                    }
+                } else if src.len() >= 3 && !src.contains("::") {
+                    let last = src.rsplit(['.', '/']).next().unwrap_or(src);
+                    if last != "mod"
+                        && last != "index"
+                        && let Some(ts) = by_stem.get(last)
+                    {
+                        link_targets(ts);
+                    }
+                }
+            }
+        }
+    }
 
-            if connected {
-                uf.union(i, j);
+    // 2. Shared-symbol inverted indices (O(|mod| + |ref|) per token).
+    let mut by_mod_sym: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut by_ref_tok: HashMap<&str, Vec<usize>> = HashMap::new();
+    for &i in &non_noise {
+        for &sym in &modified_syms[i] {
+            by_mod_sym.entry(sym).or_default().push(i);
+        }
+        for &tok in &referenced_tokens[i] {
+            by_ref_tok.entry(tok).or_default().push(i);
+        }
+    }
+    for (sym, mods) in by_mod_sym {
+        let Some(refs) = by_ref_tok.get(sym) else {
+            continue;
+        };
+        if mods.len() == 1 && refs.len() == 1 && mods[0] == refs[0] {
+            continue;
+        }
+        let first_ref = refs[0];
+        let has_second_ref = refs.len() >= 2;
+        for &i in &mods {
+            if first_ref != i || has_second_ref {
+                edge_tags[i].insert("shared-symbol");
+            }
+        }
+        let first_mod = mods[0];
+        let has_second_mod = mods.len() >= 2;
+        for &j in refs {
+            if first_mod != j || has_second_mod {
+                edge_tags[j].insert("shared-symbol");
+            }
+        }
+        if mods.len() == 1 {
+            let m = mods[0];
+            for &j in refs {
+                if j != m {
+                    uf.union(m, j);
+                }
+            }
+        } else if refs.len() == 1 {
+            let r = refs[0];
+            for &i in &mods {
+                if i != r {
+                    uf.union(r, i);
+                }
+            }
+        } else {
+            let m0 = mods[0];
+            let m1 = mods[1];
+            let mut r_out = None;
+            for &j in refs {
+                if j != m0 {
+                    uf.union(m0, j);
+                    if j != m1 {
+                        r_out = Some(j);
+                    }
+                } else {
+                    uf.union(m1, j);
+                }
+            }
+            if let Some(ro) = r_out {
+                for &i in &mods {
+                    if i != ro {
+                        uf.union(ro, i);
+                    }
+                }
+            } else {
+                // refs == {m0, m1}: union m0 and m1 directly plus remaining mods via refs[0]/refs[1].
+                uf.union(m0, m1);
+                for &i in &mods[2..] {
+                    uf.union(m0, i);
+                }
+            }
+        }
+    }
+
+    // 3. Test-impl pair inverted index.
+    let mut by_impl_stem: HashMap<&str, (Vec<usize>, Vec<usize>)> = HashMap::new();
+    for &i in &non_noise {
+        let stem = impl_stems[i].as_str();
+        if stem.is_empty() {
+            continue;
+        }
+        let entry = by_impl_stem.entry(stem).or_default();
+        if is_test_file[i] {
+            entry.1.push(i);
+        } else {
+            entry.0.push(i);
+        }
+    }
+    for (impls, tests) in by_impl_stem.into_values() {
+        if impls.is_empty() || tests.is_empty() {
+            continue;
+        }
+        let anchor = impls[0];
+        for &i in &impls {
+            edge_tags[i].insert("test-pair");
+            uf.union(anchor, i);
+        }
+        for &j in &tests {
+            edge_tags[j].insert("test-pair");
+            uf.union(anchor, j);
+        }
+    }
+
+    // 4. Same-directory inverted index (preserving exact `else` semantics vs test-pair).
+    let mut by_dir: HashMap<&str, Vec<usize>> = HashMap::new();
+    for &i in &non_noise {
+        let dir = parent_dir(&norm_paths[i]);
+        if !dir.is_empty() {
+            by_dir.entry(dir).or_default().push(i);
+        }
+    }
+    for members in by_dir.into_values() {
+        if members.len() < 2 {
+            continue;
+        }
+        let anchor = members[0];
+        let mut stem_counts: HashMap<(&str, bool), usize> = HashMap::new();
+        for &i in &members {
+            let stem = impl_stems[i].as_str();
+            if !stem.is_empty() {
+                *stem_counts.entry((stem, is_test_file[i])).or_insert(0) += 1;
+            }
+            uf.union(anchor, i);
+        }
+        for &i in &members {
+            let stem = impl_stems[i].as_str();
+            let opp_count = if stem.is_empty() {
+                0
+            } else {
+                stem_counts
+                    .get(&(stem, !is_test_file[i]))
+                    .copied()
+                    .unwrap_or(0)
+            };
+            if members.len() - 1 > opp_count {
+                edge_tags[i].insert("same-dir");
             }
         }
     }
@@ -428,13 +631,25 @@ fn classify_bucket(f: &GroupFileInput<'_>) -> (ReviewBucket, Vec<String>) {
         _ => {}
     }
 
-    if f.delta.is_pure_move {
+    let has_outside_change = has_meaningful_hunk_outside_symbols(f.line_diff, f.delta);
+    let has_non_move_sym_change = f.delta.symbols.iter().any(|s| {
+        s.export_dropped
+            || (s.new_line.is_some()
+                && (s.auth_guard_delta < 0
+                    || s.api_change
+                        .as_ref()
+                        .is_some_and(|c| !matches!(c, crate::delta::ApiChangeKind::Unchanged))))
+    });
+    if f.delta.is_pure_move
+        && !f.delta.exports_changed
+        && !has_outside_change
+        && !has_non_move_sym_change
+    {
         tags.push("pure-move".to_string());
         return (ReviewBucket::MechanicalNoise, tags);
     }
 
     let ws_only = f.line_diff.meaningful_lines == 0 && f.line_diff.mechanical_lines > 0;
-    let has_outside_change = has_meaningful_hunk_outside_symbols(f.line_diff, f.delta);
     if !f.delta.has_behavioral_change
         && (ws_only || (f.delta.is_formatting_only && !has_outside_change))
     {
@@ -512,6 +727,18 @@ fn has_meaningful_hunk_outside_symbols(line_diff: &LineDiffSummary, delta: &File
     let in_any_symbol = |start: usize, count: usize, is_new: bool| -> bool {
         let end = start + count.saturating_sub(1);
         delta.symbols.iter().any(|s| {
+            if !is_new
+                && matches!(
+                    s.change,
+                    DeltaKind::Moved {
+                        other_path: Some(_),
+                        ..
+                    }
+                )
+                && s.new_line.is_some()
+            {
+                return false;
+            }
             let span = if is_new { s.new_span } else { s.old_span };
             span.is_some_and(|sp| start >= sp.start_line && end <= sp.end_line)
         })
@@ -731,88 +958,6 @@ fn is_ident_like(tok: &str) -> bool {
     };
     (first.is_ascii_alphabetic() || first == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
-fn has_import_edge(
-    new_sem: Option<&FileSemantics>,
-    old_sem: Option<&FileSemantics>,
-    from_path: &str,
-    target_path: &str,
-) -> bool {
-    let target_no_ext = strip_ext(target_path);
-    let target_stem = file_stem_key(target_path);
-    let target_mod_stem = target_no_ext.strip_suffix("/mod").unwrap_or(target_no_ext);
-    let target_index_stem = target_no_ext
-        .strip_suffix("/index")
-        .unwrap_or(target_no_ext);
-    let from_dir = parent_dir(from_path);
-
-    for sem in [new_sem, old_sem].into_iter().flatten() {
-        for imp in &sem.imports {
-            let src = imp.source.as_str();
-            // JS/TS relative imports: ./foo, ../bar
-            if src.starts_with("./") || src.starts_with("../") {
-                let resolved = resolve_relative(from_dir, src);
-                if resolved == target_no_ext
-                    || resolved == target_index_stem
-                    || resolved == target_path
-                {
-                    return true;
-                }
-            }
-            // Rust crate:: / super:: imports
-            if let Some(rest) = src.strip_prefix("crate::") {
-                let seg_path = rest.replace("::", "/");
-                let crate_target = target_no_ext.strip_prefix("src/").unwrap_or(target_no_ext);
-                let crate_mod = target_mod_stem
-                    .strip_prefix("src/")
-                    .unwrap_or(target_mod_stem);
-                if seg_path == crate_target
-                    || seg_path.starts_with(&format!("{crate_target}/"))
-                    || seg_path == crate_mod
-                    || seg_path.starts_with(&format!("{crate_mod}/"))
-                {
-                    return true;
-                }
-            }
-            if let Some(rest) = src.strip_prefix("super::") {
-                let seg = rest.split("::").next().unwrap_or("");
-                if !seg.is_empty() && seg != "*" && seg == target_stem {
-                    return true;
-                }
-            }
-            // Python relative imports (.foo / ..bar) or direct module stem match.
-            if src.starts_with('.') {
-                let mod_name = src.trim_start_matches('.').replace('.', "/");
-                if !mod_name.is_empty()
-                    && (mod_name == target_stem || target_no_ext.ends_with(&format!("/{mod_name}")))
-                {
-                    return true;
-                }
-            } else if src.len() >= 3 && !src.contains("::") {
-                let last = src.rsplit(['.', '/']).next().unwrap_or(src);
-                if last == target_stem && target_stem != "mod" && target_stem != "index" {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-fn has_shared_symbol_edge(
-    mod_a: &HashSet<&str>,
-    ref_b: &HashSet<&str>,
-    mod_b: &HashSet<&str>,
-    ref_a: &HashSet<&str>,
-) -> bool {
-    mod_a.iter().any(|name| ref_b.contains(name)) || mod_b.iter().any(|name| ref_a.contains(name))
-}
-
-fn is_test_impl_pair(a: &str, b: &str) -> bool {
-    let base_a = canonical_impl_stem(a);
-    let base_b = canonical_impl_stem(b);
-    !base_a.is_empty() && base_a == base_b && (looks_like_test_file(a) != looks_like_test_file(b))
 }
 
 fn has_test_suffix(orig: &str, suffix: &str) -> bool {

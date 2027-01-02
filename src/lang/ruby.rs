@@ -1,10 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use tree_sitter::{Node, Tree};
 
 use crate::ir::{
     ArithOpInfo, ConditionExpr, ConditionInfo, Export, FileSemantics, Import, PrimitiveKind,
-    Symbol, SymbolKind, Visibility, fnv1a_64_str, fnv1a_64_tokens,
+    SelectionInfo, Symbol, SymbolKind, Visibility, fnv1a_64_str, fnv1a_64_tokens,
 };
 
 use super::{
@@ -24,6 +24,8 @@ struct BodyStats {
     error_handler_count: u32,
     conditions: Vec<ConditionInfo>,
     arith_ops: Vec<ArithOpInfo>,
+    selections: Vec<SelectionInfo>,
+    consumed_selection_spans: HashSet<(usize, usize)>,
 }
 
 #[derive(Clone, Default)]
@@ -42,7 +44,9 @@ fn collect_comments(root: Node<'_>, bytes: &[u8], file_is_test: bool, sem: &mut 
     if !bytes.contains(&b'#')
         || (!super::contains_ascii_ci(bytes, b"rubocop:")
             && !super::contains_ascii_ci(bytes, b"standard:disable")
-            && !super::contains_ascii_ci(bytes, b"reek:"))
+            && !super::contains_ascii_ci(bytes, b"reek:")
+            && !super::contains_ascii_ci(bytes, b"brakeman:ignore")
+            && !super::contains_ascii_ci(bytes, b"nosec"))
     {
         return;
     }
@@ -56,6 +60,8 @@ fn collect_comments(root: Node<'_>, bytes: &[u8], file_is_test: bool, sem: &mut 
                 || body.starts_with("rubocop:todo")
                 || body.starts_with("standard:disable")
                 || body.starts_with("reek:")
+                || body.starts_with("brakeman:ignore")
+                || body.starts_with("nosec")
             {
                 sem.primitives.push(make_primitive(
                     PrimitiveKind::LintSuppression,
@@ -94,7 +100,7 @@ fn walk_statements(
                 "public" => current_vis = Visibility::Public,
                 _ => {
                     let mut dummy = BodyStats::default();
-                    scan_node_for_stats(child, bytes, in_test, &mut dummy, ctx, sem);
+                    scan_node_for_stats(child, bytes, in_test, &mut dummy, ctx, sem, 0);
                 }
             },
             "class" | "module" => extract_class_or_module(child, bytes, in_test, owner, ctx, sem),
@@ -110,7 +116,7 @@ fn walk_statements(
             "call" => handle_call_statement(child, bytes, in_test, owner, ctx, sem),
             _ => {
                 let mut dummy = BodyStats::default();
-                scan_node_for_stats(child, bytes, in_test, &mut dummy, ctx, sem);
+                scan_node_for_stats(child, bytes, in_test, &mut dummy, ctx, sem, 0);
             }
         }
     }
@@ -205,7 +211,7 @@ fn extract_method(
     let signature = extract_signature(node, body, bytes);
     let mut stats = BodyStats::default();
     let (tokens, body_hash) = if let Some(b) = body {
-        scan_node_for_stats(b, bytes, in_test || is_test_method, &mut stats, ctx, sem);
+        scan_node_for_stats(b, bytes, in_test || is_test_method, &mut stats, ctx, sem, 0);
         let t = collect_normalized_tokens(b, bytes);
         let h = fnv1a_64_tokens(&t);
         (t, h)
@@ -237,7 +243,7 @@ fn extract_method(
         error_handler_count: stats.error_handler_count,
         conditions: stats.conditions,
         arith_ops: stats.arith_ops,
-        selections: Vec::new(),
+        selections: stats.selections,
         api_surface: None,
     });
 }
@@ -252,7 +258,7 @@ fn handle_call_statement(
 ) {
     let Some(method_node) = call.child_by_field_name("method") else {
         let mut dummy = BodyStats::default();
-        scan_node_for_stats(call, bytes, in_test, &mut dummy, ctx, sem);
+        scan_node_for_stats(call, bytes, in_test, &mut dummy, ctx, sem, 0);
         return;
     };
     let method_name = node_text(method_node, bytes);
@@ -348,7 +354,7 @@ fn handle_call_statement(
         let (tokens, body_hash) = if let Some(block) = call.child_by_field_name("block") {
             let body = block.child_by_field_name("body").unwrap_or(block);
             let mut blk_ctx = ctx.clone();
-            scan_node_for_stats(body, bytes, true, &mut stats, &mut blk_ctx, sem);
+            scan_node_for_stats(body, bytes, true, &mut stats, &mut blk_ctx, sem, 0);
             let t = collect_normalized_tokens(body, bytes);
             let h = fnv1a_64_tokens(&t);
             (t, h)
@@ -374,14 +380,14 @@ fn handle_call_statement(
             error_handler_count: stats.error_handler_count,
             conditions: stats.conditions,
             arith_ops: stats.arith_ops,
-            selections: Vec::new(),
+            selections: stats.selections,
             api_surface: None,
         });
         return;
     }
 
     let mut dummy = BodyStats::default();
-    scan_node_for_stats(call, bytes, in_test, &mut dummy, ctx, sem);
+    scan_node_for_stats(call, bytes, in_test, &mut dummy, ctx, sem, 0);
 }
 
 fn scan_node_for_stats(
@@ -391,37 +397,96 @@ fn scan_node_for_stats(
     stats: &mut BodyStats,
     ctx: &mut RbCtx,
     sem: &mut FileSemantics,
+    depth: usize,
 ) {
+    if depth >= super::MAX_AST_DEPTH {
+        return;
+    }
     if !in_test {
-        expr::scan_arith_node(node, bytes, &mut stats.arith_ops);
+        expr::scan_selection_node(
+            node,
+            bytes,
+            &mut stats.selections,
+            &mut stats.consumed_selection_spans,
+        );
+        if !expr::is_within_consumed_spans(node, &stats.consumed_selection_spans) {
+            expr::scan_arith_node(node, bytes, &mut stats.arith_ops);
+        }
     }
     match node.kind() {
         "lambda" => {
             let saved_guards = stats.guard_count;
             let saved_conds = stats.conditions.len();
             let saved_arith = stats.arith_ops.len();
+            let saved_sel = stats.selections.len();
             let mut inner_ctx = ctx.clone();
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
                 if !is_comment_kind(child.kind()) {
-                    scan_node_for_stats(child, bytes, in_test, stats, &mut inner_ctx, sem);
+                    scan_node_for_stats(
+                        child,
+                        bytes,
+                        in_test,
+                        stats,
+                        &mut inner_ctx,
+                        sem,
+                        depth + 1,
+                    );
                 }
             }
             stats.guard_count = saved_guards;
             stats.conditions.truncate(saved_conds);
             stats.arith_ops.truncate(saved_arith);
+            stats.selections.truncate(saved_sel);
             return;
         }
         "assignment" => {
             record_rb_assign(node, bytes, &mut ctx.vars);
+            if let (Some(left), Some(right)) = (
+                node.child_by_field_name("left"),
+                node.child_by_field_name("right"),
+            ) {
+                let lhs = normalize_ws(node_text(left, bytes));
+                let rhs = normalize_ws(node_text(right, bytes));
+                if (lhs == "verify_mode" || lhs.ends_with(".verify_mode"))
+                    && matches!(
+                        rhs.as_str(),
+                        "OpenSSL::SSL::VERIFY_NONE" | "::OpenSSL::SSL::VERIFY_NONE" | "VERIFY_NONE"
+                    )
+                {
+                    sem.primitives.push(make_primitive(
+                        PrimitiveKind::TlsVerificationDisabled,
+                        node_span(node),
+                        in_test,
+                        normalize_ws(node_text(node, bytes)),
+                    ));
+                }
+            }
         }
         "scope_resolution" => {
-            if normalize_ws(node_text(node, bytes)) == "OpenSSL::SSL::VERIFY_NONE" {
+            let txt = normalize_ws(node_text(node, bytes));
+            let in_verify_mode_assign = node.parent().is_some_and(|p| {
+                p.kind() == "assignment"
+                    && p.child_by_field_name("left").is_some_and(|l| {
+                        let lhs = normalize_ws(node_text(l, bytes));
+                        lhs == "verify_mode" || lhs.ends_with(".verify_mode")
+                    })
+            });
+            let nested_in_scope = node
+                .parent()
+                .is_some_and(|p| p.kind() == "scope_resolution");
+            if !in_verify_mode_assign
+                && !nested_in_scope
+                && matches!(
+                    txt.as_str(),
+                    "OpenSSL::SSL::VERIFY_NONE" | "::OpenSSL::SSL::VERIFY_NONE"
+                )
+            {
                 sem.primitives.push(make_primitive(
                     PrimitiveKind::TlsVerificationDisabled,
                     node_span(node),
                     in_test,
-                    "OpenSSL::SSL::VERIFY_NONE",
+                    txt,
                 ));
             }
         }
@@ -454,16 +519,26 @@ fn scan_node_for_stats(
             let saved_guards = stats.guard_count;
             let saved_conds = stats.conditions.len();
             let saved_arith = stats.arith_ops.len();
+            let saved_sel = stats.selections.len();
             let mut inner_ctx = ctx.clone();
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
                 if !is_comment_kind(child.kind()) {
-                    scan_node_for_stats(child, bytes, in_test, stats, &mut inner_ctx, sem);
+                    scan_node_for_stats(
+                        child,
+                        bytes,
+                        in_test,
+                        stats,
+                        &mut inner_ctx,
+                        sem,
+                        depth + 1,
+                    );
                 }
             }
             stats.guard_count = saved_guards;
             stats.conditions.truncate(saved_conds);
             stats.arith_ops.truncate(saved_arith);
+            stats.selections.truncate(saved_sel);
             return;
         }
         "rescue" => {
@@ -490,7 +565,7 @@ fn scan_node_for_stats(
                     let mut bc = b.walk();
                     for ch in b.named_children(&mut bc) {
                         if !is_comment_kind(ch.kind()) {
-                            scan_node_for_stats(ch, bytes, in_test, stats, ctx, sem);
+                            scan_node_for_stats(ch, bytes, in_test, stats, ctx, sem, depth + 1);
                         }
                     }
                 }
@@ -581,6 +656,7 @@ fn scan_node_for_stats(
                 let alt = node.child_by_field_name("alternative");
                 let mut info = extract_condition_info(node, cd, cs, alt, is_guard, bytes);
                 info.expr = ConditionExpr::Not(Box::new(info.expr));
+                info.raw = format!("!({})", info.raw);
                 stats.conditions.push(info);
             }
         }
@@ -644,7 +720,7 @@ fn scan_node_for_stats(
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         if !is_comment_kind(child.kind()) {
-            scan_node_for_stats(child, bytes, in_test, stats, ctx, sem);
+            scan_node_for_stats(child, bytes, in_test, stats, ctx, sem, depth + 1);
         }
     }
 }
@@ -953,6 +1029,34 @@ fn classify_rb_expr(
     }
 }
 
+fn looks_like_rb_where_sql(static_text: &str) -> bool {
+    if looks_like_sql_text(static_text) {
+        return true;
+    }
+    let lower = static_text.to_ascii_lowercase();
+    let lb = lower.as_bytes();
+    let has_sql_eq = lb.iter().enumerate().any(|(i, &b)| {
+        b == b'='
+            && lb.get(i.wrapping_sub(1)) != Some(&b'=')
+            && lb.get(i + 1) != Some(&b'=')
+            && lb.get(i + 1) != Some(&b'>')
+    });
+    has_sql_eq
+        || [
+            " like ",
+            " ilike ",
+            " in ",
+            " in(",
+            " is ",
+            " between ",
+            "<>",
+            " > ",
+            " < ",
+        ]
+        .iter()
+        .any(|kw| lower.contains(kw))
+}
+
 fn is_rb_dynamic_where_arg(
     node: Node<'_>,
     bytes: &[u8],
@@ -960,18 +1064,35 @@ fn is_rb_dynamic_where_arg(
 ) -> bool {
     match node.kind() {
         "string" => {
-            let (_, interps) = split_rb_string(node, bytes);
+            let (static_text, interps) = split_rb_string(node, bytes);
             !interps.is_empty()
                 && interps
                     .iter()
                     .any(|e| !is_rb_static_or_placeholder(*e, bytes, vars))
+                && looks_like_rb_where_sql(&static_text)
         }
         "binary" => {
             let mut parts = Vec::new();
-            flatten_rb_plus(node, bytes, &mut parts)
-                && parts
-                    .iter()
-                    .any(|p| !is_rb_static_or_placeholder(*p, bytes, vars))
+            if !flatten_rb_plus(node, bytes, &mut parts) {
+                return false;
+            }
+            let mut static_text = String::new();
+            let mut has_dynamic = false;
+            for p in &parts {
+                if p.kind() == "string" {
+                    let (st, interps) = split_rb_string(*p, bytes);
+                    static_text.push_str(&st);
+                    if !interps
+                        .iter()
+                        .all(|e| is_rb_static_or_placeholder(*e, bytes, vars))
+                    {
+                        has_dynamic = true;
+                    }
+                } else if !is_rb_static_or_placeholder(*p, bytes, vars) {
+                    has_dynamic = true;
+                }
+            }
+            has_dynamic && looks_like_rb_where_sql(&static_text)
         }
         "identifier" => matches!(
             vars.get(node_text(node, bytes).trim()),
@@ -1008,7 +1129,7 @@ fn is_inside_rb_http_call(pair: Node<'_>, key: &str, bytes: &[u8]) -> bool {
                     return true;
                 }
             }
-            "call" | "method_call" => {
+            "call" => {
                 let recv = n
                     .child_by_field_name("receiver")
                     .map(|r| normalize_ws(node_text(r, bytes)))
@@ -1128,11 +1249,15 @@ fn check_rb_security_call(
         return;
     }
 
-    // File-level auth guard: before_action :authenticate_user! / :require_admin / etc.
+    // File-level auth guard: unscoped before_action :authenticate_user! / :require_admin / etc.
     if !in_test && mname == "before_action" {
-        let auth_match = args
+        let is_scoped = args
             .iter()
-            .any(|a| a.kind() != "pair" && crate::lang::is_auth_guard_name(node_text(*a, bytes)));
+            .any(|a| a.kind() == "pair" && matches!(rb_pair_key(*a, bytes), "only" | "except"));
+        let auth_match = !is_scoped
+            && args.iter().any(|a| {
+                a.kind() != "pair" && crate::lang::is_auth_guard_name(node_text(*a, bytes))
+            });
         if auth_match {
             sem.file_auth_guard_count = sem.file_auth_guard_count.saturating_add(1);
         }
@@ -1214,6 +1339,56 @@ fn check_rb_security_call(
         .copied()
         .filter(|a| a.kind() != "pair")
         .collect();
+    let eval_positional: Vec<Node<'_>> = positional
+        .iter()
+        .copied()
+        .filter(|a| a.kind() != "block_argument")
+        .collect();
+
+    // UnsafeEval: eval/instance_eval/class_eval/module_eval with non-literal positional arg
+    let is_eval_callee = match mname {
+        "eval" => {
+            recv.is_none() || matches!(recv.as_deref(), Some("Kernel" | "::Kernel" | "binding"))
+        }
+        "instance_eval" | "class_eval" | "module_eval" => true,
+        _ => false,
+    };
+    if is_eval_callee
+        && let Some(&first_arg) = eval_positional.first()
+        && !matches!(
+            classify_rb_expr(first_arg, bytes, &ctx.vars),
+            LocalVarKind::StaticLiteral
+        )
+    {
+        sem.primitives.push(make_primitive(
+            PrimitiveKind::UnsafeEval,
+            node_span(call),
+            in_test,
+            normalize_ws(node_text(call, bytes)),
+        ));
+    }
+
+    // UnsafeDeserialization: Marshal.load/restore, YAML.load/unsafe_load, Psych.load/unsafe_load
+    let is_unsafe_deser = !positional.is_empty()
+        && recv.as_deref().is_some_and(|r| {
+            let is_marshal = r == "Marshal" || r.ends_with("::Marshal");
+            let is_yaml = r == "YAML" || r.ends_with("::YAML");
+            let is_psych = r == "Psych" || r.ends_with("::Psych");
+            (is_marshal && matches!(mname, "load" | "restore"))
+                || ((is_yaml || is_psych)
+                    && matches!(
+                        mname,
+                        "load" | "unsafe_load" | "load_file" | "unsafe_load_file" | "load_stream"
+                    ))
+        });
+    if is_unsafe_deser {
+        sem.primitives.push(make_primitive(
+            PrimitiveKind::UnsafeDeserialization,
+            node_span(call),
+            in_test,
+            normalize_ws(node_text(call, bytes)),
+        ));
+    }
     let is_cmd_call = (matches!(mname, "system" | "exec")
         && (recv.is_none() || recv.as_deref() == Some("Kernel")))
         || (recv

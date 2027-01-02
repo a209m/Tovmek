@@ -1,10 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use tree_sitter::{Node, Tree};
 
 use crate::ir::{
-    ArithOpInfo, ConditionInfo, Export, FileSemantics, Import, PrimitiveKind, Symbol, SymbolKind,
-    Visibility, fnv1a_64_str, fnv1a_64_tokens,
+    ArithOpInfo, ConditionInfo, Export, FileSemantics, Import, PrimitiveKind, SelectionInfo,
+    Symbol, SymbolKind, Visibility, fnv1a_64_str, fnv1a_64_tokens,
 };
 
 use super::{
@@ -23,12 +23,18 @@ struct BodyStats {
     error_handler_count: u32,
     conditions: Vec<ConditionInfo>,
     arith_ops: Vec<ArithOpInfo>,
+    selections: Vec<SelectionInfo>,
+    consumed_selection_spans: HashSet<(usize, usize)>,
 }
 
 #[derive(Clone, Default)]
 struct CsCtx {
     vars: HashMap<String, LocalVarKind>,
+    binary_formatter_fields: HashSet<String>,
+    binary_formatter_locals: HashSet<String>,
+    shadowed_bf_locals: HashSet<String>,
     class_auth_guards: u16,
+    in_async: bool,
 }
 
 pub fn extract(bytes: &[u8], tree: &Tree, file_is_test: bool, sem: &mut FileSemantics) {
@@ -142,9 +148,13 @@ fn walk_members(
                         let mut vc = sub.walk();
                         for d in sub.named_children(&mut vc) {
                             if d.kind() == "variable_declarator" {
-                                record_cs_var_decl(d, bytes, &mut ctx.vars);
-                                let mut dummy = BodyStats::default();
-                                scan_node_for_stats(d, bytes, in_test, &mut dummy, ctx, sem);
+                                record_cs_field_decl(d, bytes, ctx);
+                                if let Some(val) = cs_var_decl_value(d) {
+                                    let mut dummy = BodyStats::default();
+                                    scan_node_for_stats(
+                                        val, bytes, in_test, &mut dummy, ctx, sem, 0,
+                                    );
+                                }
                             }
                         }
                     }
@@ -161,7 +171,7 @@ fn walk_members(
             }
             "global_statement" => {
                 let mut dummy = BodyStats::default();
-                scan_node_for_stats(child, bytes, in_test, &mut dummy, ctx, sem);
+                scan_node_for_stats(child, bytes, in_test, &mut dummy, ctx, sem, 0);
             }
             _ => {}
         }
@@ -267,6 +277,8 @@ fn extract_method(
         Visibility::Private
     };
     let mods = parse_modifiers_and_attrs(node, bytes, default_vis, in_test, sem);
+    ctx.in_async = has_cs_async_modifier(node, bytes);
+    seed_cs_params_binary_formatters(node, bytes, ctx);
     let is_test_method = mods.is_test || (in_test && name.starts_with("Test"));
     let auth_guards = if !in_test && !is_test_method {
         ctx.class_auth_guards.saturating_add(mods.auth_guards)
@@ -288,7 +300,7 @@ fn extract_method(
     let signature = extract_signature(node, body, bytes);
     let mut stats = BodyStats::default();
     let (tokens, body_hash) = if let Some(b) = body {
-        scan_node_for_stats(b, bytes, in_test || is_test_method, &mut stats, ctx, sem);
+        scan_node_for_stats(b, bytes, in_test || is_test_method, &mut stats, ctx, sem, 0);
         let t = collect_normalized_tokens(b, bytes);
         let h = fnv1a_64_tokens(&t);
         (t, h)
@@ -317,7 +329,7 @@ fn extract_method(
         error_handler_count: stats.error_handler_count,
         conditions: stats.conditions,
         arith_ops: stats.arith_ops,
-        selections: Vec::new(),
+        selections: stats.selections,
         api_surface: None,
     });
 }
@@ -469,44 +481,87 @@ fn scan_node_for_stats(
     stats: &mut BodyStats,
     ctx: &mut CsCtx,
     sem: &mut FileSemantics,
+    depth: usize,
 ) {
+    if depth >= super::MAX_AST_DEPTH {
+        return;
+    }
     if !in_test {
-        expr::scan_arith_node(node, bytes, &mut stats.arith_ops);
+        expr::scan_selection_node(
+            node,
+            bytes,
+            &mut stats.selections,
+            &mut stats.consumed_selection_spans,
+        );
+        if !expr::is_within_consumed_spans(node, &stats.consumed_selection_spans) {
+            expr::scan_arith_node(node, bytes, &mut stats.arith_ops);
+        }
     }
     match node.kind() {
         "lambda_expression" | "anonymous_method_expression" | "local_function_statement" => {
             let saved_guards = stats.guard_count;
             let saved_conds = stats.conditions.len();
             let saved_arith = stats.arith_ops.len();
+            let saved_sel = stats.selections.len();
             let mut inner_ctx = ctx.clone();
+            inner_ctx.in_async = has_cs_async_modifier(node, bytes);
+            seed_cs_params_binary_formatters(node, bytes, &mut inner_ctx);
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
                 if !is_comment_kind(child.kind()) {
-                    scan_node_for_stats(child, bytes, in_test, stats, &mut inner_ctx, sem);
+                    scan_node_for_stats(
+                        child,
+                        bytes,
+                        in_test,
+                        stats,
+                        &mut inner_ctx,
+                        sem,
+                        depth + 1,
+                    );
                 }
             }
             stats.guard_count = saved_guards;
             stats.conditions.truncate(saved_conds);
             stats.arith_ops.truncate(saved_arith);
+            stats.selections.truncate(saved_sel);
             return;
         }
         "variable_declarator" => {
-            record_cs_var_decl(node, bytes, &mut ctx.vars);
+            record_cs_var_decl(node, bytes, ctx);
         }
         "assignment_expression" => {
-            record_cs_assign(node, bytes, &mut ctx.vars);
+            record_cs_assign(node, bytes, ctx);
             check_cs_assignment(node, bytes, in_test, sem);
         }
         "member_access_expression" => {
-            if let Some(name_n) = node.child_by_field_name("name")
-                && node_text(name_n, bytes) == "DangerousAcceptAnyServerCertificateValidator"
-            {
-                sem.primitives.push(make_primitive(
-                    PrimitiveKind::TlsVerificationDisabled,
-                    node_span(node),
-                    in_test,
-                    normalize_ws(node_text(node, bytes)),
-                ));
+            if let Some(name_n) = node.child_by_field_name("name") {
+                let mname = node_text(name_n, bytes);
+                if mname == "DangerousAcceptAnyServerCertificateValidator" {
+                    sem.primitives.push(make_primitive(
+                        PrimitiveKind::TlsVerificationDisabled,
+                        node_span(node),
+                        in_test,
+                        normalize_ws(node_text(node, bytes)),
+                    ));
+                } else if ctx.in_async
+                    && !in_test
+                    && mname == "Result"
+                    && !node.parent().is_some_and(|p| {
+                        p.kind() == "invocation_expression"
+                            && p.child_by_field_name("function")
+                                .is_some_and(|f| f.id() == node.id())
+                    })
+                    && node
+                        .child_by_field_name("expression")
+                        .is_some_and(|recv| is_cs_async_or_task_receiver(recv, bytes))
+                {
+                    sem.primitives.push(make_primitive(
+                        PrimitiveKind::BlockingInAsync,
+                        node_span(node),
+                        false,
+                        normalize_ws(node_text(node, bytes)),
+                    ));
+                }
             }
         }
         "object_creation_expression" => {
@@ -530,7 +585,7 @@ fn scan_node_for_stats(
                 let mut bc = body.walk();
                 for ch in body.named_children(&mut bc) {
                     if !is_comment_kind(ch.kind()) {
-                        scan_node_for_stats(ch, bytes, in_test, stats, ctx, sem);
+                        scan_node_for_stats(ch, bytes, in_test, stats, ctx, sem, depth + 1);
                     }
                 }
             }
@@ -614,6 +669,24 @@ fn scan_node_for_stats(
                     }
                 }
             }
+            if is_cs_task_run_call(node, bytes) {
+                let args_id = node.child_by_field_name("arguments").map(|a| a.id());
+                let mut sync_ctx = ctx.clone();
+                sync_ctx.in_async = false;
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    if is_comment_kind(child.kind()) {
+                        continue;
+                    }
+                    let child_ctx: &mut CsCtx = if Some(child.id()) == args_id {
+                        &mut sync_ctx
+                    } else {
+                        &mut *ctx
+                    };
+                    scan_node_for_stats(child, bytes, in_test, stats, child_ctx, sem, depth + 1);
+                }
+                return;
+            }
         }
         _ => {}
     }
@@ -621,7 +694,7 @@ fn scan_node_for_stats(
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         if !is_comment_kind(child.kind()) {
-            scan_node_for_stats(child, bytes, in_test, stats, ctx, sem);
+            scan_node_for_stats(child, bytes, in_test, stats, ctx, sem, depth + 1);
         }
     }
 }
@@ -717,37 +790,168 @@ fn cs_var_decl_value<'a>(decl: Node<'a>) -> Option<Node<'a>> {
         if Some(ch.id()) == name_id || ch.kind() == "bracketed_argument_list" {
             continue;
         }
-        if ch.kind() == "equals_value_clause" {
-            return ch.named_child(0);
-        }
         return Some(ch);
     }
     None
 }
 
-fn record_cs_var_decl(decl: Node<'_>, bytes: &[u8], vars: &mut HashMap<String, LocalVarKind>) {
-    let (Some(name_n), Some(val_n)) = (decl.child_by_field_name("name"), cs_var_decl_value(decl))
-    else {
-        return;
-    };
-    let name = node_text(name_n, bytes).trim().to_string();
-    if !name.is_empty() {
-        let kind = classify_cs_expr(val_n, bytes, vars);
-        vars.insert(name, kind);
+fn is_cs_binary_formatter_type_text(ty_txt: &str) -> bool {
+    let norm = ty_txt.trim().trim_end_matches('?').trim();
+    let short = norm.rsplit(['.', ':']).next().unwrap_or(norm).trim();
+    short == "BinaryFormatter"
+}
+
+fn is_cs_binary_formatter_ctor(node: Node<'_>, bytes: &[u8]) -> bool {
+    let n = unwrap_cs_parens(node);
+    n.kind() == "object_creation_expression"
+        && n.child_by_field_name("type")
+            .is_some_and(|ty| is_cs_binary_formatter_type_text(&normalize_ws(node_text(ty, bytes))))
+}
+
+fn is_cs_binary_formatter_receiver(recv: Node<'_>, bytes: &[u8], ctx: &CsCtx) -> bool {
+    let r = unwrap_cs_parens(recv);
+    match r.kind() {
+        "identifier" => {
+            let name = node_text(r, bytes).trim();
+            ctx.binary_formatter_locals.contains(name)
+                || (!ctx.shadowed_bf_locals.contains(name)
+                    && ctx.binary_formatter_fields.contains(name))
+        }
+        "member_access_expression" => {
+            let text = normalize_ws(node_text(r, bytes));
+            text.strip_prefix("this.")
+                .is_some_and(|rest| ctx.binary_formatter_fields.contains(rest.trim()))
+        }
+        _ => false,
     }
 }
 
-fn record_cs_assign(assign: Node<'_>, bytes: &[u8], vars: &mut HashMap<String, LocalVarKind>) {
+fn mark_cs_local_bf(ctx: &mut CsCtx, name: String, is_bf: bool) {
+    if is_bf {
+        ctx.shadowed_bf_locals.remove(&name);
+        ctx.binary_formatter_locals.insert(name);
+    } else {
+        ctx.binary_formatter_locals.remove(&name);
+        ctx.shadowed_bf_locals.insert(name);
+    }
+}
+
+fn seed_cs_params_binary_formatters(fn_node: Node<'_>, bytes: &[u8], ctx: &mut CsCtx) {
+    let Some(params) = fn_node.child_by_field_name("parameters") else {
+        return;
+    };
+    if params.kind() == "implicit_parameter" {
+        let name = node_text(params, bytes).trim().to_string();
+        if !name.is_empty() {
+            mark_cs_local_bf(ctx, name, false);
+        }
+        return;
+    }
+    let mut cursor = params.walk();
+    for param in params.named_children(&mut cursor) {
+        match param.kind() {
+            "implicit_parameter" => {
+                let name = node_text(param, bytes).trim().to_string();
+                if !name.is_empty() {
+                    mark_cs_local_bf(ctx, name, false);
+                }
+            }
+            "parameter" => {
+                let Some(name_n) = param.child_by_field_name("name") else {
+                    continue;
+                };
+                let name = node_text(name_n, bytes).trim().to_string();
+                if name.is_empty() {
+                    continue;
+                }
+                let is_bf = param.child_by_field_name("type").is_some_and(|ty| {
+                    is_cs_binary_formatter_type_text(&normalize_ws(node_text(ty, bytes)))
+                });
+                mark_cs_local_bf(ctx, name, is_bf);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn record_cs_field_decl(decl: Node<'_>, bytes: &[u8], ctx: &mut CsCtx) {
+    let Some(name_n) = decl.child_by_field_name("name") else {
+        return;
+    };
+    let name = node_text(name_n, bytes).trim().to_string();
+    if name.is_empty() {
+        return;
+    }
+    let decl_has_bf_type = decl
+        .parent()
+        .filter(|p| p.kind() == "variable_declaration")
+        .and_then(|p| p.child_by_field_name("type"))
+        .is_some_and(|ty| is_cs_binary_formatter_type_text(&normalize_ws(node_text(ty, bytes))));
+    let val_n = cs_var_decl_value(decl);
+    let init_is_bf = val_n.is_some_and(|v| {
+        is_cs_binary_formatter_ctor(v, bytes) || is_cs_binary_formatter_receiver(v, bytes, ctx)
+    });
+    if decl_has_bf_type || init_is_bf {
+        ctx.binary_formatter_fields.insert(name.clone());
+    } else {
+        ctx.binary_formatter_fields.remove(&name);
+    }
+    if let Some(v) = val_n {
+        let kind = classify_cs_expr(v, bytes, &ctx.vars);
+        ctx.vars.insert(name, kind);
+    }
+}
+
+fn record_cs_var_decl(decl: Node<'_>, bytes: &[u8], ctx: &mut CsCtx) {
+    let Some(name_n) = decl.child_by_field_name("name") else {
+        return;
+    };
+    let name = node_text(name_n, bytes).trim().to_string();
+    if name.is_empty() {
+        return;
+    }
+    let decl_has_bf_type = decl
+        .parent()
+        .filter(|p| p.kind() == "variable_declaration")
+        .and_then(|p| p.child_by_field_name("type"))
+        .is_some_and(|ty| is_cs_binary_formatter_type_text(&normalize_ws(node_text(ty, bytes))));
+    let Some(val_n) = cs_var_decl_value(decl) else {
+        mark_cs_local_bf(ctx, name, decl_has_bf_type);
+        return;
+    };
+    let is_bf = decl_has_bf_type
+        || is_cs_binary_formatter_ctor(val_n, bytes)
+        || is_cs_binary_formatter_receiver(val_n, bytes, ctx);
+    mark_cs_local_bf(ctx, name.clone(), is_bf);
+    let kind = classify_cs_expr(val_n, bytes, &ctx.vars);
+    ctx.vars.insert(name, kind);
+}
+
+fn record_cs_assign(assign: Node<'_>, bytes: &[u8], ctx: &mut CsCtx) {
     let (Some(left), Some(right)) = (
         assign.child_by_field_name("left"),
         assign.child_by_field_name("right"),
     ) else {
         return;
     };
+    let is_bf = is_cs_binary_formatter_ctor(right, bytes)
+        || is_cs_binary_formatter_receiver(right, bytes, ctx);
     if left.kind() == "identifier" {
         let name = node_text(left, bytes).trim().to_string();
-        let kind = classify_cs_expr(right, bytes, vars);
-        vars.insert(name, kind);
+        mark_cs_local_bf(ctx, name.clone(), is_bf);
+        let kind = classify_cs_expr(right, bytes, &ctx.vars);
+        ctx.vars.insert(name, kind);
+    } else if left.kind() == "member_access_expression" {
+        let text = normalize_ws(node_text(left, bytes));
+        if let Some(field) = text.strip_prefix("this.").map(str::trim)
+            && !field.is_empty()
+        {
+            if is_bf {
+                ctx.binary_formatter_fields.insert(field.to_string());
+            } else {
+                ctx.binary_formatter_fields.remove(field);
+            }
+        }
     }
 }
 
@@ -775,7 +979,7 @@ fn split_cs_interpolated<'a>(node: Node<'a>, bytes: &'a [u8]) -> (String, Vec<No
                 }
                 static_text.push(' ');
             }
-            "string_content" | "interpolated_string_text" => {
+            "string_content" => {
                 static_text.push_str(node_text(ch, bytes));
             }
             _ => {}
@@ -953,7 +1157,10 @@ fn lambda_returns_literal_true(node: Node<'_>, bytes: &[u8]) -> bool {
     ) {
         return false;
     }
-    let Some(body) = n.child_by_field_name("body") else {
+    let Some(body) = n.child_by_field_name("body").or_else(|| {
+        let mut c = n.walk();
+        n.named_children(&mut c).find(|ch| ch.kind() == "block")
+    }) else {
         return false;
     };
     let b = unwrap_cs_parens(body);
@@ -1025,6 +1232,16 @@ fn check_cs_object_creation(
     };
     let ty_txt = normalize_ws(node_text(ty, bytes));
     let short_ty = ty_txt.rsplit('.').next().unwrap_or(&ty_txt);
+
+    // UnsafeDeserialization: new BinaryFormatter(...)
+    if is_cs_binary_formatter_type_text(&ty_txt) {
+        sem.primitives.push(make_primitive(
+            PrimitiveKind::UnsafeDeserialization,
+            node_span(node),
+            in_test,
+            normalize_ws(node_text(node, bytes)),
+        ));
+    }
 
     // SqlInterpolation: new SqlCommand(sql, ...)
     if short_ty == "SqlCommand" {
@@ -1132,6 +1349,58 @@ fn check_cs_cors_chain(call: Node<'_>, bytes: &[u8], in_test: bool, sem: &mut Fi
     }
 }
 
+fn has_cs_async_modifier(node: Node<'_>, bytes: &[u8]) -> bool {
+    let mut cursor = node.walk();
+    node.children(&mut cursor).any(|ch| {
+        ch.kind() == "async" || (ch.kind() == "modifier" && node_text(ch, bytes).trim() == "async")
+    })
+}
+
+fn is_cs_task_run_call(call: Node<'_>, bytes: &[u8]) -> bool {
+    let Some(func) = call.child_by_field_name("function") else {
+        return false;
+    };
+    if func.kind() != "member_access_expression" {
+        return false;
+    }
+    let (Some(expr), Some(name_n)) = (
+        func.child_by_field_name("expression"),
+        func.child_by_field_name("name"),
+    ) else {
+        return false;
+    };
+    let recv = normalize_ws(node_text(expr, bytes));
+    let method_name = if name_n.kind() == "generic_name" {
+        name_n
+            .named_child(0)
+            .map(|n| node_text(n, bytes))
+            .unwrap_or("")
+    } else {
+        node_text(name_n, bytes)
+    };
+    method_name.trim() == "Run"
+        && matches!(
+            recv.as_str(),
+            "Task" | "System.Threading.Tasks.Task" | "global::System.Threading.Tasks.Task"
+        )
+}
+
+fn is_cs_async_or_task_receiver(recv: Node<'_>, bytes: &[u8]) -> bool {
+    let r = unwrap_cs_parens(recv);
+    match r.kind() {
+        "invocation_expression" => true,
+        "identifier" => {
+            let name = node_text(r, bytes).trim();
+            name.ends_with("Async") || name.ends_with("Task")
+        }
+        "member_access_expression" => r.child_by_field_name("name").is_some_and(|n| {
+            let name = node_text(n, bytes).trim();
+            name.ends_with("Async") || name.ends_with("Task")
+        }),
+        _ => false,
+    }
+}
+
 fn check_cs_security_call(
     call: Node<'_>,
     bytes: &[u8],
@@ -1153,6 +1422,35 @@ fn check_cs_security_call(
         callee.as_str()
     };
     let args = cs_call_args(call);
+
+    // BlockingInAsync: .GetAwaiter().GetResult(), .Wait(), Thread.Sleep(...)
+    if ctx.in_async && !in_test {
+        let is_get_awaiter_result = method == "GetResult"
+            && func.kind() == "member_access_expression"
+            && func.child_by_field_name("expression").is_some_and(|recv| {
+                let r = unwrap_cs_parens(recv);
+                r.kind() == "invocation_expression"
+                    && r.child_by_field_name("function").is_some_and(|rf| {
+                        rf.kind() == "member_access_expression"
+                            && rf
+                                .child_by_field_name("name")
+                                .is_some_and(|n| node_text(n, bytes).trim() == "GetAwaiter")
+                    })
+            });
+        let is_wait = method == "Wait" && func.kind() == "member_access_expression";
+        let is_sleep = matches!(
+            callee.as_str(),
+            "Thread.Sleep" | "System.Threading.Thread.Sleep"
+        );
+        if is_get_awaiter_result || is_wait || is_sleep {
+            sem.primitives.push(make_primitive(
+                PrimitiveKind::BlockingInAsync,
+                node_span(call),
+                false,
+                normalize_ws(node_text(call, bytes)),
+            ));
+        }
+    }
 
     // DebugArtifact: Debugger.Break() / Debugger.Launch()
     if matches!(
@@ -1197,6 +1495,22 @@ fn check_cs_security_call(
         }
     }
 
+    // UnsafeDeserialization: bf.Deserialize(...) on a BinaryFormatter var/param/field
+    // (inline `new BinaryFormatter().Deserialize(...)` is emitted once on object_creation_expression)
+    if method == "Deserialize"
+        && func.kind() == "member_access_expression"
+        && func
+            .child_by_field_name("expression")
+            .is_some_and(|recv| is_cs_binary_formatter_receiver(recv, bytes, ctx))
+    {
+        sem.primitives.push(make_primitive(
+            PrimitiveKind::UnsafeDeserialization,
+            node_span(call),
+            in_test,
+            normalize_ws(node_text(call, bytes)),
+        ));
+    }
+
     // SqlInterpolation (CRITICAL FP GUARD: never flag *Interpolated!)
     if !method.contains("Interpolated")
         && matches!(
@@ -1206,8 +1520,11 @@ fn check_cs_security_call(
                 | "ExecuteSqlRawAsync"
                 | "FromSqlRawAsync"
                 | "ExecuteNonQuery"
+                | "ExecuteNonQueryAsync"
                 | "ExecuteReader"
+                | "ExecuteReaderAsync"
                 | "ExecuteScalar"
+                | "ExecuteScalarAsync"
         )
         && let Some(&sql_arg) = args.first()
         && matches!(

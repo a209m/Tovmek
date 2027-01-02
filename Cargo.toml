@@ -21,6 +21,10 @@ keywords = ["git", "diff", "code-review", "tree-sitter", "tui"]
 categories = ["command-line-utilities", "development-tools"]
 rust-version = "1.90"
 
+[features]
+default = []
+mcp = []
+
 [package.metadata.binstall]
 pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }.tar.gz"
 bin-dir = "{ bin }{ binary-ext }"

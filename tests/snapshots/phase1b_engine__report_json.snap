@@ -14,7 +14,7 @@ expression: json
     "meaningful_added": 9,
     "meaningful_removed": 14,
     "alerts_high": 1,
-    "signals_medium": 8,
+    "signals_medium": 9,
     "signals_info": 1
   },
   "coverage": {
@@ -187,6 +187,28 @@ expression: json
       "message": "Sensitive surface touched (auth)",
       "evidence": null,
       "suppression_hint": "tovmek-ignore: sensitive-surface-touched"
+    },
+    {
+      "rule_id": "condition-replaced",
+      "severity": "Medium",
+      "kind": "Signal",
+      "confidence": "medium",
+      "path": "src/auth/policy.ts",
+      "line": 1,
+      "end_line": 1,
+      "symbol": "checkRole",
+      "message": "Return condition replaced ('admin' -> 'owner') in `checkRole`",
+      "evidence": "role === 'admin' -> role === 'owner'",
+      "suppression_hint": "tovmek-ignore: condition-replaced",
+      "context": {
+        "before_snippet": "return role === 'admin'",
+        "after_snippet": "return role === 'owner'",
+        "old_line": 1,
+        "new_line": 1,
+        "guard_context": "return predicate in `checkRole`",
+        "rationale": "Condition expression changed referenced identifiers ('admin' -> 'owner') on the same code path.",
+        "suggested_check": "Test `checkRole` with inputs where `role === 'admin'` and `role === 'owner'` evaluate differently."
+      }
     },
     {
       "rule_id": "sensitive-surface-touched",

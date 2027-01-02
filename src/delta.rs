@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use rayon::prelude::*;
 use serde::Serialize;
@@ -6,14 +6,15 @@ use serde::Serialize;
 use crate::classify::{FileTier, classify_path};
 use crate::group::js_import_matches_path;
 use crate::ir::{
-    ApiProp, ApiReturnObject, ApiSurface, ConditionInfo, ConditionKind, ErrorSpan, FileSemantics,
-    IgnoreDirective, Import, PrimitiveKind, RiskPrimitive, Span, Symbol, SymbolKind, Visibility,
+    ApiProp, ApiReturnObject, ApiSurface, ConditionExpr, ConditionInfo, ConditionKind, ErrorSpan,
+    FileSemantics, IgnoreDirective, Import, ParamPassMode, PrimitiveKind, RiskPrimitive, Span,
+    Symbol, SymbolKind, Visibility,
 };
 use crate::lang::cond::{
-    InversionKind, ReplacementDelta, ThresholdDelta, are_logically_equivalent,
-    detect_exact_inversion, detect_literal_changing_range_inversion, detect_replacement,
-    detect_threshold_change, expr_refs, is_int_boundary_equivalent, is_strictness_equivalent,
-    is_true_logical_complement, same_skeleton,
+    InversionKind, ReplacementDelta, ThresholdDelta, are_conditions_equivalent,
+    are_logically_equivalent, detect_exact_inversion, detect_literal_changing_range_inversion,
+    detect_replacement, detect_threshold_change, expr_refs, is_true_logical_complement,
+    same_skeleton,
 };
 use crate::lang::expr::{ArithChange, SelectionChange, diff_arith_ops, diff_selections};
 
@@ -146,19 +147,90 @@ pub struct FileDelta {
     pub has_behavioral_change: bool,
 }
 
-/// Internal record keeping token/hash data for Stage B cross-file matching.
-struct CrossCandidate {
+/// Internal record keeping borrowed token/hash data for Stage B cross-file matching.
+struct CrossCandidate<'a> {
     file_idx: usize,
     sym_idx: usize,
     orig_sym_idx: usize,
     kind: SymbolKind,
-    name: String,
+    name: &'a str,
     is_test: bool,
+    tier: FileTier,
     body_hash: u64,
-    tokens: Vec<String>,
-    path: String,
+    tokens: &'a [String],
+    token_freqs: Vec<(&'a str, usize)>,
+    path: &'a str,
     line: usize,
     span: Span,
+}
+
+fn sorted_token_freqs(tokens: &[String]) -> Vec<(&str, usize)> {
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    let mut refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
+    refs.sort_unstable();
+    let mut freqs: Vec<(&str, usize)> = Vec::with_capacity(refs.len());
+    for tok in refs {
+        if let Some((last, count)) = freqs.last_mut()
+            && *last == tok
+        {
+            *count += 1;
+        } else {
+            freqs.push((tok, 1));
+        }
+    }
+    freqs
+}
+
+fn sorted_freq_jaccard(a: &[(&str, usize)], b: &[(&str, usize)]) -> f64 {
+    if a.is_empty() && b.is_empty() {
+        return 0.0;
+    }
+    let (mut ia, mut ib) = (0usize, 0usize);
+    let (mut inter, mut union) = (0usize, 0usize);
+    while ia < a.len() && ib < b.len() {
+        match a[ia].0.cmp(b[ib].0) {
+            std::cmp::Ordering::Equal => {
+                inter += a[ia].1.min(b[ib].1);
+                union += a[ia].1.max(b[ib].1);
+                ia += 1;
+                ib += 1;
+            }
+            std::cmp::Ordering::Less => {
+                union += a[ia].1;
+                ia += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                union += b[ib].1;
+                ib += 1;
+            }
+        }
+    }
+    for &(_, c) in &a[ia..] {
+        union += c;
+    }
+    for &(_, c) in &b[ib..] {
+        union += c;
+    }
+    if union == 0 {
+        0.0
+    } else {
+        inter as f64 / union as f64
+    }
+}
+
+fn cross_pair_compatible(rem: &CrossCandidate<'_>, add: &CrossCandidate<'_>) -> bool {
+    rem.file_idx != add.file_idx
+        && rem.is_test == add.is_test
+        && kinds_compatible(rem.kind, add.kind)
+        && !(matches!(
+            rem.tier,
+            FileTier::Prod | FileTier::Ci | FileTier::Migration
+        ) && matches!(
+            add.tier,
+            FileTier::Docs | FileTier::Generated | FileTier::Config
+        ))
 }
 
 /// Localized syntax-error guard: true if `span` overlaps or lies within `pad_lines`
@@ -240,6 +312,95 @@ fn is_js_ts_path(path: &str) -> bool {
         .any(|ext| lower.ends_with(ext))
 }
 
+fn is_rs_path(path: &str) -> bool {
+    path.to_ascii_lowercase().ends_with(".rs")
+}
+
+fn is_go_path(path: &str) -> bool {
+    path.to_ascii_lowercase().ends_with(".go")
+}
+
+fn parent_dir(path: &str) -> &str {
+    let mut trimmed = path;
+    while let Some(rest) = trimmed
+        .strip_prefix("./")
+        .or_else(|| trimmed.strip_prefix(".\\"))
+    {
+        trimmed = rest;
+    }
+    match trimmed.rsplit_once(['/', '\\']) {
+        Some((dir, _)) => dir,
+        None => "",
+    }
+}
+
+fn same_parent_dir(a: &str, b: &str) -> bool {
+    let pa = parent_dir(a);
+    let pb = parent_dir(b);
+    if pa == pb {
+        return true;
+    }
+    pa.split(['/', '\\'])
+        .filter(|s| !s.is_empty())
+        .eq(pb.split(['/', '\\']).filter(|s| !s.is_empty()))
+}
+
+fn rust_module_stem(path: &str) -> &str {
+    let mut parts = path.rsplit(['/', '\\']);
+    let file = parts.next().unwrap_or(path);
+    let stem = file.strip_suffix(".rs").unwrap_or(file);
+    if matches!(stem, "mod" | "lib" | "main") {
+        parts.next().unwrap_or(stem)
+    } else {
+        stem
+    }
+}
+
+fn rust_reexport_preserves(
+    rem_name: &str,
+    rem_kind: SymbolKind,
+    add_path: &str,
+    sem: &FileSemantics,
+) -> bool {
+    let has_pub_sym = sem.symbols.iter().any(|s| {
+        s.visibility == Visibility::Public && s.kind != SymbolKind::Method && s.name == rem_name
+    });
+    if has_pub_sym {
+        return true;
+    }
+    let has_local_export = sem.exports.iter().any(|e| {
+        e.name == rem_name
+            && !sem
+                .reexports
+                .iter()
+                .any(|r| r.line == e.line && r.exported_name == e.name)
+    });
+    if has_local_export {
+        return true;
+    }
+    let rem_is_type = is_ts_type_kind(rem_kind);
+    let add_stem = rust_module_stem(add_path);
+    sem.reexports.iter().any(|r| {
+        if r.is_namespace || (r.is_type && !rem_is_type) {
+            return false;
+        }
+        if !r.is_star && r.exported_name == rem_name {
+            return true;
+        }
+        if r.is_star {
+            let src_clean = r
+                .source
+                .trim()
+                .trim_end_matches("::*")
+                .trim_end_matches('*')
+                .trim_end_matches("::");
+            let src_last = src_clean.rsplit("::").next().unwrap_or(src_clean);
+            return !src_last.is_empty() && src_last == add_stem;
+        }
+        false
+    })
+}
+
 fn is_ts_type_kind(kind: SymbolKind) -> bool {
     matches!(kind, SymbolKind::Interface | SymbolKind::TypeAlias)
 }
@@ -315,30 +476,35 @@ fn file_exports_symbol(
     })
 }
 
+fn resolve_export_name<'a>(
+    name: &'a str,
+    sem: Option<&'a FileSemantics>,
+    span: Span,
+) -> (&'a str, bool) {
+    if name == "default" || sem.is_some_and(|s| is_default_sym_span(s, span)) {
+        return ("default", true);
+    }
+    if let Some(alias) = sem.and_then(|s| {
+        s.local_export_aliases
+            .iter()
+            .find(|(start, end, _)| *start == span.start_byte && *end == span.end_byte)
+            .map(|(_, _, a)| a.as_str())
+    }) {
+        return (alias, alias == "default");
+    }
+    (name, false)
+}
+
 fn is_moved_export_preserved(
-    rem: &CrossCandidate,
-    add: &CrossCandidate,
+    rem: &CrossCandidate<'_>,
+    add: &CrossCandidate<'_>,
     items: &[(String, Option<&FileSemantics>, Option<&FileSemantics>)],
 ) -> bool {
     let rem_is_type = is_ts_type_kind(rem.kind);
-    let rem_is_default = rem.name == "default"
-        || items[rem.file_idx]
-            .1
-            .is_some_and(|s| is_default_sym_span(s, rem.span));
-    let rem_export_name = if rem_is_default {
-        "default"
-    } else {
-        rem.name.as_str()
-    };
-    let add_is_default = add.name == "default"
-        || items[add.file_idx]
-            .2
-            .is_some_and(|s| is_default_sym_span(s, add.span));
-    let add_export_name = if add_is_default {
-        "default"
-    } else {
-        add.name.as_str()
-    };
+    let (rem_export_name, rem_is_default) =
+        resolve_export_name(rem.name, items[rem.file_idx].1, rem.span);
+    let (add_export_name, add_is_default) =
+        resolve_export_name(add.name, items[add.file_idx].2, add.span);
     // 1 & 2. Local non-reexport definition/export or verified named/star re-export.
     if file_exports_symbol(
         rem.file_idx,
@@ -359,43 +525,95 @@ fn is_moved_export_preserved(
     ) {
         return false;
     }
+    let barrel_exports_replacement = |barrel_idx: usize, barrel_path: &str, s: &FileSemantics| {
+        s.reexports.iter().any(|r2| {
+            if r2.is_namespace || (r2.is_type && !rem_is_type) {
+                return false;
+            }
+            if js_import_matches_path(barrel_path, &r2.source, rem.path) {
+                return false;
+            }
+            if js_import_matches_path(barrel_path, &r2.source, add.path) {
+                return (r2.is_star && !add_is_default && add_export_name == rem_export_name)
+                    || (!r2.is_star
+                        && r2.orig_name.as_deref().unwrap_or(&r2.exported_name)
+                            == add_export_name
+                        && r2.exported_name == rem_export_name);
+            }
+            if !r2.is_star && r2.exported_name == rem_export_name {
+                if !is_relative_js_specifier(&r2.source) {
+                    return true;
+                }
+                let target_name = r2.orig_name.as_deref().unwrap_or(rem_export_name);
+                let mut visited = HashSet::new();
+                visited.insert((barrel_idx, rem_export_name.to_string()));
+                visited.insert((rem.file_idx, rem_export_name.to_string()));
+                return items.iter().enumerate().any(|(ti, (tpath, _, _))| {
+                    ti != barrel_idx
+                        && ti != rem.file_idx
+                        && js_import_matches_path(barrel_path, &r2.source, tpath)
+                        && file_exports_symbol(ti, target_name, rem_is_type, items, &mut visited)
+                });
+            }
+            if r2.is_star && !rem_is_default && is_relative_js_specifier(&r2.source) {
+                let mut visited = HashSet::new();
+                visited.insert((barrel_idx, rem_export_name.to_string()));
+                visited.insert((rem.file_idx, rem_export_name.to_string()));
+                return items.iter().enumerate().any(|(ti, (tpath, _, _))| {
+                    ti != barrel_idx
+                        && ti != rem.file_idx
+                        && js_import_matches_path(barrel_path, &r2.source, tpath)
+                        && file_exports_symbol(
+                            ti,
+                            rem_export_name,
+                            rem_is_type,
+                            items,
+                            &mut visited,
+                        )
+                });
+            }
+            false
+        })
+    };
     let mut updated_any = false;
     let mut stale_any = false;
-    for (path, old_sem, new_sem) in items {
+    for (barrel_idx, (path, old_sem, new_sem)) in items.iter().enumerate() {
         if classify_path(path) == FileTier::Test {
             continue;
         }
         let old_has_rem = old_sem.is_some_and(|s| {
             s.import_refs.iter().any(|imp| {
                 (!imp.is_type || rem_is_type)
-                    && imp.exported_name == rem_export_name
-                    && js_import_matches_path(path, &imp.source, &rem.path)
+                    && (imp.exported_name == rem_export_name || imp.exported_name == "*")
+                    && js_import_matches_path(path, &imp.source, rem.path)
             })
         });
         let new_has_rem = new_sem.is_some_and(|s| {
             s.import_refs.iter().any(|imp| {
                 (!imp.is_type || rem_is_type)
-                    && imp.exported_name == rem_export_name
-                    && js_import_matches_path(path, &imp.source, &rem.path)
+                    && (imp.exported_name == rem_export_name || imp.exported_name == "*")
+                    && js_import_matches_path(path, &imp.source, rem.path)
             })
         });
-        let new_reexports_rem = path != &rem.path
+        let new_reexports_rem = path.as_str() != rem.path
             && new_sem.is_some_and(|s| {
                 s.reexports.iter().any(|r| {
                     (!r.is_type || rem_is_type)
-                        && js_import_matches_path(path, &r.source, &rem.path)
+                        && js_import_matches_path(path, &r.source, rem.path)
                         && (r.is_namespace
                             || (!r.is_star
                                 && r.orig_name.as_deref().unwrap_or(&r.exported_name)
                                     == rem_export_name)
-                            || (r.is_star && !rem_is_default))
+                            || (r.is_star
+                                && !rem_is_default
+                                && !barrel_exports_replacement(barrel_idx, path, s)))
                 })
             });
         let new_has_add = new_sem.is_some_and(|s| {
             s.import_refs.iter().any(|imp| {
                 (!imp.is_type || rem_is_type)
                     && imp.exported_name == add_export_name
-                    && js_import_matches_path(path, &imp.source, &add.path)
+                    && js_import_matches_path(path, &imp.source, add.path)
             })
         });
         if new_has_rem || new_reexports_rem {
@@ -406,6 +624,43 @@ fn is_moved_export_preserved(
         }
     }
     updated_any && !stale_any
+}
+
+fn has_stale_non_test_ref(
+    rem: &CrossCandidate<'_>,
+    items: &[(String, Option<&FileSemantics>, Option<&FileSemantics>)],
+) -> bool {
+    let rem_is_type = is_ts_type_kind(rem.kind);
+    let (rem_export_name, rem_is_default) =
+        resolve_export_name(rem.name, items[rem.file_idx].1, rem.span);
+    for (path, _old_sem, new_sem) in items {
+        if classify_path(path) == FileTier::Test {
+            continue;
+        }
+        let new_has_rem = new_sem.is_some_and(|s| {
+            s.import_refs.iter().any(|imp| {
+                (!imp.is_type || rem_is_type)
+                    && (imp.exported_name == rem_export_name || imp.exported_name == "*")
+                    && js_import_matches_path(path, &imp.source, rem.path)
+            })
+        });
+        let new_reexports_rem = path.as_str() != rem.path
+            && new_sem.is_some_and(|s| {
+                s.reexports.iter().any(|r| {
+                    (!r.is_type || rem_is_type)
+                        && js_import_matches_path(path, &r.source, rem.path)
+                        && (r.is_namespace
+                            || (!r.is_star
+                                && r.orig_name.as_deref().unwrap_or(&r.exported_name)
+                                    == rem_export_name)
+                            || (r.is_star && !rem_is_default))
+                })
+            });
+        if new_has_rem || new_reexports_rem {
+            return true;
+        }
+    }
+    false
 }
 
 fn ident_tokens(tokens: &[String]) -> Vec<String> {
@@ -424,8 +679,8 @@ pub fn compute_diff_deltas(
     let mut deltas = Vec::with_capacity(items.len());
     let mut pending_new_sym_indices: Vec<Option<Vec<Option<usize>>>> =
         Vec::with_capacity(items.len());
-    let mut added_candidates: Vec<CrossCandidate> = Vec::new();
-    let mut removed_candidates: Vec<CrossCandidate> = Vec::new();
+    let mut added_candidates: Vec<CrossCandidate<'_>> = Vec::new();
+    let mut removed_candidates: Vec<CrossCandidate<'_>> = Vec::new();
 
     // Stage A: intra-file matching and primitive differencing.
     let stage_a_results: Vec<_> = items
@@ -436,33 +691,50 @@ pub fn compute_diff_deltas(
         })
         .collect();
     for (file_idx, (delta, added_syms, removed_syms, pending_new_indices)) in stage_a_results {
-        let path = &items[file_idx].0;
+        let path = items[file_idx].0.as_str();
+        let tier = classify_path(path);
         for (sym_idx, orig_sym_idx, sym) in added_syms {
+            let tokens = sym.normalized_tokens.as_slice();
+            let token_freqs = if tokens.len() >= CROSS_FILE_MIN_TOKENS {
+                sorted_token_freqs(tokens)
+            } else {
+                Vec::new()
+            };
             added_candidates.push(CrossCandidate {
                 file_idx,
                 sym_idx,
                 orig_sym_idx,
                 kind: sym.kind,
-                name: sym.name.clone(),
+                name: sym.name.as_str(),
                 is_test: sym.is_test,
+                tier,
                 body_hash: sym.body_hash,
-                tokens: sym.normalized_tokens.clone(),
-                path: path.clone(),
+                tokens,
+                token_freqs,
+                path,
                 line: sym.span.start_line,
                 span: sym.span,
             });
         }
         for (sym_idx, orig_sym_idx, sym) in removed_syms {
+            let tokens = sym.normalized_tokens.as_slice();
+            let token_freqs = if tokens.len() >= CROSS_FILE_MIN_TOKENS {
+                sorted_token_freqs(tokens)
+            } else {
+                Vec::new()
+            };
             removed_candidates.push(CrossCandidate {
                 file_idx,
                 sym_idx,
                 orig_sym_idx,
                 kind: sym.kind,
-                name: sym.name.clone(),
+                name: sym.name.as_str(),
                 is_test: sym.is_test,
+                tier,
                 body_hash: sym.body_hash,
-                tokens: sym.normalized_tokens.clone(),
-                path: path.clone(),
+                tokens,
+                token_freqs,
+                path,
                 line: sym.span.start_line,
                 span: sym.span,
             });
@@ -471,31 +743,49 @@ pub fn compute_diff_deltas(
         pending_new_sym_indices.push(pending_new_indices);
     }
 
-    // Stage B (symbols): cross-file move suppression (greedy best-pair).
-    // ponytail: O(R * A) cross-file scan; index by body_hash if >5k unmatched symbols.
+    // Stage B (symbols): cross-file move suppression (greedy best-pair) with
+    // exact body_hash bucketing, length-ratio pruning, and precomputed token frequencies.
+    let mut add_by_hash: HashMap<u64, Vec<usize>> = HashMap::new();
+    for (ai, add) in added_candidates.iter().enumerate() {
+        add_by_hash.entry(add.body_hash).or_default().push(ai);
+    }
     let mut pairs: Vec<(u8, f64, usize, usize)> = Vec::new();
     for (ri, rem) in removed_candidates.iter().enumerate() {
-        for (ai, add) in added_candidates.iter().enumerate() {
-            if rem.file_idx == add.file_idx
-                || rem.is_test != add.is_test
-                || !kinds_compatible(rem.kind, add.kind)
-            {
-                continue;
-            }
-            let exact_body = rem.body_hash == add.body_hash
-                && (rem.tokens.len() >= 4 || (rem.name == add.name && !rem.tokens.is_empty()));
-            if exact_body {
-                let tier = if rem.name == add.name { 3 } else { 2 };
-                pairs.push((tier, 1.0, ri, ai));
-                continue;
-            }
-            if rem.tokens.len() >= CROSS_FILE_MIN_TOKENS
-                && add.tokens.len() >= CROSS_FILE_MIN_TOKENS
-            {
-                let sim = token_jaccard(&rem.tokens, &add.tokens);
-                if sim >= CROSS_FILE_JACCARD_THRESHOLD {
-                    pairs.push((1, sim, ri, ai));
+        if let Some(ais) = add_by_hash.get(&rem.body_hash) {
+            for &ai in ais {
+                let add = &added_candidates[ai];
+                if !cross_pair_compatible(rem, add) {
+                    continue;
                 }
+                if (rem.tokens.len() >= 6 && add.tokens.len() >= 6)
+                    || (rem.name == add.name && !rem.tokens.is_empty())
+                {
+                    let tier = if rem.name == add.name { 3 } else { 2 };
+                    pairs.push((tier, 1.0, ri, ai));
+                }
+            }
+        }
+        if rem.tokens.len() < CROSS_FILE_MIN_TOKENS {
+            continue;
+        }
+        for (ai, add) in added_candidates.iter().enumerate() {
+            if rem.body_hash == add.body_hash || add.tokens.len() < CROSS_FILE_MIN_TOKENS {
+                continue;
+            }
+            let (min_len, max_len) = if rem.tokens.len() <= add.tokens.len() {
+                (rem.tokens.len(), add.tokens.len())
+            } else {
+                (add.tokens.len(), rem.tokens.len())
+            };
+            if (min_len as u128) * 100 < (max_len as u128) * 85 {
+                continue;
+            }
+            if !cross_pair_compatible(rem, add) {
+                continue;
+            }
+            let sim = sorted_freq_jaccard(&rem.token_freqs, &add.token_freqs);
+            if sim >= CROSS_FILE_JACCARD_THRESHOLD {
+                pairs.push((1, sim, ri, ai));
             }
         }
     }
@@ -510,7 +800,7 @@ pub fn compute_diff_deltas(
     let mut rem_used = vec![false; removed_candidates.len()];
     let mut add_used = vec![false; added_candidates.len()];
     let mut moved_triggered_call_targets = vec![false; deltas.len()];
-    for (tier, _sim, ri, ai) in pairs {
+    for (_tier, _sim, ri, ai) in pairs {
         if rem_used[ri] || add_used[ai] {
             continue;
         }
@@ -518,51 +808,84 @@ pub fn compute_diff_deltas(
         add_used[ai] = true;
         let rem = &removed_candidates[ri];
         let add = &added_candidates[ai];
+        let rem_overlaps_error = deltas[rem.file_idx].symbols[rem.sym_idx].overlaps_error;
         deltas[rem.file_idx].symbols[rem.sym_idx].change = DeltaKind::Moved {
-            other_path: Some(add.path.clone()),
+            other_path: Some(add.path.to_string()),
             other_line: Some(add.line),
         };
         let add_delta = &mut deltas[add.file_idx].symbols[add.sym_idx];
         add_delta.change = DeltaKind::Moved {
-            other_path: Some(rem.path.clone()),
+            other_path: Some(rem.path.to_string()),
             other_line: Some(rem.line),
         };
-        // Non-exact cross-file move: run semantic sub-diff so stealth guard drops,
-        // condition inversions, and assertion drops during a move are still caught.
-        if tier == 1
-            && rem.body_hash != add.body_hash
-            && let (Some(old_sem), Some(new_sem)) = (items[rem.file_idx].1, items[add.file_idx].2)
+        if let (Some(old_sem), Some(new_sem)) = (items[rem.file_idx].1, items[add.file_idx].2)
             && let (Some(os), Some(ns)) = (
                 old_sem.symbols.get(rem.orig_sym_idx),
                 new_sem.symbols.get(add.orig_sym_idx),
             )
         {
-            let (removed_guards, condition_changes) = diff_conditions(
-                &os.conditions,
-                &ns.conditions,
-                &os.signature,
-                &ns.signature,
-                &os.normalized_tokens,
-                &ns.normalized_tokens,
-            );
-            let arith_changes = diff_arith_ops(&os.arith_ops, &ns.arith_ops);
-            let selection_changes = diff_selections(&os.selections, &ns.selections);
-            let old_eff = effective_assertions(os, &old_sem.symbols);
-            let new_eff = effective_assertions(ns, &new_sem.symbols);
             add_delta.old_line = Some(os.span.start_line);
             add_delta.old_span = Some(os.span);
+            add_delta.old_auth_guards = os.auth_guard_count;
+            add_delta.new_auth_guards = ns.auth_guard_count;
+            add_delta.auth_guard_delta =
+                i64::from(ns.auth_guard_count) - i64::from(os.auth_guard_count);
+            let skip_outer_for_default_move = os.name == "default"
+                || ns.name == "default"
+                || is_default_sym_span(old_sem, os.span)
+                || is_default_sym_span(new_sem, ns.span);
+            add_delta.api_change =
+                compute_api_change(os, ns, skip_outer_for_default_move).or_else(|| {
+                    (os.name == ns.name
+                        && os.sig_hash != ns.sig_hash
+                        && !signatures_token_equal(&os.signature, &ns.signature))
+                    .then_some(ApiChangeKind::Other)
+                });
+            add_delta.overlaps_error |= rem_overlaps_error;
+
+            // Non-exact cross-file move: run semantic sub-diff so stealth guard drops,
+            // condition inversions, and assertion drops during a move are still caught.
+            // Always replace Stage-A Added counts (even on verbatim moves) so pre-existing
+            // guards/assertions/weak assertions do not appear as 0 -> K deltas.
+            let old_eff = effective_assertions(os, &old_sem.symbols);
+            let new_eff = effective_assertions(ns, &new_sem.symbols);
+            let (
+                removed_guards,
+                condition_changes,
+                suppressed_guard_to_branch,
+                arith_changes,
+                selection_changes,
+            ) = if rem.body_hash != add.body_hash {
+                let (removed_guards, condition_changes, suppressed_guard_to_branch) =
+                    diff_conditions(
+                        &os.conditions,
+                        &ns.conditions,
+                        &os.signature,
+                        &ns.signature,
+                        &os.normalized_tokens,
+                        &ns.normalized_tokens,
+                    );
+                let arith_changes = diff_arith_ops(&os.arith_ops, &ns.arith_ops);
+                let selection_changes = diff_selections(&os.selections, &ns.selections);
+                (
+                    removed_guards,
+                    condition_changes,
+                    suppressed_guard_to_branch,
+                    arith_changes,
+                    selection_changes,
+                )
+            } else {
+                (Vec::new(), Vec::new(), 0, Vec::new(), Vec::new())
+            };
+            let old_guards = os.guard_count.saturating_sub(suppressed_guard_to_branch);
             add_delta.old_assertions = old_eff;
             add_delta.new_assertions = new_eff;
             add_delta.assertion_delta = i64::from(new_eff) - i64::from(old_eff);
             add_delta.old_weak_assertions = os.weak_assertion_count;
             add_delta.new_weak_assertions = ns.weak_assertion_count;
-            add_delta.old_guards = os.guard_count;
+            add_delta.old_guards = old_guards;
             add_delta.new_guards = ns.guard_count;
-            add_delta.guard_delta = i64::from(ns.guard_count) - i64::from(os.guard_count);
-            add_delta.old_auth_guards = os.auth_guard_count;
-            add_delta.new_auth_guards = ns.auth_guard_count;
-            add_delta.auth_guard_delta =
-                i64::from(ns.auth_guard_count) - i64::from(os.auth_guard_count);
+            add_delta.guard_delta = i64::from(ns.guard_count) - i64::from(old_guards);
             add_delta.old_error_handlers = os.error_handler_count;
             add_delta.new_error_handlers = ns.error_handler_count;
             add_delta.error_handler_delta =
@@ -580,13 +903,34 @@ pub fn compute_diff_deltas(
             }
         }
         let rem_vis = deltas[rem.file_idx].symbols[rem.sym_idx].visibility;
-        if is_js_ts_path(&rem.path)
-            && rem_vis == Visibility::Public
-            && rem.kind != SymbolKind::Method
-            && items[rem.file_idx].2.is_some()
-            && !is_moved_export_preserved(rem, add, items)
-        {
-            deltas[rem.file_idx].symbols[rem.sym_idx].export_dropped = true;
+        let src_deleted = items[rem.file_idx].2.is_none();
+        if rem_vis == Visibility::Public && rem.kind != SymbolKind::Method {
+            let export_dropped = if is_js_ts_path(rem.path) {
+                if src_deleted {
+                    has_stale_non_test_ref(rem, items)
+                        && !is_moved_export_preserved(rem, add, items)
+                } else {
+                    !is_moved_export_preserved(rem, add, items)
+                }
+            } else if is_rs_path(rem.path) {
+                items[rem.file_idx]
+                    .2
+                    .is_some_and(|sem| !rust_reexport_preserves(rem.name, rem.kind, add.path, sem))
+            } else if is_go_path(rem.path) {
+                !same_parent_dir(rem.path, add.path)
+                    && !items[rem.file_idx].2.is_some_and(|sem| {
+                        sem.symbols.iter().any(|s| {
+                            s.visibility == Visibility::Public
+                                && s.kind != SymbolKind::Method
+                                && s.name == rem.name
+                        })
+                    })
+            } else {
+                false
+            };
+            if export_dropped {
+                deltas[rem.file_idx].symbols[rem.sym_idx].export_dropped = true;
+            }
         }
     }
 
@@ -611,37 +955,62 @@ pub fn compute_diff_deltas(
         }
     }
 
-    // Stage B (primitives): cross-file `(kind, fingerprint, in_test)` move suppression.
-    let mut removed_prim_counts: HashMap<(PrimitiveKind, u64, bool), usize> = HashMap::new();
-    for delta in &deltas {
-        for &(kind, fp, in_test) in &delta.removed_primitives {
-            *removed_prim_counts.entry((kind, fp, in_test)).or_insert(0) += 1;
+    // Stage B (primitives): cross-file `(kind, fingerprint, in_test)` move suppression
+    // attributed to the specific source file index.
+    let mut file_order: Vec<usize> = (0..deltas.len()).collect();
+    file_order.sort_by(|&a, &b| deltas[a].path.cmp(&deltas[b].path));
+    let mut removed_prim_sources: HashMap<(PrimitiveKind, u64, bool), Vec<usize>> = HashMap::new();
+    for &rem_idx in &file_order {
+        for &(kind, fp, in_test) in &deltas[rem_idx].removed_primitives {
+            removed_prim_sources
+                .entry((kind, fp, in_test))
+                .or_default()
+                .push(rem_idx);
         }
     }
 
-    let mut file_order: Vec<usize> = (0..deltas.len()).collect();
-    file_order.sort_by(|&a, &b| deltas[a].path.cmp(&deltas[b].path));
-    let mut moved_removed_prim_counts: HashMap<(PrimitiveKind, u64, bool), usize> = HashMap::new();
+    let mut moved_removed_prim_counts: HashMap<(usize, PrimitiveKind, u64, bool), usize> =
+        HashMap::new();
     for &idx in &file_order {
-        for prim in &mut deltas[idx].introduced_primitives {
-            if let Some(count) =
-                removed_prim_counts.get_mut(&(prim.kind, prim.fingerprint, prim.in_test))
-                && *count > 0
+        let delta = &mut deltas[idx];
+        let symbols = &delta.symbols;
+        let introduced = &mut delta.introduced_primitives;
+        for prim in introduced {
+            if let Some(sources) =
+                removed_prim_sources.get_mut(&(prim.kind, prim.fingerprint, prim.in_test))
             {
-                *count -= 1;
-                prim.moved = true;
-                *moved_removed_prim_counts
-                    .entry((prim.kind, prim.fingerprint, prim.in_test))
-                    .or_insert(0) += 1;
+                let pos = sources
+                    .iter()
+                    .position(|&rem_idx| {
+                        rem_idx != idx
+                            && symbols.iter().any(|s| {
+                                s.new_line.is_some()
+                                    && matches!(
+                                        &s.change,
+                                        DeltaKind::Moved {
+                                            other_path: Some(p),
+                                            ..
+                                        } if p == &items[rem_idx].0
+                                    )
+                            })
+                    })
+                    .or_else(|| sources.iter().position(|&rem_idx| rem_idx != idx));
+                if let Some(pos) = pos {
+                    let rem_idx = sources.remove(pos);
+                    prim.moved = true;
+                    *moved_removed_prim_counts
+                        .entry((rem_idx, prim.kind, prim.fingerprint, prim.in_test))
+                        .or_insert(0) += 1;
+                }
             }
         }
     }
 
     // Track per-file summary flags after Stage B.
-    for delta in &mut deltas {
+    for (file_idx, delta) in deltas.iter_mut().enumerate() {
         let mut unmatched_removed_prims = 0usize;
         for &(kind, fp, in_test) in &delta.removed_primitives {
-            if let Some(c) = moved_removed_prim_counts.get_mut(&(kind, fp, in_test))
+            if let Some(c) = moved_removed_prim_counts.get_mut(&(file_idx, kind, fp, in_test))
                 && *c > 0
             {
                 *c -= 1;
@@ -664,8 +1033,14 @@ pub fn compute_diff_deltas(
             )
         });
         let has_export_dropped = delta.symbols.iter().any(|s| s.export_dropped);
-        delta.has_behavioral_change =
-            has_behavioral_sym || has_unmoved_prim || has_moved_regression || has_export_dropped;
+        let has_sym_guard_or_api_change = delta.symbols.iter().any(|s| {
+            s.new_line.is_some() && (s.auth_guard_delta < 0 || has_non_unchanged_api_change(s))
+        });
+        delta.has_behavioral_change = has_behavioral_sym
+            || has_unmoved_prim
+            || has_moved_regression
+            || has_export_dropped
+            || has_sym_guard_or_api_change;
 
         if delta.had_semantics {
             let all_moved = !delta.symbols.is_empty()
@@ -676,8 +1051,9 @@ pub fn compute_diff_deltas(
                 && !has_unmoved_prim
                 && !has_moved_regression
                 && !has_export_dropped
+                && !has_sym_guard_or_api_change
                 && unmatched_removed_prims == 0;
-            delta.is_pure_move = all_moved;
+            delta.is_pure_move = all_moved && !delta.exports_changed;
 
             let all_formatting = delta.had_both_sides
                 && !delta.symbols.is_empty()
@@ -688,12 +1064,49 @@ pub fn compute_diff_deltas(
                 && delta.introduced_primitives.is_empty()
                 && delta.removed_primitives.is_empty()
                 && !delta.imports_changed
-                && !delta.exports_changed;
+                && !delta.exports_changed
+                && !has_export_dropped
+                && !has_sym_guard_or_api_change;
             delta.is_formatting_only = all_formatting;
         }
     }
 
     deltas
+}
+
+fn has_non_unchanged_api_change(s: &SymbolDelta) -> bool {
+    s.api_change
+        .as_ref()
+        .is_some_and(|c| !matches!(c, ApiChangeKind::Unchanged))
+}
+
+fn compute_api_change(
+    os: &Symbol,
+    ns: &Symbol,
+    skip_outer_for_default_move: bool,
+) -> Option<ApiChangeKind> {
+    let is_type_decl = matches!(ns.kind, SymbolKind::Interface | SymbolKind::TypeAlias);
+    let raw_api_change = match (&os.api_surface, &ns.api_surface) {
+        (Some(o), Some(n)) => {
+            if os.sig_hash == ns.sig_hash && os.signature == ns.signature {
+                Some(ApiChangeKind::Unchanged)
+            } else {
+                Some(classify_api_surface_change(o, n))
+            }
+        }
+        _ => None,
+    };
+    raw_api_change.map(|raw| {
+        if !is_type_decl
+            && !skip_outer_for_default_move
+            && os.sig_hash != ns.sig_hash
+            && has_outer_callable_change(&os.signature, &ns.signature)
+        {
+            combine_api_changes(raw, ApiChangeKind::Other)
+        } else {
+            raw
+        }
+    })
 }
 
 fn has_regression(s: &SymbolDelta) -> bool {
@@ -705,6 +1118,12 @@ fn has_regression(s: &SymbolDelta) -> bool {
         || s.assertion_delta < 0
         || s.new_weak_assertions > s.old_weak_assertions
         || s.auth_guard_delta < 0
+}
+
+pub(crate) fn is_moved_symbol_regressed(s: &SymbolDelta) -> bool {
+    matches!(s.change, DeltaKind::Moved { .. })
+        && s.new_line.is_some()
+        && (has_regression(s) || has_non_unchanged_api_change(s))
 }
 
 type IndexedSymbols<'a> = Vec<(usize, usize, &'a Symbol)>;
@@ -736,53 +1155,79 @@ fn stage_a_file<'a>(
     let mut new_matched = vec![false; new_syms.len()];
     let mut matched_pairs: Vec<(usize, usize)> = Vec::new();
 
-    // Pass 1: exact (qualified_name, kind) match.
-    let mut old_by_key: HashMap<(&str, SymbolKind), Vec<usize>> = HashMap::new();
+    // Pass 1: exact (qualified_name, kind, is_test) sequential matching so inserting
+    // a new overload above an unchanged one never cross-pairs:
+    // (1a) exact body_hash (preferring exact body_hash + sig_hash first so identical/
+    // empty-body overloads do not cross-pair), (1b) exact sig_hash, (1c) remaining in order.
+    let mut old_by_key: HashMap<(&str, SymbolKind, bool), Vec<usize>> = HashMap::new();
     for (oi, s) in old_syms.iter().enumerate() {
         old_by_key
-            .entry((s.qualified_name.as_str(), s.kind))
+            .entry((s.qualified_name.as_str(), s.kind, s.is_test))
             .or_default()
             .push(oi);
     }
-    for (ni, ns) in new_syms.iter().enumerate() {
-        if let Some(cands) = old_by_key.get_mut(&(ns.qualified_name.as_str(), ns.kind))
-            && let Some(pos) = cands
-                .iter()
-                .position(|&oi| !old_matched[oi] && old_syms[oi].body_hash == ns.body_hash)
-                .or_else(|| cands.iter().position(|&oi| !old_matched[oi]))
-        {
-            let oi = cands.remove(pos);
-            old_matched[oi] = true;
-            new_matched[ni] = true;
-            matched_pairs.push((oi, ni));
+    let preds: [fn(&Symbol, &Symbol) -> bool; 4] = [
+        |o, n| o.body_hash == n.body_hash && o.sig_hash == n.sig_hash,
+        |o, n| o.body_hash == n.body_hash,
+        |o, n| o.sig_hash == n.sig_hash,
+        |_, _| true,
+    ];
+    for pred in preds {
+        for (ni, ns) in new_syms.iter().enumerate() {
+            if new_matched[ni] {
+                continue;
+            }
+            if let Some(cands) =
+                old_by_key.get_mut(&(ns.qualified_name.as_str(), ns.kind, ns.is_test))
+                && let Some(pos) = cands
+                    .iter()
+                    .position(|&oi| !old_matched[oi] && pred(&old_syms[oi], ns))
+            {
+                let oi = cands.remove(pos);
+                old_matched[oi] = true;
+                new_matched[ni] = true;
+                matched_pairs.push((oi, ni));
+            }
         }
     }
+    matched_pairs.sort_by_key(|&(_, ni)| ni);
 
-    // Pass 2: Jaccard >= 0.70 greedy best-pair fallback for compatible kinds,
-    // plus containment >= 0.80 (all tokens + identifier/literal tokens) when an
-    // existing symbol was renamed and expanded rather than deleted.
+    // Pass 2: Jaccard >= 0.70 greedy best-pair fallback for compatible kinds (>= 6 tokens
+    // unless names match), plus containment >= 0.80 (all tokens + identifier/literal tokens)
+    // when an existing symbol was renamed and expanded (<= 3x length) rather than deleted.
     let mut jaccard_cands: Vec<(u8, f64, usize, usize)> = Vec::new();
     for (oi, os) in old_syms.iter().enumerate() {
         if old_matched[oi] {
             continue;
         }
-        let old_idents = if os.normalized_tokens.len() >= INTRA_FILE_CONTAINMENT_MIN_TOKENS {
+        let min_containment_tokens = if os.is_test {
+            6
+        } else {
+            INTRA_FILE_CONTAINMENT_MIN_TOKENS
+        };
+        let old_idents = if os.normalized_tokens.len() >= min_containment_tokens {
             Some(ident_tokens(&os.normalized_tokens))
         } else {
             None
         };
         for (ni, ns) in new_syms.iter().enumerate() {
-            if new_matched[ni] || !kinds_compatible(os.kind, ns.kind) {
+            if new_matched[ni] || os.is_test != ns.is_test || !kinds_compatible(os.kind, ns.kind) {
                 continue;
             }
-            let sim = token_jaccard(&os.normalized_tokens, &ns.normalized_tokens);
-            if sim >= INTRA_FILE_JACCARD_THRESHOLD {
-                jaccard_cands.push((2, sim, oi, ni));
-                continue;
+            let same_name = os.name == ns.name;
+            let min_tokens = os.normalized_tokens.len().min(ns.normalized_tokens.len());
+            if same_name || min_tokens >= 6 {
+                let sim = token_jaccard(&os.normalized_tokens, &ns.normalized_tokens);
+                if sim >= INTRA_FILE_JACCARD_THRESHOLD {
+                    jaccard_cands.push((2, sim, oi, ni));
+                    continue;
+                }
             }
             if let Some(ref oid) = old_idents
-                && oid.len() >= 6
+                && (os.is_test || oid.len() >= 6)
+                && !oid.is_empty()
                 && ns.normalized_tokens.len() >= os.normalized_tokens.len()
+                && ns.normalized_tokens.len() <= os.normalized_tokens.len().saturating_mul(3)
             {
                 let tc = token_containment(&os.normalized_tokens, &ns.normalized_tokens);
                 if tc >= INTRA_FILE_CONTAINMENT_THRESHOLD {
@@ -820,26 +1265,7 @@ fn stage_a_file<'a>(
         let os = &old_syms[oi];
         let ns = &new_syms[ni];
         let is_type_decl = matches!(ns.kind, SymbolKind::Interface | SymbolKind::TypeAlias);
-        let raw_api_change = match (&os.api_surface, &ns.api_surface) {
-            (Some(o), Some(n)) => {
-                if os.sig_hash == ns.sig_hash && os.signature == ns.signature {
-                    Some(ApiChangeKind::Unchanged)
-                } else {
-                    Some(classify_api_surface_change(o, n))
-                }
-            }
-            _ => None,
-        };
-        let api_change = raw_api_change.map(|raw| {
-            if !is_type_decl
-                && os.sig_hash != ns.sig_hash
-                && has_outer_callable_change(&os.signature, &ns.signature)
-            {
-                combine_api_changes(raw, ApiChangeKind::Other)
-            } else {
-                raw
-            }
-        });
+        let api_change = compute_api_change(os, ns, false);
         let sig_changed = match &api_change {
             Some(ApiChangeKind::Unchanged) => false,
             Some(_) if is_type_decl => true,
@@ -847,9 +1273,12 @@ fn stage_a_file<'a>(
                 os.sig_hash != ns.sig_hash && !signatures_token_equal(&os.signature, &ns.signature)
             }
         };
+        let vis_dropped =
+            os.visibility == Visibility::Public && ns.visibility != Visibility::Public;
         let change = if (matches!(&api_change, Some(ApiChangeKind::Unchanged)) && is_type_decl
             || (!sig_changed && os.body_hash == ns.body_hash))
             && os.auth_guard_count == ns.auth_guard_count
+            && !vis_dropped
         {
             DeltaKind::FormattingOnly
         } else if sig_changed {
@@ -864,7 +1293,7 @@ fn stage_a_file<'a>(
             change,
             DeltaKind::BodyChanged | DeltaKind::SignatureChanged { .. }
         );
-        let (removed_guards, condition_changes) = if is_body_mod {
+        let (removed_guards, condition_changes, suppressed_guard_to_branch) = if is_body_mod {
             diff_conditions(
                 &os.conditions,
                 &ns.conditions,
@@ -874,7 +1303,7 @@ fn stage_a_file<'a>(
                 &ns.normalized_tokens,
             )
         } else {
-            (Vec::new(), Vec::new())
+            (Vec::new(), Vec::new(), 0)
         };
         let (arith_changes, selection_changes) = if is_body_mod {
             (
@@ -887,20 +1316,36 @@ fn stage_a_file<'a>(
         let overlaps_error = overlaps_syntax_error(ns.span, new_errs, SYNTAX_ERROR_PAD_LINES)
             || overlaps_syntax_error(os.span, old_errs, SYNTAX_ERROR_PAD_LINES)
             || overlaps_syntax_error(os.span, new_errs, SYNTAX_ERROR_PAD_LINES);
-        let old_eff = effective_assertions(os, old_syms);
-        let new_eff = effective_assertions(ns, new_syms);
-        // If a test increased its own direct assertions while refactoring away an old helper
-        // (e.g., `assertSameSharing(x, y)` -> `expect(references(x)).toEqual(references(y))`),
-        // compare against raw old assertions so valid helper refactors do not false-positive.
-        let old_assertions = if ns.assertion_count > os.assertion_count
+        let old_helpers = matched_assertion_helpers(os, old_syms);
+        let new_helpers = matched_assertion_helpers(ns, new_syms);
+        let old_eff = sum_effective_assertions(os, &old_helpers);
+        let new_eff = sum_effective_assertions(ns, &new_helpers);
+        let dropped_helper_still_exists = old_helpers.iter().any(|oh| {
+            !new_helpers
+                .iter()
+                .any(|nh| nh.qualified_name == oh.qualified_name)
+                && new_syms.iter().any(|nsym| {
+                    nsym.kind != SymbolKind::Test
+                        && nsym.assertion_count > 0
+                        && nsym.qualified_name == oh.qualified_name
+                })
+        });
+        // Only compare against raw old assertions when a test with no direct assertions
+        // replaced a deleted small helper with direct assertions (e.g., `assertSameSharing`
+        // refactored into `expect(references(x)).toEqual(references(y))`). Never clamp when
+        // a dropped helper still exists or when the test already had direct assertions.
+        let old_assertions = if os.assertion_count == 0
+            && ns.assertion_count > 0
             && new_eff > 0
             && ns.weak_assertion_count <= os.weak_assertion_count
             && old_eff.saturating_sub(os.assertion_count) <= 2
+            && !dropped_helper_still_exists
         {
             os.assertion_count
         } else {
             old_eff
         };
+        let old_guards = os.guard_count.saturating_sub(suppressed_guard_to_branch);
         symbols.push(SymbolDelta {
             name: ns.name.clone(),
             qualified_name: ns.qualified_name.clone(),
@@ -921,9 +1366,9 @@ fn stage_a_file<'a>(
             assertion_delta: i64::from(new_eff) - i64::from(old_assertions),
             old_weak_assertions: os.weak_assertion_count,
             new_weak_assertions: ns.weak_assertion_count,
-            old_guards: os.guard_count,
+            old_guards,
             new_guards: ns.guard_count,
-            guard_delta: i64::from(ns.guard_count) - i64::from(os.guard_count),
+            guard_delta: i64::from(ns.guard_count) - i64::from(old_guards),
             old_auth_guards: os.auth_guard_count,
             new_auth_guards: ns.auth_guard_count,
             auth_guard_delta: i64::from(ns.auth_guard_count) - i64::from(os.auth_guard_count),
@@ -939,7 +1384,7 @@ fn stage_a_file<'a>(
             old_call_targets: HashMap::new(),
             new_call_targets: HashMap::new(),
             overlaps_error,
-            export_dropped: false,
+            export_dropped: vis_dropped,
         });
         sym_sources.push((Some(oi), Some(ni)));
     }
@@ -1093,33 +1538,45 @@ fn stage_a_file<'a>(
     // Sort for deterministic Stage B matching.
     removed_primitives.sort_by_key(|&(k, fp, in_test)| (k.as_str(), fp, in_test));
 
-    let imports_changed = match (old_sem, new_sem) {
-        (Some(o), Some(n)) => {
-            let os: HashSet<(&str, &[String])> = o
-                .imports
-                .iter()
-                .map(|i| (i.source.as_str(), i.names.as_slice()))
-                .collect();
-            let ns: HashSet<(&str, &[String])> = n
-                .imports
-                .iter()
-                .map(|i| (i.source.as_str(), i.names.as_slice()))
-                .collect();
-            os != ns
+    fn import_map(sem: &FileSemantics) -> BTreeMap<&str, BTreeSet<&str>> {
+        let mut map: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for imp in &sem.imports {
+            let names = map.entry(imp.source.as_str()).or_default();
+            names.extend(imp.names.iter().map(String::as_str));
         }
+        map
+    }
+    let imports_changed = match (old_sem, new_sem) {
+        (Some(o), Some(n)) => import_map(o) != import_map(n),
         (None, Some(n)) => !n.imports.is_empty(),
         (Some(o), None) => !o.imports.is_empty(),
         (None, None) => false,
     };
 
+    type ReexportKey<'a> = (&'a str, Option<&'a str>, &'a str, bool, bool, bool);
+    fn reexport_set(sem: &FileSemantics) -> HashSet<ReexportKey<'_>> {
+        sem.reexports
+            .iter()
+            .map(|r| {
+                (
+                    r.exported_name.as_str(),
+                    r.orig_name.as_deref(),
+                    r.source.as_str(),
+                    r.is_star,
+                    r.is_namespace,
+                    r.is_type,
+                )
+            })
+            .collect()
+    }
     let exports_changed = match (old_sem, new_sem) {
         (Some(o), Some(n)) => {
             let os: HashSet<&str> = o.exports.iter().map(|e| e.name.as_str()).collect();
             let ns: HashSet<&str> = n.exports.iter().map(|e| e.name.as_str()).collect();
-            os != ns
+            os != ns || reexport_set(o) != reexport_set(n)
         }
-        (None, Some(n)) => !n.exports.is_empty(),
-        (Some(o), None) => !o.exports.is_empty(),
+        (None, Some(n)) => !n.exports.is_empty() || !n.reexports.is_empty(),
+        (Some(o), None) => !o.exports.is_empty() || !o.reexports.is_empty(),
         (None, None) => false,
     };
 
@@ -1187,9 +1644,7 @@ fn ref_jaccard(old: &ConditionInfo, new: &ConditionInfo) -> f64 {
 }
 
 fn is_pass1_equiv(old: &ConditionInfo, new: &ConditionInfo) -> bool {
-    are_logically_equivalent(&old.expr, &new.expr)
-        || is_strictness_equivalent(&old.expr, &new.expr)
-        || is_int_boundary_equivalent(&old.expr, &new.expr)
+    are_conditions_equivalent(old, new)
 }
 
 fn diff_conditions(
@@ -1199,9 +1654,9 @@ fn diff_conditions(
     new_sig: &str,
     old_sym_tokens: &[String],
     new_sym_tokens: &[String],
-) -> (Vec<ConditionInfo>, Vec<ConditionChange>) {
+) -> (Vec<ConditionInfo>, Vec<ConditionChange>, u32) {
     if old_conds.is_empty() {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), 0);
     }
     let mut old_used = vec![false; old_conds.len()];
     let mut new_used = vec![false; new_conds.len()];
@@ -1252,6 +1707,40 @@ fn diff_conditions(
             {
                 old_used[oi] = true;
                 new_used[ni] = true;
+                break;
+            }
+        }
+    }
+
+    // Suppress guard-to-positive-branch refactors: early-return `if (!x) return; body`
+    // rewritten as `if (x) { body }` (no else arm on either side).
+    let mut suppressed_guard_to_branch = 0u32;
+    for (oi, oc) in old_conds.iter().enumerate() {
+        if old_used[oi] || oc.kind != ConditionKind::Guard || oc.alternative_hash.is_some() {
+            continue;
+        }
+        let is_bare_return = matches!(
+            oc.action.trim_end_matches(';').trim(),
+            "return" | "return ()" | "return undefined" | "return None" | "return nil"
+        );
+        if !is_bare_return {
+            continue;
+        }
+        let Some(fh) = oc.fallthrough_hash else {
+            continue;
+        };
+        for (ni, nc) in new_conds.iter().enumerate() {
+            if new_used[ni]
+                || nc.kind != ConditionKind::Branch
+                || nc.alternative_hash.is_some()
+                || nc.has_trailing_sibling
+            {
+                continue;
+            }
+            if nc.consequence_hash == fh && is_true_logical_complement(&oc.expr, &nc.expr) {
+                old_used[oi] = true;
+                new_used[ni] = true;
+                suppressed_guard_to_branch = suppressed_guard_to_branch.saturating_add(1);
                 break;
             }
         }
@@ -1424,6 +1913,34 @@ fn diff_conditions(
         });
     }
 
+    // Pass 2c-render: preserve double-negation coercion changes in JSX renders (e.g. `{!!count && <Badge />}` -> `{count && <Badge />}`).
+    for (oi, oc) in old_conds.iter().enumerate() {
+        if old_used[oi] {
+            continue;
+        }
+        for (ni, nc) in new_conds.iter().enumerate() {
+            if new_used[ni] || oc.kind != nc.kind {
+                continue;
+            }
+            if (oc.action == "render" || nc.action == "render")
+                && are_logically_equivalent(&oc.expr, &nc.expr)
+                && !are_conditions_equivalent(oc, nc)
+            {
+                old_used[oi] = true;
+                new_used[ni] = true;
+                condition_changes.push(ConditionChange {
+                    old: oc.clone(),
+                    new: nc.clone(),
+                    kind: ConditionChangeKind::Replaced(ReplacementDelta {
+                        old_refs: vec![oc.raw.clone()],
+                        new_refs: vec![nc.raw.clone()],
+                    }),
+                });
+                break;
+            }
+        }
+    }
+
     // Pass 2d: greedy deterministic pairing on remaining unmatched condition replacements.
     let mut rep_cands: Vec<(f64, usize, usize, ReplacementDelta)> = Vec::new();
     for (oi, oc) in old_conds.iter().enumerate() {
@@ -1434,7 +1951,10 @@ fn diff_conditions(
             if new_used[ni] {
                 continue;
             }
-            if oc.kind == ConditionKind::Return || nc.kind == ConditionKind::Return {
+            if oc.kind != nc.kind {
+                continue;
+            }
+            if oc.kind == ConditionKind::Return && !is_return_replacement_eligible(oc, nc) {
                 continue;
             }
             let Some(rep) =
@@ -1485,7 +2005,34 @@ fn diff_conditions(
         .map(|(_, oc)| oc.clone())
         .collect();
 
-    (removed_guards, condition_changes)
+    (
+        removed_guards,
+        condition_changes,
+        suppressed_guard_to_branch,
+    )
+}
+
+fn is_return_replacement_eligible(old_cond: &ConditionInfo, new_cond: &ConditionInfo) -> bool {
+    fn unwrap_not(mut e: &ConditionExpr) -> &ConditionExpr {
+        while let ConditionExpr::Not(inner) = e {
+            e = inner;
+        }
+        e
+    }
+    fn is_member_ref(e: &ConditionExpr) -> bool {
+        matches!(unwrap_not(e), ConditionExpr::MemberOrIdent(s) if s.contains('.'))
+    }
+    fn is_compare_or_logical(e: &ConditionExpr) -> bool {
+        matches!(
+            unwrap_not(e),
+            ConditionExpr::Compare { .. } | ConditionExpr::Logical { .. }
+        )
+    }
+    (is_compare_or_logical(&old_cond.expr) && is_compare_or_logical(&new_cond.expr))
+        || (old_cond.action != "return"
+            && new_cond.action != "return"
+            && is_member_ref(&old_cond.expr)
+            && is_member_ref(&new_cond.expr))
 }
 
 fn normalize_import_source(source: &str) -> String {
@@ -1514,27 +2061,107 @@ fn call_targets_from_tokens(tokens: &[String], self_name: &str) -> HashMap<Strin
     map
 }
 
+fn sym_owner(qname: &str) -> Option<&str> {
+    qname
+        .rsplit_once("::")
+        .or_else(|| qname.rsplit_once('.'))
+        .map(|(owner, _)| owner)
+}
+
+fn qualified_matches(helper_qname: &str, qual: &str, name: &str) -> bool {
+    let Some((owner, hname)) = helper_qname
+        .rsplit_once("::")
+        .or_else(|| helper_qname.rsplit_once('.'))
+    else {
+        return false;
+    };
+    hname == name
+        && (owner == qual
+            || owner
+                .strip_suffix(qual)
+                .is_some_and(|p| p.ends_with('.') || p.ends_with("::")))
+}
+
+fn matched_assertion_helpers<'a>(sym: &Symbol, file_syms: &'a [Symbol]) -> Vec<&'a Symbol> {
+    if sym.kind != SymbolKind::Test {
+        return Vec::new();
+    }
+    let sym_own = sym_owner(&sym.qualified_name);
+    let tokens = &sym.normalized_tokens;
+    let mut counted: HashSet<&'a str> = HashSet::new();
+    let mut matched = Vec::new();
+
+    for i in 0..tokens.len().saturating_sub(1) {
+        if !matches!(tokens[i + 1].as_str(), "(" | "!") {
+            continue;
+        }
+        let name = tokens[i].as_str();
+        let is_member = i >= 1 && matches!(tokens[i - 1].as_str(), "." | "?." | "::" | "->");
+        let found = if is_member {
+            i.checked_sub(2).and_then(|qi| {
+                let raw_qual = tokens[qi].as_str();
+                let eff_qual = if matches!(raw_qual, "this" | "self" | "Self" | "cls") {
+                    sym_own
+                } else {
+                    Some(raw_qual)
+                }?;
+                file_syms.iter().find(|h| {
+                    h.kind != SymbolKind::Test
+                        && h.assertion_count > 0
+                        && h.qualified_name != sym.qualified_name
+                        && qualified_matches(&h.qualified_name, eff_qual, name)
+                })
+            })
+        } else {
+            file_syms
+                .iter()
+                .find(|h| {
+                    h.kind != SymbolKind::Test
+                        && h.assertion_count > 0
+                        && h.qualified_name != sym.qualified_name
+                        && h.qualified_name == name
+                })
+                .or_else(|| {
+                    let owner = sym_own?;
+                    file_syms.iter().find(|h| {
+                        h.kind != SymbolKind::Test
+                            && h.assertion_count > 0
+                            && h.qualified_name != sym.qualified_name
+                            && sym_owner(&h.qualified_name) == Some(owner)
+                            && h.name == name
+                    })
+                })
+                .or_else(|| {
+                    file_syms.iter().find(|h| {
+                        h.kind != SymbolKind::Test
+                            && h.kind != SymbolKind::Method
+                            && h.assertion_count > 0
+                            && h.qualified_name != sym.qualified_name
+                            && h.name == name
+                    })
+                })
+        };
+        if let Some(helper) = found
+            && counted.insert(helper.qualified_name.as_str())
+        {
+            matched.push(helper);
+        }
+    }
+    matched
+}
+
+fn sum_effective_assertions(sym: &Symbol, helpers: &[&Symbol]) -> u32 {
+    helpers.iter().fold(sym.assertion_count, |acc, h| {
+        acc.saturating_add(h.assertion_count)
+    })
+}
+
 fn effective_assertions(sym: &Symbol, file_syms: &[Symbol]) -> u32 {
     if sym.kind != SymbolKind::Test {
         return sym.assertion_count;
     }
-    let mut total = sym.assertion_count;
-    let mut counted_helpers: HashSet<&str> = HashSet::new();
-    for helper in file_syms {
-        if helper.kind != SymbolKind::Test
-            && helper.assertion_count > 0
-            && helper.name != sym.name
-            && !counted_helpers.contains(helper.name.as_str())
-            && sym
-                .normalized_tokens
-                .windows(2)
-                .any(|w| w[0] == helper.name && matches!(w[1].as_str(), "(" | "!"))
-        {
-            counted_helpers.insert(helper.name.as_str());
-            total = total.saturating_add(helper.assertion_count);
-        }
-    }
-    total
+    let helpers = matched_assertion_helpers(sym, file_syms);
+    sum_effective_assertions(sym, &helpers)
 }
 
 /// Compare two signatures ignoring pure formatting whitespace around punctuation and
@@ -1821,42 +2448,43 @@ fn step_quote(ch: char, quote: &mut Option<char>, escaped: &mut bool) -> bool {
     false
 }
 
-fn strip_balanced_outer_parens(mut s: &str) -> &str {
-    loop {
-        let t = s.trim();
-        if !(t.starts_with('(') && t.ends_with(')') && t.len() >= 2) {
-            return t;
-        }
-        let mut paren = 0i32;
-        let mut bracket = 0i32;
-        let mut brace = 0i32;
-        let mut angle = 0i32;
-        let mut quote: Option<char> = None;
-        let mut escaped = false;
-        let mut prev: Option<char> = None;
-        let mut wraps_all = true;
-        let last_idx = t.len() - 1;
-        for (idx, ch) in t.char_indices() {
-            if step_quote(ch, &mut quote, &mut escaped) {
-                prev = Some(ch);
-                continue;
-            }
-            step_brackets(ch, prev, &mut paren, &mut bracket, &mut brace, &mut angle);
-            if paren == 0 && bracket == 0 && brace == 0 && angle == 0 && idx < last_idx {
-                wraps_all = false;
-                break;
-            }
-            prev = Some(ch);
-        }
-        if wraps_all && paren == 0 && bracket == 0 && brace == 0 && angle == 0 {
-            s = &t[1..last_idx];
-        } else {
-            return t;
-        }
+fn strip_balanced_outer(s: &str, open: char, close: char) -> Option<&str> {
+    let t = s.trim();
+    if !(t.starts_with(open) && t.ends_with(close) && t.len() >= 2) {
+        return None;
     }
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut brace = 0i32;
+    let mut angle = 0i32;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut prev: Option<char> = None;
+    let last_idx = t.len() - close.len_utf8();
+    for (idx, ch) in t.char_indices() {
+        if step_quote(ch, &mut quote, &mut escaped) {
+            prev = Some(ch);
+            continue;
+        }
+        step_brackets(ch, prev, &mut paren, &mut bracket, &mut brace, &mut angle);
+        if paren == 0 && bracket == 0 && brace == 0 && angle == 0 && idx < last_idx {
+            return None;
+        }
+        prev = Some(ch);
+    }
+    (paren == 0 && bracket == 0 && brace == 0 && angle == 0)
+        .then_some(t[open.len_utf8()..last_idx].trim())
 }
 
-fn split_top_level_union(s: &str) -> Vec<&str> {
+fn strip_balanced_outer_parens(mut s: &str) -> &str {
+    s = s.trim();
+    while let Some(inner) = strip_balanced_outer(s, '(', ')') {
+        s = inner;
+    }
+    s
+}
+
+fn split_top_level_by(s: &str, sep: impl Fn(char) -> bool) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut paren = 0i32;
     let mut bracket = 0i32;
@@ -1871,12 +2499,12 @@ fn split_top_level_union(s: &str) -> Vec<&str> {
             prev = Some(ch);
             continue;
         }
-        if ch == '|' && paren == 0 && bracket == 0 && brace == 0 && angle == 0 {
+        if paren == 0 && bracket == 0 && brace == 0 && angle == 0 && sep(ch) {
             let seg = s[start..idx].trim();
             if !seg.is_empty() {
                 parts.push(seg);
             }
-            start = idx + 1;
+            start = idx + ch.len_utf8();
             prev = Some(ch);
             continue;
         }
@@ -1888,6 +2516,140 @@ fn split_top_level_union(s: &str) -> Vec<&str> {
         parts.push(tail);
     }
     parts
+}
+
+fn split_top_level_union(s: &str) -> Vec<&str> {
+    split_top_level_by(s, |ch| ch == '|')
+}
+
+fn find_top_level_colon(s: &str) -> Option<usize> {
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut brace = 0i32;
+    let mut angle = 0i32;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut prev: Option<char> = None;
+    for (idx, ch) in s.char_indices() {
+        if step_quote(ch, &mut quote, &mut escaped) {
+            prev = Some(ch);
+            continue;
+        }
+        if ch == ':' && paren == 0 && bracket == 0 && brace == 0 && angle == 0 {
+            return Some(idx);
+        }
+        step_brackets(ch, prev, &mut paren, &mut bracket, &mut brace, &mut angle);
+        prev = Some(ch);
+    }
+    None
+}
+
+fn unquote_prop_head(head: &str) -> String {
+    let trimmed = head.trim();
+    let (readonly, rest) = match trimmed.strip_prefix("readonly ") {
+        Some(r) => ("readonly ", r.trim()),
+        None => ("", trimmed),
+    };
+    let (key, opt) = match rest.strip_suffix('?') {
+        Some(k) => (k.trim(), "?"),
+        None => (rest, ""),
+    };
+    let unquoted = if key.len() >= 2
+        && ((key.starts_with('"') && key.ends_with('"'))
+            || (key.starts_with('\'') && key.ends_with('\'')))
+    {
+        &key[1..key.len() - 1]
+    } else {
+        key
+    };
+    format!("{readonly}{unquoted}{opt}")
+}
+
+fn canonical_object_type_depth(inner: &str, depth: usize) -> String {
+    if depth >= crate::lang::MAX_AST_DEPTH {
+        return format!("{{ {} }}", inner.trim());
+    }
+    let mut members: Vec<String> = split_top_level_by(inner, |ch| matches!(ch, ';' | ','))
+        .into_iter()
+        .map(|member| {
+            if let Some(colon) = find_top_level_colon(member) {
+                let head = unquote_prop_head(&member[..colon]);
+                let ty = canonical_type_text_depth(&member[colon + 1..], depth + 1);
+                format!("{head}: {ty}")
+            } else {
+                member.trim().to_string()
+            }
+        })
+        .collect();
+    if members.is_empty() {
+        return "{}".to_string();
+    }
+    members.sort();
+    format!("{{ {} }}", members.join("; "))
+}
+
+fn strip_future_output(arg: &str) -> Option<&str> {
+    let (lhs, rhs) = arg.split_once('=')?;
+    if lhs.trim() == "Output" && !rhs.starts_with('>') {
+        Some(rhs.trim())
+    } else {
+        None
+    }
+}
+
+fn unwrap_matching_return_wrappers<'a>(mut old: &'a str, mut new: &'a str) -> (&'a str, &'a str) {
+    loop {
+        let mut unwrapped = false;
+        for wrapper in ["Promise", "PromiseLike", "Option", "Task"] {
+            if let (Some(o_inner), Some(n_inner)) = (
+                strip_generic_wrapper(old, wrapper),
+                strip_generic_wrapper(new, wrapper),
+            ) {
+                old = o_inner;
+                new = n_inner;
+                unwrapped = true;
+                break;
+            }
+        }
+        if unwrapped {
+            continue;
+        }
+        if let (Some(o_args), Some(n_args)) = (
+            strip_generic_wrapper(old, "Result"),
+            strip_generic_wrapper(new, "Result"),
+        ) {
+            let o_parts = split_top_level_by(o_args, |ch| ch == ',');
+            let n_parts = split_top_level_by(n_args, |ch| ch == ',');
+            if o_parts.len() == 2 && n_parts.len() == 2 && o_parts[1] == n_parts[1] {
+                old = o_parts[0];
+                new = n_parts[0];
+                continue;
+            }
+            if o_parts.len() == 1 && n_parts.len() == 1 {
+                old = o_parts[0];
+                new = n_parts[0];
+                continue;
+            }
+        }
+        if let (Some(o_arg), Some(n_arg)) = (
+            strip_generic_wrapper(old, "Future"),
+            strip_generic_wrapper(new, "Future"),
+        ) {
+            if let (Some(o_out), Some(n_out)) =
+                (strip_future_output(o_arg), strip_future_output(n_arg))
+            {
+                old = o_out;
+                new = n_out;
+                continue;
+            }
+            if strip_future_output(o_arg).is_none() && strip_future_output(n_arg).is_none() {
+                old = o_arg;
+                new = n_arg;
+                continue;
+            }
+        }
+        return (old, new);
+    }
 }
 
 fn has_top_level_arrow_or_intersection(s: &str) -> bool {
@@ -1945,16 +2707,23 @@ fn strip_generic_wrapper<'a>(s: &'a str, name: &str) -> Option<&'a str> {
 }
 
 fn canonical_type_text(raw: &str) -> String {
+    canonical_type_text_depth(raw, 0)
+}
+
+fn canonical_type_text_depth(raw: &str, depth: usize) -> String {
     let norm = normalize_type_spacing(raw);
     let inner = strip_balanced_outer_parens(&norm);
     if inner.is_empty() {
         return String::new();
     }
+    if depth >= crate::lang::MAX_AST_DEPTH {
+        return inner.to_string();
+    }
     let union_arms = split_top_level_union(inner);
     if union_arms.len() > 1 {
         let mut canon: Vec<String> = union_arms
             .into_iter()
-            .map(canonical_type_text)
+            .map(|arm| canonical_type_text_depth(arm, depth + 1))
             .filter(|s| !s.is_empty())
             .collect();
         canon.sort();
@@ -1962,22 +2731,76 @@ fn canonical_type_text(raw: &str) -> String {
         return canon.join(" | ");
     }
     let single = union_arms.first().copied().unwrap_or(inner);
+    let intersection_arms = split_top_level_by(single, |ch| ch == '&');
+    if intersection_arms.len() > 1 {
+        let mut canon: Vec<String> = intersection_arms
+            .into_iter()
+            .map(|arm| canonical_type_text_depth(arm, depth + 1))
+            .filter(|s| !s.is_empty())
+            .collect();
+        canon.sort();
+        canon.dedup();
+        return canon.join(" & ");
+    }
     if let Some(rest) = single.strip_prefix("readonly ")
         && let Some(elem) = rest.strip_suffix("[]")
         && !has_top_level_arrow_or_intersection(elem)
     {
-        return format!("ReadonlyArray<{}>", canonical_type_text(elem));
+        return format!(
+            "ReadonlyArray<{}>",
+            canonical_type_text_depth(elem, depth + 1)
+        );
     }
     if let Some(elem) = single.strip_suffix("[]")
         && !elem.trim().is_empty()
         && !has_top_level_arrow_or_intersection(elem)
     {
-        return format!("Array<{}>", canonical_type_text(elem));
+        return format!("Array<{}>", canonical_type_text_depth(elem, depth + 1));
     }
-    for wrapper in ["Promise", "Array", "ReadonlyArray"] {
+    if let Some(arg) = strip_generic_wrapper(single, "globalThis.Promise")
+        .or_else(|| strip_generic_wrapper(single, "Promise"))
+    {
+        return format!("Promise<{}>", canonical_type_text_depth(arg, depth + 1));
+    }
+    for wrapper in ["PromiseLike", "Array", "ReadonlyArray", "Option", "Task"] {
         if let Some(arg) = strip_generic_wrapper(single, wrapper) {
-            return format!("{wrapper}<{}>", canonical_type_text(arg));
+            return format!("{wrapper}<{}>", canonical_type_text_depth(arg, depth + 1));
         }
+    }
+    if let Some(args) = strip_generic_wrapper(single, "Result") {
+        let parts = split_top_level_by(args, |ch| ch == ',');
+        if parts.len() == 2 {
+            return format!(
+                "Result<{}, {}>",
+                canonical_type_text_depth(parts[0], depth + 1),
+                canonical_type_text_depth(parts[1], depth + 1)
+            );
+        }
+        if parts.len() == 1 {
+            return format!("Result<{}>", canonical_type_text_depth(parts[0], depth + 1));
+        }
+    }
+    if let Some(arg) = strip_generic_wrapper(single, "Future") {
+        if let Some(out) = strip_future_output(arg) {
+            return format!(
+                "Future<Output = {}>",
+                canonical_type_text_depth(out, depth + 1)
+            );
+        }
+        return format!("Future<{}>", canonical_type_text_depth(arg, depth + 1));
+    }
+    if let Some(args) = strip_generic_wrapper(single, "Record") {
+        let parts = split_top_level_by(args, |ch| ch == ',');
+        if parts.len() == 2 {
+            return format!(
+                "Record<{}, {}>",
+                canonical_type_text_depth(parts[0], depth + 1),
+                canonical_type_text_depth(parts[1], depth + 1)
+            );
+        }
+    }
+    if let Some(obj_inner) = strip_balanced_outer(single, '{', '}') {
+        return canonical_object_type_depth(obj_inner, depth + 1);
     }
     single.to_string()
 }
@@ -2094,17 +2917,24 @@ fn classify_return_change(
 ) -> ApiChangeKind {
     let old_canon = old_ret.as_deref().map(canonical_type_text);
     let new_canon = new_ret.as_deref().map(canonical_type_text);
-    let both_promise = matches!(
-        (&old_canon, &new_canon),
-        (Some(co), Some(cn))
-            if strip_generic_wrapper(co.trim_start_matches("globalThis."), "Promise").is_some()
-                && strip_generic_wrapper(cn.trim_start_matches("globalThis."), "Promise").is_some()
-    ) || matches!(
-        (old_ro, new_ro),
-        (Some(oro), Some(nro))
-            if oro.wrappers.first().map(String::as_str) == Some("Promise")
-                && nro.wrappers.first().map(String::as_str) == Some("Promise")
-    );
+    fn norm_wrapper(w: &str) -> &str {
+        w.strip_prefix("globalThis.").unwrap_or(w)
+    }
+    let old_is_promise = old_canon
+        .as_deref()
+        .is_some_and(|t| strip_generic_wrapper(t, "Promise").is_some())
+        || old_ro
+            .and_then(|r| r.wrappers.first())
+            .is_some_and(|w| norm_wrapper(w) == "Promise")
+        || (old_async && old_canon.is_none());
+    let new_is_promise = new_canon
+        .as_deref()
+        .is_some_and(|t| strip_generic_wrapper(t, "Promise").is_some())
+        || new_ro
+            .and_then(|r| r.wrappers.first())
+            .is_some_and(|w| norm_wrapper(w) == "Promise")
+        || (new_async && new_canon.is_none());
+    let both_promise = old_is_promise && new_is_promise;
     if old_async != new_async && !both_promise {
         let detail = if new_async {
             "sync -> async".to_string()
@@ -2117,7 +2947,12 @@ fn classify_return_change(
         };
     }
     if let (Some(oro), Some(nro)) = (old_ro, new_ro)
-        && oro.wrappers == nro.wrappers
+        && oro.wrappers.len() == nro.wrappers.len()
+        && oro
+            .wrappers
+            .iter()
+            .zip(&nro.wrappers)
+            .all(|(a, b)| norm_wrapper(a) == norm_wrapper(b))
         && oro.rest_hash == nro.rest_hash
     {
         let d = diff_object_props(&oro.props, &nro.props);
@@ -2162,15 +2997,16 @@ fn classify_return_change(
             if co == cn {
                 return ApiChangeKind::Unchanged;
             }
-            let old_arms: HashSet<&str> = split_top_level_union(&co).into_iter().collect();
-            let new_arms: HashSet<&str> = split_top_level_union(&cn).into_iter().collect();
+            let (cmp_old, cmp_new) = unwrap_matching_return_wrappers(&co, &cn);
+            let old_arms: HashSet<&str> = split_top_level_union(cmp_old).into_iter().collect();
+            let new_arms: HashSet<&str> = split_top_level_union(cmp_new).into_iter().collect();
             let removed_only_nullish = !new_arms.is_empty()
                 && new_arms.len() < old_arms.len()
                 && new_arms.is_subset(&old_arms)
                 && old_arms
                     .difference(&new_arms)
                     .all(|m| matches!(*m, "null" | "undefined"));
-            let non_breaking = removed_only_nullish || (co == "void" && cn != "void");
+            let non_breaking = removed_only_nullish || (cmp_old == "void" && cmp_new != "void");
             ApiChangeKind::ReturnTypeChanged {
                 breaking: !non_breaking,
                 detail: format!("{co} -> {cn}"),
@@ -2236,13 +3072,22 @@ pub fn classify_api_surface_change(old: &ApiSurface, new: &ApiSurface) -> ApiCha
                 *old_async,
                 *new_async,
             );
-            if old_tp != new_tp {
+            if old_tp.as_deref().map(normalize_type_spacing)
+                != new_tp.as_deref().map(normalize_type_spacing)
+            {
                 combined = combine_api_changes(combined, ApiChangeKind::Other);
             }
 
             let common = old_params.len().min(new_params.len());
             for (op, np) in old_params[..common].iter().zip(&new_params[..common]) {
-                let p_change = if let (Some(old_rest), Some(new_rest)) =
+                let p_change = if op.pass_mode != np.pass_mode
+                    || (matches!(
+                        op.pass_mode,
+                        ParamPassMode::PositionalOrKeyword | ParamPassMode::KeywordOnly
+                    ) && op.name != np.name)
+                {
+                    ApiChangeKind::Other
+                } else if let (Some(old_rest), Some(new_rest)) =
                     (op.object_rest_hash, np.object_rest_hash)
                     && op.optional == np.optional
                 {

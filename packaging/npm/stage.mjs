@@ -54,7 +54,7 @@ const PLATFORMS = [
     pkg: "tovmek-win32-x64",
     target: "x86_64-pc-windows-msvc",
     os: ["win32"],
-    cpu: ["x64"],
+    cpu: ["x64", "arm64"],
     ext: "zip",
     bin: "tovmek.exe",
   },
@@ -156,10 +156,25 @@ function extractArchive(archivePath, outDir, ext, bin) {
 }
 
 async function isPublishedOnNpm(pkgName, version) {
-  const res = await fetch(
-    `https://registry.npmjs.org/${encodeURIComponent(pkgName)}/${encodeURIComponent(version)}`
+  const url = `https://registry.npmjs.org/${encodeURIComponent(pkgName)}/${encodeURIComponent(version)}`;
+  const res = await fetch(url);
+  if (res.status === 200) return true;
+  if (res.status === 404) return false;
+  throw new Error(
+    `Unexpected HTTP ${res.status} checking npm registry for ${pkgName}@${version} (${url})`
   );
-  return res.status === 200;
+}
+
+function rewriteNpmReadmeLinks(markdown) {
+  const rawBase = `https://github.com/${REPO}/raw/main/`;
+  const blobBase = `https://github.com/${REPO}/blob/main/`;
+  return markdown
+    .replace(/(?<=["(])(?:\.\/)?assets\/([^")\s]+)/g, `${rawBase}assets/$1`)
+    .replace(/(?<=["(])(?:\.\/)?docs\/([^")\s]+)/g, `${blobBase}docs/$1`)
+    .replace(
+      /(?<=\()(?:\.\/)?((?:LICENSE|[A-Za-z0-9._-]+\.(?:md|yml|yaml))(?:#[^)\s]*)?)(?=\))/g,
+      `${blobBase}$1`
+    );
 }
 
 async function main() {
@@ -272,7 +287,10 @@ async function main() {
   writeFileSync(destBinJs, binJs);
   chmodSync(destBinJs, 0o755);
 
-  copyFileSync(readmePath, path.join(wrapperDir, "README.md"));
+  writeFileSync(
+    path.join(wrapperDir, "README.md"),
+    rewriteNpmReadmeLinks(readFileSync(readmePath, "utf8"))
+  );
   copyFileSync(licensePath, path.join(wrapperDir, "LICENSE"));
   rmSync(cacheDir, { recursive: true, force: true });
 

@@ -6,6 +6,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use unicode_width::UnicodeWidthChar;
 
 use crate::group::ReviewBucket;
+use crate::report::sanitize_terminal_text;
 use crate::rules::{FindingKind, Severity};
 use crate::tui::diff_view::{DiffRowKind, HighlightSpan, highlight_byte_range, style_line};
 use crate::tui::state::{AppState, ListItem, Modal, Pane};
@@ -51,7 +52,7 @@ pub fn render(frame: &mut Frame<'_>, state: &mut AppState) {
         Modal::None => {}
         Modal::Help => render_help_modal(frame, area),
         Modal::ConfirmDiscard { path, hunk_index } => {
-            render_confirm_discard_modal(frame, area, path, *hunk_index);
+            render_confirm_discard_modal(frame, area, path, *hunk_index, state.is_staged(path));
         }
     }
 }
@@ -197,6 +198,11 @@ fn render_left_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 signals_other,
             } => {
                 let check = if *reviewed { "[x]" } else { "[ ]" };
+                let staged_badge = if state.is_staged(path) {
+                    " [staged]"
+                } else {
+                    ""
+                };
                 let mut badges = String::new();
                 if *alerts_high > 0 {
                     badges.push_str(&format!(" !{alerts_high}"));
@@ -207,6 +213,7 @@ fn render_left_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 let prefix = format!("  {check} {change} ");
                 let budget = max_width
                     .saturating_sub(display_width(&prefix))
+                    .saturating_sub(display_width(staged_badge))
                     .saturating_sub(display_width(&badges));
                 let display_path = active_group_dir
                     .as_deref()
@@ -229,6 +236,12 @@ fn render_left_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                     Span::styled(prefix, check_style),
                     Span::styled(name, base_bg),
                 ];
+                if !staged_badge.is_empty() {
+                    spans.push(Span::styled(
+                        staged_badge,
+                        base_bg.fg(if selected { Color::White } else { Color::Green }),
+                    ));
+                }
                 if !badges.is_empty() {
                     spans.push(Span::styled(
                         badges,
@@ -252,9 +265,17 @@ fn render_right_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     };
     let title = match &state.active_file_path {
         Some(path) => {
-            let max_t = area.width.saturating_sub(6) as usize;
+            let badge = if state.is_staged(path) {
+                " [staged]"
+            } else {
+                ""
+            };
+            let max_t = area
+                .width
+                .saturating_sub(6)
+                .saturating_sub(display_width(badge) as u16) as usize;
             let clipped = truncate_left_display(path, max_t);
-            format!(" {clipped} ")
+            format!(" {clipped}{badge} ")
         }
         None => " Diff ".to_string(),
     };
@@ -476,9 +497,10 @@ fn wrap_styled_spans(
 
     'outer: for span in spans {
         let style = span.style;
+        let safe = sanitize_terminal_text(&span.content);
         let mut buf = String::new();
-        for ch in span.content.chars() {
-            if matches!(ch, '\n' | '\r') {
+        for ch in safe.chars() {
+            if ch == '\n' {
                 break;
             }
             let w = UnicodeWidthChar::width(ch).unwrap_or(0);
@@ -552,7 +574,13 @@ fn render_help_modal(frame: &mut Frame<'_>, area: Rect) {
     frame.render_widget(Paragraph::new(lines).block(block), popup);
 }
 
-fn render_confirm_discard_modal(frame: &mut Frame<'_>, area: Rect, path: &str, hunk_index: usize) {
+fn render_confirm_discard_modal(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    path: &str,
+    hunk_index: usize,
+    is_staged: bool,
+) {
     let popup = centered_rect(area, 60, 7);
     frame.render_widget(Clear, popup);
     let block = Block::default()
@@ -563,6 +591,22 @@ fn render_confirm_discard_modal(frame: &mut Frame<'_>, area: Rect, path: &str, h
         &format!("Discard hunk in {path}? [y/N]"),
         popup.width.saturating_sub(4) as usize,
     );
+    let detail = if is_staged {
+        format!(
+            "  (Hunk #{} — WARN: staged changes; reverses worktree)",
+            hunk_index + 1
+        )
+    } else {
+        format!(
+            "  (Hunk #{} — reverses worktree changes via git apply -R)",
+            hunk_index + 1
+        )
+    };
+    let detail_color = if is_staged {
+        Color::Yellow
+    } else {
+        Color::Gray
+    };
     let lines = vec![
         Line::from(""),
         Line::from(Span::styled(
@@ -572,11 +616,8 @@ fn render_confirm_discard_modal(frame: &mut Frame<'_>, area: Rect, path: &str, h
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from(Span::styled(
-            format!(
-                "  (Hunk #{} — reverses worktree changes via git apply -R)",
-                hunk_index + 1
-            ),
-            Style::default().fg(Color::Gray),
+            truncate_display(&detail, popup.width.saturating_sub(2) as usize),
+            Style::default().fg(detail_color),
         )),
     ];
     frame.render_widget(Paragraph::new(lines).block(block), popup);
@@ -619,10 +660,11 @@ pub fn truncate_display(s: &str, max_cols: usize) -> String {
     if max_cols == 0 {
         return String::new();
     }
+    let safe = sanitize_terminal_text(s);
     let mut out = String::new();
     let mut used = 0usize;
-    for ch in s.chars() {
-        if matches!(ch, '\n' | '\r') {
+    for ch in safe.chars() {
+        if ch == '\n' {
             break;
         }
         let w = UnicodeWidthChar::width(ch).unwrap_or(0);
@@ -638,7 +680,8 @@ pub fn truncate_display(s: &str, max_cols: usize) -> String {
 /// Safely left-truncate `s` to at most `max_cols` terminal display columns,
 /// prefixing with `…` so trailing filenames remain visible.
 pub fn truncate_left_display(s: &str, max_cols: usize) -> String {
-    let line = s.split(['\n', '\r']).next().unwrap_or("");
+    let safe = sanitize_terminal_text(s);
+    let line = safe.split('\n').next().unwrap_or("");
     if max_cols == 0 {
         return String::new();
     }

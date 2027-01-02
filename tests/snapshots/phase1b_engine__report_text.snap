@@ -2,7 +2,7 @@
 source: tests/phase1b_engine.rs
 expression: text
 ---
-tovmek [HEAD] 9 files (+11 -14, meaningful 7 / mechanical 2) | 1 alert, 8 medium, 1 info
+tovmek [HEAD] 9 files (+11 -14, meaningful 7 / mechanical 2) | 1 alert, 9 medium, 1 info
 coverage: 9 read | 5 behavioral | 6 with fn changes | 3 without fn changes
 
 High-Risk Alerts
@@ -14,6 +14,10 @@ Review Signals
   MED  [sensitive-surface-touched] src/auth/audit.ts — Sensitive surface touched (auth)
   MED  [sensitive-surface-touched] src/auth/handler.ts — Sensitive surface touched (auth)
   MED  [sensitive-surface-touched] src/auth/policy.ts — Sensitive surface touched (auth)
+  MED  [condition-replaced] src/auth/policy.ts:1 — Return condition replaced ('admin' -> 'owner') in `checkRole`
+       role === 'admin' -> role === 'owner'
+       why: Condition expression changed referenced identifiers ('admin' -> 'owner') on the same code path.
+       check: Test `checkRole` with inputs where `role === 'admin'` and `role === 'owner'` evaluate differently.
   MED  [sensitive-surface-touched] src/auth/service.ts — Sensitive surface touched (auth)
   MED  [error-handling-weakened] src/auth/service.ts:1 — Error handling weakened in `authenticate` (1 -> 0)
        1 -> 0 error handlers

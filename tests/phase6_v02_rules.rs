@@ -1671,7 +1671,7 @@ export function GoodView({ schema, raw, el }: { schema: object; raw: string; el:
     el.innerHTML = '<b>static</b>';
     el.outerHTML = `<b>no interpolation</b>`;
     document.write('plain');
-    const jsonLd = JSON.stringify(schema);
+    const jsonLd = JSON.stringify(schema).replace(/</g, '\\\\u003c');
     return (
         <div>
             <script type=\"application/ld+json\" dangerouslySetInnerHTML={{ __html: jsonLd }} />
@@ -2338,7 +2338,7 @@ export function Legal({ body }: { body: string | null }) {
             .filter(|f| f.path == path && f.rule_id == "unsafe-html-sink-added")
             .collect()
     };
-    assert_eq!(hits("src/seo.tsx").len(), 2, "{:#?}", rep.findings);
+    assert_eq!(hits("src/seo.tsx").len(), 3, "{:#?}", rep.findings);
     assert_eq!(hits("src/legal.tsx").len(), 0, "{:#?}", rep.findings);
 }
 
@@ -3003,7 +3003,7 @@ fn sarif_format_schema_levels_redaction_paths_empty_and_exit_codes() {
             .as_array()
             .unwrap()
             .len(),
-        31
+        33
     );
     assert_eq!(empty_val["runs"][0]["results"].as_array().unwrap().len(), 0);
 

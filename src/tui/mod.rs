@@ -47,6 +47,9 @@ fn restore_terminal() -> io::Result<()> {
 pub fn run_tui(repo_root: &Path, target: &DiffTarget, config: &Config) -> Result<(), String> {
     let bundle = analyze_with_sources(repo_root, target, config).map_err(|e| e.to_string())?;
     let mut state = AppState::new(bundle, target.clone());
+    if matches!(target, DiffTarget::WorkingTree) {
+        state.staged_paths = actions::query_staged_paths(repo_root);
+    }
 
     let prev_hook = panic::take_hook();
     panic::set_hook(Box::new(move |info| {
@@ -127,11 +130,35 @@ fn run_loop(
                     Err(e) => state.set_toast(e),
                 }
             }
-            ActionRequest::StageFile { path } => match actions::stage_file(repo_root, &path) {
-                Ok(msg) => reload(state, repo_root, target, config, &msg),
-                Err(e) => state.set_toast(format!("Stage failed: {e}")),
-            },
+            ActionRequest::StageFile { path } => {
+                let old_path = state
+                    .file_report(&path)
+                    .and_then(|f| f.old_path.as_deref())
+                    .map(str::to_string);
+                match actions::stage_file(repo_root, &path, old_path.as_deref()) {
+                    Ok(msg) => reload(state, repo_root, target, config, &msg),
+                    Err(e) => state.set_toast(format!("Stage failed: {e}")),
+                }
+            }
             ActionRequest::StageHunk { path, hunk_index } => {
+                let file_rep = state.file_report(&path);
+                let is_rename = file_rep.is_some_and(|f| f.change == "R");
+                if is_rename {
+                    let old_path = file_rep
+                        .and_then(|f| f.old_path.as_deref())
+                        .map(str::to_string);
+                    match actions::stage_file(repo_root, &path, old_path.as_deref()) {
+                        Ok(msg) => reload(
+                            state,
+                            repo_root,
+                            target,
+                            config,
+                            &format!("{msg} (renamed file staged whole)"),
+                        ),
+                        Err(e) => state.set_toast(format!("Stage failed: {e}")),
+                    }
+                    continue;
+                }
                 let Some(hunk) = state.active_diff.hunks.get(hunk_index).cloned() else {
                     state.set_toast("No hunk at cursor");
                     continue;
@@ -187,6 +214,11 @@ fn reload(
     match analyze_with_sources(repo_root, target, config) {
         Ok(bundle) => {
             state.apply_bundle(bundle);
+            if matches!(target, DiffTarget::WorkingTree) {
+                state.staged_paths = actions::query_staged_paths(repo_root);
+            } else {
+                state.staged_paths.clear();
+            }
             state.set_toast(toast.to_string());
         }
         Err(e) => {

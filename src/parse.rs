@@ -147,6 +147,7 @@ pub fn parallel_parse_extract(jobs: &[ParseExtractJob<'_>]) -> Vec<ParseExtractO
             tasks.push((slot, false, job.lang, job.file_is_test, bytes));
         }
     }
+    tasks.sort_by_key(|t| t.2 as u8);
 
     let results: Vec<(usize, bool, bool, bool, Option<FileSemantics>)> = tasks
         .into_par_iter()

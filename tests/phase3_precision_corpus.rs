@@ -369,7 +369,7 @@ fn scenario_05_rust_allow_ignore_todo_with_moved_helper() {
         &[
             (
                 "src/core.rs",
-                "#[allow(unused_variables)]\npub fn run() -> u64 {\n    let x = 1;\n    todo!(\"finish later\")\n}\n\n#[test]\n#[ignore]\nfn test_run() {\n    assert_eq!(run(), 1);\n}\n",
+                "pub use crate::checksum::compute_checksum;\n#[allow(unused_variables)]\npub fn run() -> u64 {\n    let x = 1;\n    todo!(\"finish later\")\n}\n\n#[test]\n#[ignore]\nfn test_run() {\n    assert_eq!(run(), 1);\n}\n",
             ),
             ("src/checksum.rs", &format!("// checksum module\n{helper}")),
         ],
