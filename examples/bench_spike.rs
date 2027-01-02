@@ -131,7 +131,10 @@ struct Rusage {
 }
 
 #[cfg(windows)]
-fn query_windows_peak_mb(raw_handle: *mut core::ffi::c_void) -> f64 {
+fn wait_child_windows(mut child: std::process::Child) -> (std::process::ExitStatus, f64) {
+    use std::os::windows::io::AsRawHandle;
+    let raw_handle = child.as_raw_handle();
+    let status = child.wait().expect("wait child");
     let mut pmc = ProcessMemoryCounters {
         cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
         page_fault_count: 0,
@@ -145,11 +148,12 @@ fn query_windows_peak_mb(raw_handle: *mut core::ffi::c_void) -> f64 {
         peak_pagefile_usage: 0,
     };
     let ok = unsafe { K32GetProcessMemoryInfo(raw_handle, &mut pmc, pmc.cb) };
-    if ok != 0 {
+    let peak_mb = if ok != 0 {
         pmc.peak_working_set_size as f64 / (1024.0 * 1024.0)
     } else {
         0.0
-    }
+    };
+    (status, peak_mb)
 }
 
 #[cfg(unix)]
@@ -163,7 +167,7 @@ unsafe extern "C" {
 }
 
 #[cfg(unix)]
-fn wait_child_rusage(child: &std::process::Child) -> (std::process::ExitStatus, f64) {
+fn wait_child_rusage(child: std::process::Child) -> (std::process::ExitStatus, f64) {
     use std::os::unix::process::ExitStatusExt;
     let pid = core::ffi::c_int::try_from(child.id()).expect("child pid fits in pid_t");
     let mut raw_status: core::ffi::c_int = 0;
@@ -202,12 +206,6 @@ fn run_timed(exe: &Path, cwd: &Path, args: &[&str]) -> (f64, String, f64) {
         .spawn()
         .expect("spawn release binary");
 
-    #[cfg(windows)]
-    let raw_handle = {
-        use std::os::windows::io::AsRawHandle;
-        child.as_raw_handle()
-    };
-
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let (status, stdout, stderr, peak_mb) = std::thread::scope(|s| {
@@ -226,12 +224,9 @@ fn run_timed(exe: &Path, cwd: &Path, args: &[&str]) -> (f64, String, f64) {
             String::from_utf8_lossy(&buf).into_owned()
         });
         #[cfg(unix)]
-        let (status, peak_mb) = wait_child_rusage(&child);
+        let (status, peak_mb) = wait_child_rusage(child);
         #[cfg(windows)]
-        let (status, peak_mb) = {
-            let status = child.wait().expect("wait child");
-            (status, query_windows_peak_mb(raw_handle))
-        };
+        let (status, peak_mb) = wait_child_windows(child);
         #[cfg(not(any(unix, windows)))]
         let (status, peak_mb) = (child.wait().expect("wait child"), 0.0);
         let stdout = out_handle.join().expect("join stdout reader");
