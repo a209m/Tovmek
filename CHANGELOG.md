@@ -2,6 +2,16 @@
 
 All notable changes to `tovmek` are documented in this file.
 
+## [0.4.1] - 2027-01-02
+
+Bug-fix patch release resolving UTF-8 slicing panics and C++ header misclassification, relative `.` repository root baseline bypasses, and `git apply` pipe handling in the TUI.
+
+### Fixed
+- **UTF-8 char-boundary panic in secret placeholder check (`src/rules.rs`):** replaced `rfind` byte-offset `+ 1` slicing in `has_placeholder_assignment_key` with `rsplit` so non-ASCII characters in assignment keys no longer panic on PEM headers, SendGrid keys, or non-live secret prefixes.
+- **Baseline protections for relative `.` repo roots (`src/baseline.rs`, `src/ingest.rs`, `src/mcp.rs`):** preserved `"."` in `lexical_normalize_path`, absolutized relative `repo_root` against a single `current_dir()` snapshot in `relative_path_in_repo` (with a `<symlink>/..` lexical-fallback guard), and fixed `resolve_repo_root` fast-path handling of relative/empty paths so `[paths].ignore` exemption, tamper detection, and the self-suppression guard hold for `--repo .` and MCP `analyze_diff` with `repo` omitted.
+- **TUI `git apply` child reaping and pipe safety (`src/tui/actions.rs`):** piped `stdin` and capped `stderr` concurrently via `thread::scope` with `Stdio::null()` stdout and unconditional `child.wait()`, preventing zombie processes, masked `BrokenPipe` diagnostics, and bidirectional pipe deadlocks on large hunks.
+- **C++ `.h` classification across the 8192-byte sample boundary (`src/parse.rs`):** switched `Lang::from_path_with_bytes` to `String::from_utf8_lossy` on the 8192-byte prefix so multi-byte UTF-8 characters straddling byte 8192 (and Latin-1 comments) no longer downgrade C++ headers to `Lang::C`.
+
 ## [0.4.0] - 2027-01-02
 
 Core engine hardening, 10-language parity, new eval and deserialization rules, baseline ratcheting, compression stats, optional MCP server, and CI benchmark/perf fixes.
