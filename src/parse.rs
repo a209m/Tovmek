@@ -44,17 +44,19 @@ impl Lang {
         if lang == Self::C
             && path.to_ascii_lowercase().ends_with(".h")
             && let Some(bytes) = sample
-            && let Ok(text) = std::str::from_utf8(&bytes[..bytes.len().min(8192)])
-            && (text.contains("namespace ")
+        {
+            let text = String::from_utf8_lossy(&bytes[..bytes.len().min(8192)]);
+            if text.contains("namespace ")
                 || text.contains("class ")
                 || text.contains("template<")
                 || text.contains("template <")
                 || text.contains("std::")
                 || text.contains("public:")
                 || text.contains("private:")
-                || text.contains("protected:"))
-        {
-            return Some(Self::Cpp);
+                || text.contains("protected:")
+            {
+                return Some(Self::Cpp);
+            }
         }
         Some(lang)
     }
@@ -218,4 +220,63 @@ pub fn parallel_parse(jobs: &[ParseJob<'_>]) -> Vec<ParseOutcome> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn padded_header(prefix: &str, ch: char, start_byte: usize) -> String {
+        assert!(prefix.len() <= start_byte, "prefix exceeds start_byte");
+        let mut s = String::with_capacity(start_byte + ch.len_utf8() + 16);
+        s.push_str(prefix);
+        s.extend(std::iter::repeat_n(' ', start_byte - s.len()));
+        s.push(ch);
+        s.push_str(" */\n");
+        s
+    }
+
+    #[test]
+    fn from_path_with_bytes_handles_utf8_straddling_sample_boundary_and_latin1() {
+        let cpp_prefix = "namespace demo { class Widget { public: std::string name; }; }\n/* ";
+        let offsets = [
+            ('é', 8191usize),
+            ('—', 8190usize),
+            ('—', 8191usize),
+            ('🚀', 8189usize),
+            ('🚀', 8190usize),
+            ('🚀', 8191usize),
+        ];
+        for (ch, offset) in offsets {
+            let src = padded_header(cpp_prefix, ch, offset);
+            assert!(src.len() > 8192);
+            for path in ["include/widget.h", "INCLUDE/WIDGET.H"] {
+                assert_eq!(
+                    Lang::from_path_with_bytes(path, Some(src.as_bytes())),
+                    Some(Lang::Cpp),
+                    "path={path} ch={ch:?} offset={offset}"
+                );
+            }
+        }
+
+        let c_prefix = "int add(int a, int b) { return a + b; }\n/* ";
+        let c_src = padded_header(c_prefix, '🚀', 8190);
+        assert!(c_src.len() > 8192);
+        assert_eq!(
+            Lang::from_path_with_bytes("include/math.h", Some(c_src.as_bytes())),
+            Some(Lang::C)
+        );
+
+        let mut latin1 = b"/* \xA9 2026 */\nclass Widget {};\n".to_vec();
+        assert_eq!(
+            Lang::from_path_with_bytes("include/latin1.h", Some(&latin1)),
+            Some(Lang::Cpp)
+        );
+        latin1.clear();
+        latin1.extend_from_slice(b"/* class in comment */\nint main(void) { return 0; }\n");
+        assert_eq!(
+            Lang::from_path_with_bytes("src/main.c", Some(&latin1)),
+            Some(Lang::C)
+        );
+    }
 }

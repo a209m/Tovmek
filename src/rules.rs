@@ -4935,10 +4935,10 @@ fn has_placeholder_assignment_key(line: &str, token_start: usize) -> bool {
         return false;
     }
     let key_trimmed = lhs.trim_end_matches(['"', '\'']);
-    let key_start = key_trimmed
-        .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
-        .map_or(0, |p| p + 1);
-    let key = &key_trimmed[key_start..];
+    let key = key_trimmed
+        .rsplit(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
+        .next()
+        .unwrap_or("");
     !key.is_empty() && is_placeholder_word(&key.to_ascii_lowercase())
 }
 
@@ -5053,5 +5053,66 @@ mod tests {
                 "{rule_id}"
             );
         }
+    }
+
+    #[test]
+    fn has_placeholder_assignment_key_handles_multibyte_utf8_without_panic() {
+        let pem = concat!("-----BEGIN ", "PRIVATE KEY-----");
+        let gho = concat!("gho", "_123456789012345678901234567890123456");
+        let sg = concat!("SG", ".abcdefghijklmnopqrstuv", ".0123456789abcdefghijkl");
+
+        let cases = [
+            (format!("const café = \"{pem}\""), pem, false),
+            (format!("const key—id = \"{gho}\""), gho, false),
+            (format!("const 🔑 = \"{sg}\""), sg, false),
+            (format!("const café_example = \"{gho}\""), gho, true),
+            (format!("const example_key = \"{gho}\""), gho, true),
+            (format!("const api_key = \"{gho}\""), gho, false),
+        ];
+
+        for (line, token, expected) in cases {
+            let token_start = line.find(token).expect("token present");
+            assert_eq!(
+                has_placeholder_assignment_key(&line, token_start),
+                expected,
+                "line={line}"
+            );
+        }
+    }
+
+    #[test]
+    fn scan_verified_secret_handles_non_ascii_lhs_and_placeholder_suppression() {
+        let pem = concat!("-----BEGIN ", "PRIVATE KEY-----");
+        let gho = concat!("gho", "_123456789012345678901234567890123456");
+        let sg = concat!("SG", ".abcdefghijklmnopqrstuv", ".0123456789abcdefghijkl");
+
+        for (line, expected_label) in [
+            (format!("const café = \"{pem}\""), "private-key"),
+            (format!("const key—id = \"{gho}\""), "github-oauth"),
+            (format!("const 🔑 = \"{sg}\""), "sendgrid-key"),
+        ] {
+            let hit = scan_verified_secret(&line, "src/cfg.ts");
+            assert_eq!(hit.as_ref().map(|(label, _)| *label), Some(expected_label));
+
+            let ld = crate::line_diff::diff_lines(b"", format!("{line}\n").as_bytes());
+            let deltas =
+                crate::delta::compute_diff_deltas(&[("src/cfg.ts".to_string(), None, None)]);
+            let findings = evaluate_file_rules(&RuleFileInput {
+                path: "src/cfg.ts",
+                tier: FileTier::Prod,
+                change: "A",
+                new_bytes: Some(line.as_bytes()),
+                line_diff: &ld,
+                delta: &deltas[0],
+                new_parsed: false,
+            });
+            assert!(
+                findings.iter().any(|f| f.rule_id == "verified-secret"),
+                "expected verified-secret for {line}: {findings:?}"
+            );
+        }
+
+        let placeholder_line = format!("const café_example = \"{gho}\"");
+        assert_eq!(scan_verified_secret(&placeholder_line, "src/cfg.ts"), None);
     }
 }

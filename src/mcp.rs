@@ -645,6 +645,15 @@ fn error_response(id: Value, code: i64, message: &str) -> String {
 mod tests {
     use super::*;
 
+    struct CwdGuard(PathBuf);
+    impl Drop for CwdGuard {
+        fn drop(&mut self) {
+            if let Err(e) = std::env::set_current_dir(&self.0) {
+                eprintln!("warning: failed to restore cwd: {e}");
+            }
+        }
+    }
+
     fn parse_resp(line: &str) -> Value {
         let raw = handle_mcp_request(line).expect("expected JSON-RPC response");
         serde_json::from_str(&raw).expect("valid JSON response")
@@ -952,14 +961,9 @@ mod tests {
         .expect("modify baseline");
 
         // Relative config and baseline resolve against repo_root, not process CWD.
-        struct CwdGuard(PathBuf);
-        impl Drop for CwdGuard {
-            fn drop(&mut self) {
-                if let Err(e) = std::env::set_current_dir(&self.0) {
-                    eprintln!("warning: failed to restore cwd: {e}");
-                }
-            }
-        }
+        let _cwd_lock = crate::TEST_CWD_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let orig_cwd = std::env::current_dir().expect("get cwd");
         let cwd_guard = CwdGuard(orig_cwd);
         std::env::set_current_dir(cwd_trap.path()).expect("chdir trap");
@@ -1064,5 +1068,155 @@ mod tests {
         )
         .expect("parse range json");
         assert_eq!(range_doc["summary"]["files_total"], 0);
+    }
+
+    #[test]
+    fn analyze_diff_with_omitted_repo_preserves_baseline_protections() {
+        let repo_dir = tempfile::tempdir().expect("temp repo");
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo_dir.path())
+                .output()
+                .expect("run git");
+            assert!(out.status.success(), "git {args:?} failed: {out:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        std::fs::create_dir_all(repo_dir.path().join("src")).expect("src dir");
+        std::fs::write(
+            repo_dir.path().join("src/a.ts"),
+            "export function f(x: string) { return 1; }\n",
+        )
+        .expect("write base");
+        std::fs::write(
+            repo_dir.path().join(".tovmek.toml"),
+            "[paths]\nignore = [\"*.json\"]\n",
+        )
+        .expect("write cfg");
+        std::fs::write(
+            repo_dir.path().join("debt.json"),
+            "{\"schema_version\":1,\"entries\":[]}\n",
+        )
+        .expect("write baseline");
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "base"]);
+
+        std::fs::write(
+            repo_dir.path().join("src/a.ts"),
+            "export function f(x: string) { return eval(x); }\n",
+        )
+        .expect("modify src");
+        let mut cfg = Config::default();
+        cfg.paths.ignore = vec!["*.json".to_string()];
+        let raw_report = analyze_with_config_and_baseline_path(
+            repo_dir.path(),
+            &DiffTarget::WorkingTree,
+            &cfg,
+            Some("debt.json"),
+        )
+        .expect("analyze base");
+        let mut baseline = crate::baseline::build_baseline(&raw_report);
+        assert!(
+            baseline
+                .entries
+                .iter()
+                .any(|e| e.rule_id == "unsafe-eval-added" && e.path == "src/a.ts"),
+            "expected unsafe-eval-added entry: {baseline:?}"
+        );
+        let tamper_finding = crate::rules::Finding {
+            rule_id: "sensitive-surface-touched",
+            severity: crate::rules::Severity::Medium,
+            kind: crate::rules::FindingKind::Signal,
+            confidence: crate::rules::Confidence::Low,
+            path: "debt.json".to_string(),
+            line: None,
+            end_line: None,
+            symbol: None,
+            message: "Sensitive surface touched (tovmek-baseline)".to_string(),
+            evidence: None,
+            suppression_hint: "tovmek-ignore: sensitive-surface-touched".to_string(),
+            context: None,
+        };
+        baseline.entries.push(crate::baseline::BaselineEntry {
+            rule_id: "sensitive-surface-touched".to_string(),
+            path: "debt.json".to_string(),
+            symbol: None,
+            fingerprint: crate::baseline::finding_fingerprint(&tamper_finding),
+            count: 5,
+        });
+        std::fs::write(
+            repo_dir.path().join("debt.json"),
+            crate::baseline::render_baseline(&baseline),
+        )
+        .expect("modify baseline");
+
+        let _cwd_lock = crate::TEST_CWD_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let orig_cwd = std::env::current_dir().expect("get cwd");
+        let cwd_guard = CwdGuard(orig_cwd);
+        std::env::set_current_dir(repo_dir.path()).expect("chdir repo");
+
+        let root_dot = resolve_repo_root(Path::new(".")).expect("resolve .");
+        let root_src = resolve_repo_root(Path::new("src")).expect("resolve src");
+        let expected_canon = std::fs::canonicalize(repo_dir.path()).expect("canon repo");
+        for root in [&root_dot, &root_src] {
+            assert!(
+                root.is_absolute() && !root.as_os_str().is_empty() && root != Path::new("."),
+                "unexpected root: {}",
+                root.display()
+            );
+            assert_eq!(
+                std::fs::canonicalize(root).expect("canon resolved"),
+                expected_canon
+            );
+        }
+
+        let resp = parse_resp(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 43,
+                "method": "tools/call",
+                "params": {
+                    "name": "analyze_diff",
+                    "arguments": {
+                        "baseline": "debt.json",
+                        "format": "json"
+                    }
+                }
+            })
+            .to_string(),
+        );
+        drop(cwd_guard);
+
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        let doc: Value = serde_json::from_str(
+            resp["result"]["content"][0]["text"]
+                .as_str()
+                .expect("json text"),
+        )
+        .expect("parse json");
+        assert!(
+            doc["files"]
+                .as_array()
+                .expect("files")
+                .iter()
+                .any(|f| f["path"] == "debt.json"),
+            "debt.json must not be ignored despite *.json ignore rule: {doc}"
+        );
+        assert!(
+            doc["findings"]
+                .as_array()
+                .expect("findings")
+                .iter()
+                .any(|f| f["rule_id"] == "sensitive-surface-touched" && f["path"] == "debt.json"),
+            "tamper detection + self-suppression guard must fire on debt.json: {doc}"
+        );
+        assert_eq!(
+            doc["summary"]["baseline_suppressed"], 1,
+            "legitimate unsafe-eval-added entry must be suppressed: {doc}"
+        );
     }
 }

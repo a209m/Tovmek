@@ -239,18 +239,47 @@ fn lexical_normalize_path(path: &Path) -> PathBuf {
             other => out.push(other.as_os_str()),
         }
     }
+    if out.as_os_str().is_empty() && !path.as_os_str().is_empty() {
+        out.push(".");
+    }
     out
 }
 
 pub fn relative_path_in_repo(repo_root: &Path, candidate: &Path) -> Option<String> {
-    let root_lex = lexical_normalize_path(repo_root);
-    let root_canon = fs::canonicalize(&root_lex).unwrap_or_else(|_| root_lex.clone());
+    if repo_root.as_os_str().is_empty() || candidate.as_os_str().is_empty() {
+        return None;
+    }
+    let cwd = if !repo_root.is_absolute() || !candidate.is_absolute() {
+        std::env::current_dir().ok()
+    } else {
+        None
+    };
+    let root_abs = if repo_root.is_absolute() {
+        repo_root.to_path_buf()
+    } else {
+        cwd.as_deref()
+            .map(|c| c.join(repo_root))
+            .unwrap_or_else(|| repo_root.to_path_buf())
+    };
+    let root_lex = lexical_normalize_path(&root_abs);
+    let root_abs_canon = fs::canonicalize(&root_abs).ok();
+    let root_lex_canon = fs::canonicalize(&root_lex).ok();
+    let root_canon = root_abs_canon
+        .as_ref()
+        .or(root_lex_canon.as_ref())
+        .cloned()
+        .unwrap_or_else(|| root_lex.clone());
+    let allow_lex_fallback = match (&root_abs_canon, &root_lex_canon) {
+        (Some(abs_c), Some(lex_c)) => abs_c == lex_c,
+        (Some(_), None) => false,
+        (None, _) => true,
+    };
     let cand_abs = if candidate.is_absolute() {
         candidate.to_path_buf()
     } else {
-        std::env::current_dir()
-            .map(|cwd| cwd.join(candidate))
-            .unwrap_or_else(|_| candidate.to_path_buf())
+        cwd.as_deref()
+            .map(|c| c.join(candidate))
+            .unwrap_or_else(|| candidate.to_path_buf())
     };
     let cand_lex = lexical_normalize_path(&cand_abs);
     // Canonicalize only the parent directory so an in-repo symlink keeps its own
@@ -268,6 +297,9 @@ pub fn relative_path_in_repo(repo_root: &Path, candidate: &Path) -> Option<Strin
     let rel = strip_root_prefix(&root_canon_norm, &cand_canon_norm)
         .map(str::to_string)
         .or_else(|| {
+            if !allow_lex_fallback {
+                return None;
+            }
             let root_lex_norm = strip_verbatim_and_normalize(&root_lex);
             let cand_lex_norm = strip_verbatim_and_normalize(&cand_lex);
             strip_root_prefix(&root_lex_norm, &cand_lex_norm).map(str::to_string)
@@ -731,6 +763,59 @@ mod tests {
             assert_eq!(
                 relative_path_in_repo(repo_dir.path(), &link_path).as_deref(),
                 Some("ci/linked-baseline.json")
+            );
+        }
+    }
+
+    #[test]
+    fn relative_path_in_repo_handles_relative_dot_roots() {
+        let _cwd_lock = crate::TEST_CWD_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let cwd = std::env::current_dir().expect("get cwd");
+        let abs_debt = cwd.join("debt.json");
+        for root in [Path::new("."), Path::new("./"), Path::new("sub/..")] {
+            assert_eq!(
+                relative_path_in_repo(root, Path::new("debt.json")).as_deref(),
+                Some("debt.json"),
+                "root={}",
+                root.display()
+            );
+            assert_eq!(
+                relative_path_in_repo(root, Path::new("./debt.json")).as_deref(),
+                Some("debt.json"),
+                "root={}",
+                root.display()
+            );
+            assert_eq!(
+                relative_path_in_repo(root, Path::new("ci/debt.json")).as_deref(),
+                Some("ci/debt.json"),
+                "root={}",
+                root.display()
+            );
+            assert_eq!(
+                relative_path_in_repo(root, Path::new("ci/../debt.json")).as_deref(),
+                Some("debt.json"),
+                "root={}",
+                root.display()
+            );
+            assert_eq!(
+                relative_path_in_repo(root, Path::new("../outside.json")),
+                None,
+                "root={}",
+                root.display()
+            );
+            assert_eq!(
+                relative_path_in_repo(root, Path::new(".")),
+                None,
+                "root={}",
+                root.display()
+            );
+            assert_eq!(
+                relative_path_in_repo(root, &abs_debt).as_deref(),
+                Some("debt.json"),
+                "root={}",
+                root.display()
             );
         }
     }

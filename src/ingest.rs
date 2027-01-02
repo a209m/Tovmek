@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 
@@ -79,10 +79,27 @@ fn git_err(label: &str, out: &std::process::Output) -> IngestError {
 pub fn resolve_repo_root(start: &Path) -> Result<PathBuf, IngestError> {
     let has_git_env =
         std::env::var_os("GIT_DIR").is_some() || std::env::var_os("GIT_WORK_TREE").is_some();
-    if !has_git_env {
-        for dir in start.ancestors() {
-            if dir.join(".git").exists() {
-                return Ok(dir.to_path_buf());
+    if !has_git_env && !start.as_os_str().is_empty() {
+        let resolved = if start.is_absolute() {
+            Some(start.to_path_buf())
+        } else {
+            std::env::current_dir().ok().map(|cwd| cwd.join(start))
+        };
+        if let Some(base) = resolved
+            && !base.components().any(|c| matches!(c, Component::ParentDir))
+        {
+            let mut clean = PathBuf::new();
+            for comp in base.components() {
+                if !matches!(comp, Component::CurDir) {
+                    clean.push(comp.as_os_str());
+                }
+            }
+            if clean.is_absolute() && clean.is_dir() {
+                for dir in clean.ancestors() {
+                    if !dir.as_os_str().is_empty() && dir.join(".git").exists() {
+                        return Ok(dir.to_path_buf());
+                    }
+                }
             }
         }
     }

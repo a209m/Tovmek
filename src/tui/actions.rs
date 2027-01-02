@@ -1,8 +1,9 @@
 use std::collections::HashSet;
 use std::env;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::thread;
 
 use crate::ingest::DiffTarget;
 use crate::report::{format_prompt_finding_item, sanitize_prompt_field};
@@ -217,35 +218,84 @@ fn to_crlf_hunk_patch(patch: &str) -> String {
     out
 }
 
-fn run_git_apply(repo_root: &Path, args: &[&str], patch: &str) -> Result<(), String> {
-    let mut child = Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
-        .args(args)
+const MAX_GIT_APPLY_STDERR_BYTES: usize = 64 * 1024;
+
+fn drain_capped(reader: &mut impl Read, limit: u64) -> Vec<u8> {
+    let mut buf = Vec::new();
+    if let Err(e) = io::copy(&mut reader.by_ref().take(limit), &mut buf) {
+        buf.extend_from_slice(format!("\n[stderr read error: {e}]").as_bytes());
+    } else {
+        match io::copy(reader, &mut io::sink()) {
+            Ok(0) => {}
+            Ok(drained) => {
+                buf.extend_from_slice(
+                    format!("\n[stderr truncated: {drained} more bytes]").as_bytes(),
+                );
+            }
+            Err(e) => {
+                buf.extend_from_slice(format!("\n[stderr drain error: {e}]").as_bytes());
+            }
+        }
+    }
+    buf
+}
+
+fn run_piped_command(cmd: &mut Command, input: &[u8], label: &str) -> Result<(), String> {
+    let mut child = cmd
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
+        .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("failed to spawn git apply: {e}"))?;
+        .map_err(|e| format!("failed to spawn {label}: {e}"))?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(patch.as_bytes())
-            .map_err(|e| format!("failed writing patch to git apply: {e}"))?;
-    }
+    let (Some(mut stdin), Some(mut stderr)) = (child.stdin.take(), child.stderr.take()) else {
+        let kill_err = child.kill().err();
+        let wait_err = child.wait().err();
+        return Err(format!(
+            "failed to open {label} stdio pipes (kill={kill_err:?}, wait={wait_err:?})"
+        ));
+    };
 
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("failed waiting for git apply: {e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if err.is_empty() {
-            format!("git apply exited {}", out.status)
-        } else {
-            err
+    let (write_res, stderr_bytes) = thread::scope(|s| {
+        let writer = s.spawn(move || -> io::Result<()> {
+            let res = stdin.write_all(input);
+            drop(stdin);
+            res
         });
+        let stderr_bytes = drain_capped(&mut stderr, MAX_GIT_APPLY_STDERR_BYTES as u64);
+        let write_res = writer.join().unwrap_or_else(|_| {
+            Err(io::Error::other(format!(
+                "{label} stdin writer thread panicked"
+            )))
+        });
+        (write_res, stderr_bytes)
+    });
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("failed waiting for {label}: {e}"))?;
+    if !status.success() {
+        let err = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+        if !err.is_empty() {
+            return Err(err);
+        }
+        return match write_res {
+            Err(e) if e.kind() != io::ErrorKind::BrokenPipe => {
+                Err(format!("{label} exited {status} (write error: {e})"))
+            }
+            _ => Err(format!("{label} exited {status}")),
+        };
+    }
+    if let Err(e) = write_res {
+        return Err(format!("failed writing stdin to {label}: {e}"));
     }
     Ok(())
+}
+
+fn run_git_apply(repo_root: &Path, args: &[&str], patch: &str) -> Result<(), String> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(repo_root).args(args);
+    run_piped_command(&mut cmd, patch.as_bytes(), "git apply")
 }
 
 /// Format a compact agent re-prompt for focused findings with ±5-line source context.
@@ -547,4 +597,147 @@ fn base64_encode(input: &[u8]) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn init_temp_repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let run = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.name", "Test"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "core.autocrlf", "false"]);
+        dir
+    }
+
+    #[test]
+    fn run_git_apply_preserves_stderr_on_broken_pipe() {
+        let repo = init_temp_repo();
+
+        let big_payload = "x".repeat(256 * 1024);
+        let err_opt = run_git_apply(
+            repo.path(),
+            &["apply", "--no-such-tovmek-option"],
+            &big_payload,
+        )
+        .expect_err("unknown option must fail");
+        let lower_opt = err_opt.to_ascii_lowercase();
+        assert!(
+            lower_opt.contains("unknown option"),
+            "expected git unknown option diagnostic, got: {err_opt}"
+        );
+        assert!(
+            !lower_opt.contains("broken pipe") && !lower_opt.contains("failed writing"),
+            "stderr must not be masked by write error: {err_opt}"
+        );
+
+        let big_invalid = "not a valid diff\n".repeat(16 * 1024);
+        let err_patch = run_git_apply(
+            repo.path(),
+            &["apply", "--cached", "--unidiff-zero", "-"],
+            &big_invalid,
+        )
+        .expect_err("invalid patch must fail");
+        let lower_patch = err_patch.to_ascii_lowercase();
+        assert!(
+            lower_patch.contains("unrecognized input") || lower_patch.contains("error:"),
+            "expected git patch diagnostic, got: {err_patch}"
+        );
+        assert!(
+            !lower_patch.contains("broken pipe") && !lower_patch.contains("failed writing"),
+            "stderr must not be masked by write error: {err_patch}"
+        );
+    }
+
+    #[test]
+    fn run_git_apply_avoids_bidirectional_pipe_deadlock() {
+        let repo = init_temp_repo();
+        let mut patch = String::with_capacity(450 * 1024);
+        for i in 0..1500 {
+            let path = format!("dir_with_a_reasonably_long_segment_name/sub_segment/file_{i}.txt");
+            patch.push_str(&format!(
+                "diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1 @@\n+hello world\n"
+            ));
+        }
+        assert!(patch.len() > 400 * 1024, "patch len={}", patch.len());
+
+        let repo_path = repo.path().to_path_buf();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let res = run_git_apply(&repo_path, &["apply", "-v", "--check", "-"], &patch);
+            let _ = tx.send(res);
+        });
+        let res = rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("run_git_apply deadlocked on large bidirectional pipes");
+        assert_eq!(res, Ok(()));
+    }
+
+    #[test]
+    fn stage_hunk_handles_large_patch_over_128kb() {
+        let repo = init_temp_repo();
+        let file = repo.path().join("big.txt");
+        let old_content = "base\n";
+        std::fs::write(&file, old_content).expect("write base");
+        let add = Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args(["add", "big.txt"])
+            .output()
+            .expect("git add");
+        assert!(add.status.success());
+        let commit = Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args(["commit", "-q", "-m", "base"])
+            .output()
+            .expect("git commit");
+        assert!(commit.status.success());
+
+        let mut new_content = String::from(old_content);
+        for i in 0..4000 {
+            new_content.push_str(&format!(
+                "added line {i:04} padding_to_exceed_128kb_buffer_0123456789\n"
+            ));
+        }
+        assert!(new_content.len() > 128 * 1024);
+        std::fs::write(&file, &new_content).expect("write modified");
+
+        let view = crate::tui::diff_view::build_file_diff(
+            Some(old_content.as_bytes()),
+            Some(new_content.as_bytes()),
+            &[],
+            false,
+        );
+        assert_eq!(view.hunks.len(), 1);
+        let msg = stage_hunk(repo.path(), "big.txt", &view.hunks[0], false, false)
+            .expect("stage large hunk");
+        assert!(msg.contains("big.txt"), "{msg}");
+
+        let cached = Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args(["diff", "--cached"])
+            .output()
+            .expect("git diff --cached");
+        assert!(cached.status.success());
+        assert!(!cached.stdout.is_empty(), "staged diff must be non-empty");
+    }
 }

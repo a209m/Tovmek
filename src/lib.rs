@@ -15,6 +15,9 @@ pub mod rules;
 pub mod sql;
 pub mod tui;
 
+#[cfg(test)]
+pub(crate) static TEST_CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::Instant;

@@ -1230,3 +1230,107 @@ fn parallel_parse_extract_mixed_languages_preserves_slots_and_reuses_workers() {
         }
     }
 }
+
+#[test]
+fn cli_dot_repo_preserves_baseline_protections() {
+    let repo = init_repo();
+    write_file(
+        repo.path(),
+        "src/a.ts",
+        b"export function f(x: string) { return 1; }\n",
+    );
+    write_file(
+        repo.path(),
+        ".tovmek.toml",
+        b"[paths]\nignore = [\"*.json\"]\n",
+    );
+    write_file(
+        repo.path(),
+        "debt.json",
+        b"{\"schema_version\":1,\"entries\":[]}\n",
+    );
+    git(repo.path(), &["add", "."]);
+    git(repo.path(), &["commit", "-q", "-m", "base"]);
+
+    write_file(
+        repo.path(),
+        "src/a.ts",
+        b"export function f(x: string) { return eval(x); }\n",
+    );
+    let mut cfg = Config::default();
+    cfg.paths.ignore = vec!["*.json".to_string()];
+    let raw_report = tovmek::analyze_with_config_and_baseline_path(
+        repo.path(),
+        &DiffTarget::WorkingTree,
+        &cfg,
+        Some("debt.json"),
+    )
+    .expect("analyze base");
+    let mut baseline = tovmek::baseline::build_baseline(&raw_report);
+    assert!(
+        baseline
+            .entries
+            .iter()
+            .any(|e| e.rule_id == "unsafe-eval-added" && e.path == "src/a.ts"),
+        "expected unsafe-eval-added baseline entry: {baseline:?}"
+    );
+    let tamper_finding = Finding {
+        rule_id: "sensitive-surface-touched",
+        severity: Severity::Medium,
+        kind: FindingKind::Signal,
+        confidence: Confidence::Low,
+        path: "debt.json".to_string(),
+        line: None,
+        end_line: None,
+        symbol: None,
+        message: "Sensitive surface touched (tovmek-baseline)".to_string(),
+        evidence: None,
+        suppression_hint: "tovmek-ignore: sensitive-surface-touched".to_string(),
+        context: None,
+    };
+    baseline.entries.push(tovmek::baseline::BaselineEntry {
+        rule_id: "sensitive-surface-touched".to_string(),
+        path: "debt.json".to_string(),
+        symbol: None,
+        fingerprint: tovmek::baseline::finding_fingerprint(&tamper_finding),
+        count: 5,
+    });
+    write_file(
+        repo.path(),
+        "debt.json",
+        tovmek::baseline::render_baseline(&baseline).as_bytes(),
+    );
+
+    let out = Command::new(env!("CARGO_BIN_EXE_tovmek"))
+        .current_dir(repo.path())
+        .args(["--repo", ".", "--baseline", "debt.json", "--format", "json"])
+        .output()
+        .expect("run tovmek cli");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid json stdout");
+    assert!(
+        doc["files"]
+            .as_array()
+            .expect("files")
+            .iter()
+            .any(|f| f["path"] == "debt.json"),
+        "debt.json must not be ignored despite *.json ignore rule: {doc}"
+    );
+    assert!(
+        doc["findings"]
+            .as_array()
+            .expect("findings")
+            .iter()
+            .any(|f| f["rule_id"] == "sensitive-surface-touched" && f["path"] == "debt.json"),
+        "tamper detection + self-suppression guard must fire on debt.json: {doc}"
+    );
+    assert_eq!(
+        doc["summary"]["baseline_suppressed"], 1,
+        "legitimate unsafe-eval-added entry must be suppressed: {doc}"
+    );
+}
