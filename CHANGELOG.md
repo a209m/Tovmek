@@ -2,13 +2,26 @@
 
 All notable changes to `tovmek` are documented in this file.
 
-## [Unreleased]
+## [0.4.0] - 2027-01-02
+
+Core engine hardening, 10-language parity, new eval and deserialization rules, baseline ratcheting, compression stats, optional MCP server, and CI benchmark/perf fixes.
 
 ### Added
 - **Unsafe eval & deserialization rules (`src/rules.rs`, `src/lang/`):** expanded `RULE_CATALOG` from 31 to 33 rules (19 high alerts, 14 review signals) with `unsafe-eval-added` (dynamic `eval`/`Function`/`exec`/`instance_eval`/`class_eval`/`module_eval` in JS/TS, Python, PHP, and Ruby) and `unsafe-deserialization-added` (Python `pickle`/`marshal`/`dill`/`shelve`/`yaml.load`, PHP `unserialize`, Ruby `Marshal.load`/`YAML.load`/`Psych.load`, and C# `BinaryFormatter`).
 - **Baseline ratchet (`--baseline`, `--write-baseline`):** added baseline recording and matching to suppress pre-existing findings in CI while never suppressing `verified-secret` or `merge-conflict-marker` and emitting `sensitive-surface-touched` when a baseline file changes.
 - **Compression stats (`--stats`):** added diff-to-prompt byte and estimated-token compression statistics.
 - **Feature-gated MCP stdio server (`--features mcp`, `tovmek mcp`):** added a zero-extra-dependency JSON-RPC 2.0 stdio MCP server exposing 3 read-only tools (`analyze_diff`, `explain_finding`, `list_rules`).
+- **CLI & Action `--sarif-out` (`src/main.rs`, `action.yml`, `.github/workflows/ci.yml`):** added `--sarif-out <PATH>` so CI runs can emit SARIF 2.1.0 alongside any stdout format.
+- **Bitwise/shift & regrouping arithmetic detection (`src/ir.rs`, `src/lang/expr.rs`, `src/rules.rs`):** extended `arithmetic-operator-changed` to cover bitwise/shift operator flips and operator-precedence regrouping.
+- **Regression & benchmark suites (`tests/`):** added grammar node-types lint plus adversarial security, zero-false-positive, cross-format parity, and 10-language parity suites.
+
+### Changed
+- **10-language extraction & move parity (`src/lang/*.rs`, `src/delta.rs`, `src/lib.rs`):** tightened cross-file move/re-export resolution, `Promise<T>` object return-type diffing, strict-to-loose equality checks, and AST depth guards across supported languages.
+- **Windows ARM64 npm packaging (`packaging/npm/stage.mjs`):** added `arm64` to the `tovmek-win32-x64` `cpu` array.
+
+### Fixed
+- **Unix per-child RSS measurement (`examples/bench_spike.rs`):** replaced `getrusage(RUSAGE_CHILDREN)` with `wait4` consuming `Child` by value so `rustc`'s high-water mark from `cargo run` is not attributed to `tovmek` and `clippy::zombie_processes` passes.
+- **Oversized & empty-side diff performance (`src/lib.rs`, `src/ingest.rs`, `src/line_diff.rs`, `src/rules.rs`):** restored `SkipReason::Oversized` in `skip_diff` and `MAX_AST_BYTES` in `normalize_text_eol*`, added an O(n) single-hunk fast path for empty-old/empty-new diffs, and added a `str::contains("tovmek-ignore:")` pre-check in `extract_raw_ignores`.
 
 ## [0.3.2] - 2026-12-28
 

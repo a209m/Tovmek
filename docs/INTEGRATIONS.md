@@ -99,9 +99,9 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: a209m/Tovmek@v0.3.2
+      - uses: a209m/Tovmek@v0.4.0
         with:
-          version: v0.3.2
+          version: v0.4.0
           range: origin/${{ github.base_ref }}..HEAD
           fail-on: high
           format: text
@@ -130,9 +130,9 @@ jobs:
           fetch-depth: 0
 
       - name: Run tovmek
-        uses: a209m/Tovmek@v0.3.2
+        uses: a209m/Tovmek@v0.4.0
         with:
-          version: v0.3.2
+          version: v0.4.0
           range: origin/${{ github.base_ref }}..HEAD
           fail-on: high
           format: text
@@ -173,7 +173,7 @@ tovmek check --baseline tovmek-baseline.json --fail-on high origin/main..HEAD
 
 | Input | Default | Description |
 | --- | --- | --- |
-| `version` | `latest` | Release tag (`v0.3.2`, etc.) or `latest` |
+| `version` | `latest` | Release tag (`v0.4.0`, etc.) or `latest` |
 | `range` | *(auto)* | Git range (e.g. `origin/main..HEAD`); defaults to PR base or `HEAD~1..HEAD` |
 | `fail-on` | `high` | Exit `1` threshold: `none`, `high`, or `medium` |
 | `format` | `text` | Stdout format: `text`, `json`, `md`, `prompt`, or `sarif` |
@@ -185,7 +185,7 @@ tovmek check --baseline tovmek-baseline.json --fail-on high origin/main..HEAD
 | Output | Description |
 | --- | --- |
 | `sarif-file` | Path to the generated SARIF 2.1.0 file when `sarif-file` input was set and analysis succeeded (exit `0` or `1`) |
-| `version` | Resolved `tovmek` release tag (e.g. `v0.3.2`) |
+| `version` | Resolved `tovmek` release tag (e.g. `v0.4.0`) |
 | `exit-code` | Exit code returned by `tovmek` (`0`, `1`, or `2`) |
 
 ## MCP server
